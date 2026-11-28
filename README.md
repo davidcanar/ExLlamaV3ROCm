@@ -48,7 +48,56 @@ plus **44 passed** in the dedicated combined sessions+disk run.
 
 ### TP=3 (3.5 bpw)
 
-Measured 2026-11-02 on the three-box rig, 512K cache, greedy:
+Measured 2026-11-27 over HTTP on the three-box rig (`model-3.5bpw`, 1M cache, single stream,
+all defaults active, Box1 raised to 85 W to match Box2; Box3 on `balanced` ~52 W):
+
+| workload | speed | round / step | DSpark acceptance |
+|---|---:|---:|---:|
+| plain decoding (no DSpark) | **31.0 tok/s** | 32.3 ms/tok | — |
+| DSpark, short replies (greedy) | **41.9–42.2 tok/s** | 54.0 ms/rd | 78.6% |
+| DSpark, short replies (sampled T=0.7) | **39.1 tok/s** | 55.3 ms/rd | — |
+| DSpark, sustained code (512 tok) | **61.0 tok/s** | 76.3 ms/rd | 82.9% |
+| DSpark, 11.5K context (top-k regime) | **55.6 tok/s** | 79.5 ms/rd | 78.0% |
+
+With 1M context, DSpark and Vision all loaded, Box1 keeps **~30.4 GiB free VRAM** (+6.4 GiB
+vs. the earlier rank-0-only drafter) and all three boxes keep **~19–23 GiB available RAM**.
+Serve `model-3.5bpw` at TP=3: the 2.9 bpw quant is slower despite lower bandwidth because its
+4-bit drafter (vs. 6-bit) drops DSpark acceptance from ~78% to ~66%.
+
+What drove the 2026-11-27 decode gains (patches `0016`–`0019` + TP=3 launcher defaults):
+
+- **Shared-expert TP split + hybrid fold (`0016`) and asymmetric budgets (`101,101,98`):**
+  splits all 40 6-bit shared experts `768/768/768` alongside tensor-split routed MoE while
+  keeping all 40 16-head attention peaks off Box3 (`[2,4] / [2,4] / [2]`). Uses a 4-launch
+  pre-rotated fold at `bsz == 1` (plain decode and DSpark draft) and multi-row
+  `shared_experts->run_bszN` + fused `exl3_rocm_moe_merge_shared` at `bsz >= 2` (DSpark
+  verify, reading 6-bit shared weights once across all verify tokens), with
+  `EXL3_MOE_DEC_FUSE_IN=0` to avoid APU power-throttling from per-block LDS rotations.
+- **Engram prefetch ordering, HyperConnection fold and DSA split cap (`0017`):**
+  serializes `GatherPool::call_mx` prefetch (`EXL3_ROW_PREFETCH_SERIAL=1`) so
+  `layers.1.engram` finishes ahead of `layers.14.engram`, co-stages companion scale prefetch,
+  keeps `layers.1.engram.embed.scale` RAM-resident (`EXL3_ENGRAM_SCALE_RAM=first`, ~3.07 GiB),
+  enables `EXL3_HC_FOLD=1` under TP + `export_state_layers` (flushing before tap export), and
+  caps eager `dsa_triton` splits at `EXL3_DSA_N_SPLITS=8`.
+- **TP-split DSpark drafter (`0018`, `EXL3_TP_DSPARK_TP=1`) + OpenMP cap:**
+  shards `mtp.0..2` attention (`4/2/2`, `2/4/2`, `2/4/2`), MoE + shared experts
+  (`768/768/768`) and `markov_w2` across all three boxes, reuses trunk `Embedding` and sharded
+  `lm_head`, runs 5-step Markov argmax over a 24-byte exact FP32 `odl_ar3` all-reduce, expands
+  draft inputs on GPU (eliminating 4.2 ms CPU OpenMP stalls), skips worker-side
+  confidence/sync for async `draft -> verify` pipelining, and calls `malloc_trim(0)` + RAM
+  prefaulting after load. Setting `OMP_NUM_THREADS=8` (`MKL`/`OPENBLAS=8`) and
+  `EXL3_TP_SPIN_RECV=15` prevents PyTorch's default 32 OpenMP threads from contending with
+  `odl_ar3`'s two spinning progress threads.
+- **Attention fusion, `D=5120` folded HC norm and `BC_DSV4Attention` C++ AOT (`0019`):**
+  single-launch k-norm-only `rope`, folded HC RMSNorm lifted to `D <= 8192` (folding all 79
+  `hc_apply` + 80 `RMSNorm` launches into `hc_mix_fused`, bit-exact), batched `_build_x_fan`
+  across 39/40 layers, and `BC_DSV4Attention` (`EXL3_BC_DSA=1`, keep `EXL3_GRAPHS=0` on ROCm)
+  active on 36/40 dense and 32/40 top-k layers via `shared_indices`.
+- **Power tuning on Box1:** raising Box1 from its stock 55 W cap to 85 W via `ryzenadj`
+  (`--stapm-limit=85000 --fast-limit=85000 --slow-limit=85000 --tctl-temp=92`) matches Box2
+  (~85 W), removing Box1 as the decode straggler while keeping GPU temps ~74–84 °C under load.
+
+Earlier TP=3 baselines for comparison (2026-11-02, 512K cache, greedy):
 
 | | plain decoding | DSpark |
 |---|---:|---:|
@@ -256,7 +305,7 @@ request, gets another slot instead of overwriting the first. When all slots are
 hot, the least-recently-used conversation is spilled to one local NVMe image per
 rank and reloaded on its next turn instead of re-prefilling; images last for the
 server's lifetime only. `"session": N` can pin a hot slot, but auto-matching is
-the normal path. One request runs at a time; others queue, so GPU work stays serialized.
+the normal path. At TP=2 one request runs at a time (`EXL3_TP_CONCURRENCY=1`); at TP=3 up to four concurrent requests interleave step-by-step by default (`EXL3_TP_CONCURRENCY=4`), fair-sharing GPU time so a long prefill or reply does not block other clients.
 
 ## Configuration
 
@@ -301,16 +350,22 @@ On other machines, override the rig's addresses and paths:
 `EXL3_TP_MODEL_DIR` (default `$EXL3DS4_ROOT/model-3.5bpw` when present, else
 `$EXL3DS4_ROOT/model`), `EXL3_TP_SAFE_CTX` /
 `EXL3_TP_CACHE_TOKENS` (1048576), `EXL3_TP_DSPARK` (1), `EXL3_TP_BUDGETS` (GiB per rank,
-`100,100,100`), `EXL3_TP_ODL_AR3` (1; `0` puts decode back on RCCL),
+`101,101,98`), `EXL3_TP_ODL_AR3` (1; `0` puts decode back on RCCL),
 `EXL3_TP_MOE_TENSOR_SPLIT` (1 at TP=3: every rank holds 1/3 of the width of every routed expert
-instead of 128 whole experts, so no rank waits on the one the router picked most experts from;
-`0` restores expert parallelism; measured under Results), `EXL3_TP_NCCL_SYNC`
-(`stream`), `EXL3_TP_SPAN`, `NCCL_MAX_NCHANNELS` (4), the conversation cache knobs
-(`EXL3_TP_SESSIONS` 4, `EXL3_TP_PREFIX_*`, `EXL3_TP_DISK_CACHE` 1, `EXL3_TP_DISK_CACHE_DIR`
+instead of 128 whole experts; `0` restores expert parallelism), the shared-expert hybrid fold
+(`EXL3_ROCM_MOE_SH_FOLD` 1, `EXL3_ROCM_MOE_SH_FOLD_MAX_BSZ` 1, `EXL3_MOE_DEC_FUSE_IN` 0),
+`EXL3_TP_DSPARK_TP` (1 at TP=3: shard the DSpark drafter across all ranks; `0` restores the
+rank-0-only drafter), the non-MoE decode knobs (`EXL3_ENGRAM_SCALE_RAM` `first`,
+`EXL3_ROW_PREFETCH_SERIAL` 1, `EXL3_HC_FOLD` 1, `EXL3_BC_DSA` 1, `EXL3_DSA_N_SPLITS` 8; keep
+`EXL3_GRAPHS=0` on ROCm), `OMP_NUM_THREADS` / `MKL_NUM_THREADS` / `OPENBLAS_NUM_THREADS` (8)
+and `EXL3_TP_SPIN_RECV` (15), `EXL3_TP_NCCL_SYNC` (`stream`), `EXL3_TP_SPAN`,
+`NCCL_MAX_NCHANNELS` (4), the conversation cache and interleaving knobs (`EXL3_TP_SESSIONS` 4,
+`EXL3_TP_CONCURRENCY` 4, `EXL3_TP_PREFIX_*`, `EXL3_TP_DISK_CACHE` 1, `EXL3_TP_DISK_CACHE_DIR`
 `$EXL3DS4_ROOT/diskcache`, `EXL3_TP_DISK_CACHE_GIB` 100, `EXL3_TP_DISK_TIMEOUT` 300) and
 the vision knobs (`EXL3_TP_VISION` 1, `EXL3_TP_VISION_STRICT`, `EXL3_TP_MAX_IMAGES` 20).
 The 1M pool costs 1.6 GiB per rank more than 512K, and the vision tower ~0.7 GiB on rank 0
-only; with both, Box1 keeps ~15 GiB free. Spilled conversations take ~68 MB plus ~3.3 KB
+only; with MoE tensor split and the TP-split DSpark drafter, Box1 keeps **~30.4 GiB free VRAM**
+and every box keeps **~19–23 GiB available RAM**. Spilled conversations take ~68 MB plus ~3.3 KB
 per token on each box (a full 1M-token one ~3.3 GB), so the 100 GiB tier holds a few hundred
 long conversations; they live until the server restarts. `EXL3_TP_DISK_TIMEOUT` is not a
 lifetime: it is how long rank 0 waits for a worker's disk write or read before treating it
@@ -335,9 +390,10 @@ rank started by hand).
 - If any rank dies mid-request, all of them have to restart: `exl3ds4.sh restart` at
   TP=2; at TP=3 the watchdog does it. The request in flight is lost either way, and so is
   the conversation cache. Nothing starts a stack at boot.
-- One request runs at a time; four cached conversations share the pool but their
-  GPU work is serialized. Pages are grow-only within a conversation's life;
-  freedom comes from whole-session spill or eviction.
+- Interleaved requests share GPU time rather than batching: TP=3 interleaves up to four
+  concurrent requests step-by-step by default (`EXL3_TP_CONCURRENCY=4`, so two clients each get
+  roughly half the per-request speed), while TP=2 runs one request at a time (`=1`). Pages are
+  grow-only within a conversation's life; freedom comes from whole-session spill or eviction.
 - Spilled images are one-shot: a server restart starts with an empty disk tier
   and every conversation re-prefills.
 - A conversation that repeats another conversation's entire last prompt within
@@ -348,10 +404,10 @@ rank started by hand).
   serving.
 - Greedy output is not always bit-identical between two identical requests
   (see [docs/PERFORMANCE.md](docs/PERFORMANCE.md#reproducibility)).
-- Image prompts do not use the prefix cache yet: each image request re-encodes
-  its images and re-prefills (identifying "the same image" across requests needs
-  pixel hashing, not built in this first version; text prompts keep the cache).
-  Prefill speed at the full 512K context is unmeasured.
+- Multimodal conversations use content-addressed dynamic image IDs for prefix caching and
+  skip re-encoding/shipping images that lie before the restore point on resumed turns, but
+  cold reloads from NVMe, new sessions and cache-off requests still re-encode every image in
+  the prompt. Prefill speed at the full 512K context is unmeasured.
 - An OdinLink cable occasionally drops a frame (an RX CRC error, around one per
   10^7 frames under load; the kernel log says `odl_tb5: RX CRC error`). `odl_ar3`
   detects and resends lost decode messages, but RCCL has no retransmit over
@@ -388,7 +444,7 @@ tools/ds41/            the OpenAI server, the TP engine and the launchers (+ CPU
   odl_peer_probe.py    per-boot OdinLink cable map, used by both controllers
   tp_sessions.py       shared-pool conversation slots and prefix auto-matching
   tp_disk.py           per-rank NVMe image store for spilled conversations
-patches/exllamav3/     14 ExLlamaV3 commits (git am) on PR #449
+patches/exllamav3/     19 ExLlamaV3 commits (git am) on PR #449
 patches/odinlink/      12 OdinLink-Five patches (git apply): driver fixes, multi-cable demux, RCCL plugin
 patches/linux/         thunderbolt core: source-XDomain protocol handlers (multi-cable fabric)
 odinlink-multilink/    builds and installs the patched core + driver for a kernel; RUNBOOK

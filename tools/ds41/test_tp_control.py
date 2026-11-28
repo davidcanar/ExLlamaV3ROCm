@@ -809,6 +809,73 @@ def test_moe_tensor_split_default(monkeypatch):
     assert tp_engine.moe_tensor_split_wanted(2)
 
 
+def test_hello_ok_reports_dspark_tp():
+    """hello_ok carries whether the worker loaded a TP-split DSpark drafter."""
+    for dtp in (False, True):
+        be = ScriptedBackend([1, 2, 3])
+        if dtp:
+            be.dspark_tp = True
+        port = free_port()
+        errors = []
+        t = _worker_thread(be, port, errors)
+        cli = tp_engine.ControlChannel.listen("127.0.0.1", port, accept_timeout=20.0)
+        ok = _hello(cli)
+        assert ok["op"] == "hello_ok" and ok["dspark_tp"] is dtp
+        cli.send({"op": "shutdown"})
+        t.join(10.0)
+        assert not t.is_alive() and not errors
+        cli.close()
+
+
+def test_dspark_tp_default(monkeypatch):
+    """TP-split DSpark drafter defaults on at world size >= 3 and off at TP=2;
+    EXL3_TP_DSPARK_TP overrides either way."""
+    monkeypatch.delenv("EXL3_TP_DSPARK_TP", raising=False)
+    assert tp_engine.dspark_tp_wanted(3) and not tp_engine.dspark_tp_wanted(2)
+    monkeypatch.setenv("EXL3_TP_DSPARK_TP", "0")
+    assert not tp_engine.dspark_tp_wanted(3)
+    monkeypatch.setenv("EXL3_TP_DSPARK_TP", "1")
+    assert tp_engine.dspark_tp_wanted(2)
+
+
+def test_dspark_tp_draft_and_refresh_roundtrip():
+    """With dspark_tp=True, rank 0 dispatches a 'draft' control op to rank 1 before each k_cap>0
+    round (skipping k_cap==0), and rank 1 refreshes its drafter KV on every accept."""
+    class _DSparkTPBackend(ScriptedSpecBackend):
+        dspark_tp = True
+        def draft(self, anchor, position, k_cap, slot=None):
+            return super().draft(anchor, position, k_cap)
+        def refresh_draft_kv(self, taps, accepted, position, slot=None):
+            return super().refresh_draft_kv(taps, accepted, position)
+
+    script = ids_of("0123456789abcdefghij")
+    be0 = _DSparkTPBackend(script, draft_wrong={(0, 2)})
+    be1 = _DSparkTPBackend(script, draft_wrong={(0, 2)})
+    port = free_port()
+    errors = []
+    t = _worker_thread(be1, port, errors)
+    cli = tp_engine.ControlChannel.listen("127.0.0.1", port, accept_timeout=20.0)
+    ok = _hello(cli, dspark=True)
+    assert ok["op"] == "hello_ok" and ok["dspark_tp"] is True
+    engine = tp_engine.TPEngine(be0, cli, DetokByteTokenizer(), ctx=256)
+    async def run():
+        return "".join([piece async for piece in engine.generate(
+            "", prompt_ids=list(ids_of("p!")), max_tokens=7, temperature=0.0, top_p=1.0, stop=[], speculative=True)])
+    try:
+        assert asyncio.run(run()) == "0123456"
+    finally:
+        cli.send({"op": "shutdown"})
+        t.join(10.0)
+        cli.close()
+    assert not t.is_alive() and not errors
+    d0 = [c for c in be0.calls if c[0] == "draft"]
+    d1 = [c for c in be1.calls if c[0] == "draft"]
+    assert d0 == d1 and len(d0) >= 2 and all(c[3] > 0 for c in d0)
+    r0 = [c for c in be0.calls if c[0] == "refresh"]
+    r1 = [c for c in be1.calls if c[0] == "refresh"]
+    assert r0 == r1 and len(r0) == len(be0.round_log)
+
+
 def test_spec_round_and_accept_framing_roundtrip():
     """round/accept frames (window = list of ints) round-trip byte-exact through the channel."""
     port = free_port()

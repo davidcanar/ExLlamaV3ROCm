@@ -35,6 +35,12 @@ export EXL3_TP_ODL_AR2=0
 # cable, stream-ordered, no host sync; ~40 us vs ~170 us for 3-rank RCCL at 10 KB). Prefill-sized
 # collectives stay on RCCL. Every rank must agree (the setup is collective and falls back to RCCL
 # on all ranks if any rank has it off). Build: ~/exl3ds4/odl_ar3/build.sh on every box.
+# Cap PyTorch OpenMP threads well below 32 logical CPUs so tiny CPU ops never
+# barrier-stall against odl_ar3's 2 spinning progress threads.
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8}
+export MKL_NUM_THREADS=${MKL_NUM_THREADS:-8}
+export OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-8}
+export EXL3_TP_SPIN_RECV=${EXL3_TP_SPIN_RECV:-15}
 export EXL3_TP_ODL_AR3=${EXL3_TP_ODL_AR3:-1}
 # Conversation cache as on TP=2 (exl3ds4.sh): 4 slots share the one 512K pool, a returning
 # conversation is matched by its prompt prefix, and when all slots are hot the least-recently-
@@ -64,7 +70,13 @@ export EXL3_TP_DISK_TIMEOUT=${EXL3_TP_DISK_TIMEOUT:-300}
 # SSE keep-alive: a long prefill (100K tokens is minutes) sends no data, and clients with a read
 # timeout drop the stream (which cancels the job). Rank 0 only: it is the HTTP layer.
 export KYOJIN_SSE_PING_S=${KYOJIN_SSE_PING_S:-30}
-export EXL3_TP_BUDGETS=${EXL3_TP_BUDGETS:-100,100,100}
+export EXL3_TP_BUDGETS=${EXL3_TP_BUDGETS:-101,101,98}
+# Hybrid shared-expert TP split + fold: bsz==1 uses 4-launch pre-rotated fold, bsz>=2
+# (DSpark verify) uses multi-row shared GEMV + fused merge; EXL3_MOE_DEC_FUSE_IN=0 avoids
+# APU power-throttling from redundant per-block LDS rotations.
+export EXL3_ROCM_MOE_SH_FOLD=${EXL3_ROCM_MOE_SH_FOLD:-1}
+export EXL3_ROCM_MOE_SH_FOLD_MAX_BSZ=${EXL3_ROCM_MOE_SH_FOLD_MAX_BSZ:-1}
+export EXL3_MOE_DEC_FUSE_IN=${EXL3_MOE_DEC_FUSE_IN:-0}
 # Model selection: the 3.5 bpw quant when this box has it (TP=3 has the room, ~80 GiB of
 # weights per rank), else the 2.9 bpw one in $ROOT/model; export EXL3_TP_MODEL_DIR to serve
 # another checkpoint. Paths must mirror on every box: tp3_start.sh resolves the folder once

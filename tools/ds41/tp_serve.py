@@ -170,6 +170,12 @@ def build_tp_engine(args: argparse.Namespace) -> Any:
         raise SystemExit(f"tp-serve: MoE layout mismatch with rank 1 (rank 0 moe_tensor_split={here_ts}, "
                          f"rank 1 {bool(reply.get('moe_tensor_split', False))}); restart BOTH ranks with "
                          "the same tools/ds41 and EXL3_TP_MOE_TENSOR_SPLIT")
+    here_dtp = bool(getattr(backend, "dspark_tp", False))
+    if bool(reply.get("dspark_tp", False)) != here_dtp:
+        startup_health.abort("rank 1 DSpark TP mismatch")
+        raise SystemExit(f"tp-serve: DSpark TP mismatch with rank 1 (rank 0 dspark_tp={here_dtp}, "
+                         f"rank 1 {bool(reply.get('dspark_tp', False))}); restart BOTH ranks with "
+                         "the same EXL3_TP_DSPARK_TP")
     if proto >= tp_engine.PROTO_SESSIONS:
         if int(reply.get("sessions", -1)) != sessions:
             startup_health.abort("rank 1 session count mismatch")

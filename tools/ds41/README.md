@@ -570,6 +570,19 @@ combined sessions+disk run: **44 passed**.
 | `EXL3_DSV4_CAND_ROWS` | 1 | candidate-reader indexer layers score per row from fixed-width block lists (no host syncs); 0 = union path |
 | `EXL3_ENGRAM_PREFETCH` | 1 | stage the Engram table rows on a worker thread at the start of each pass |
 | `EXL3_ROCM_MOE_DECODE_RANGE` | 1 | TP expert-range shards use the RDNA MoE decode kernels; 0 = the cooperative kernels (patch `0012`) |
+| `EXL3_TP_MOE_TENSOR_SPLIT` | 1 (TP=3) / 0 (TP=2) | split every routed expert's intermediate width across ranks instead of expert parallelism; every rank must match (`hello_ok`) |
+| `EXL3_ROCM_MOE_SH_FOLD` | 1 (TP=3 launchers) | split the 6-bit shared experts across ranks and fold them into RDNA MoE decode (patch `0016`) |
+| `EXL3_ROCM_MOE_SH_FOLD_MAX_BSZ` | 1 (TP=3 launchers) | max batch size using 4-launch pre-rotated shared fold; `bsz >= 2` uses multi-row `run_bszN` + fused `exl3_rocm_moe_merge_shared` |
+| `EXL3_MOE_DEC_FUSE_IN` | 0 (TP=3 launchers) | keep 0 on Strix Halo APUs: in-kernel LDS input rotation power-throttles at `bsz >= 2` |
+| `EXL3_TP_DSPARK_TP` | 1 (TP=3) / 0 (TP=2) | shard the DSpark drafter across all TP ranks (patch `0018`, +6.4 GiB free VRAM on Box1); `0` keeps the rank-0-only drafter; every rank must match (`hello_ok`) |
+| `EXL3_ENGRAM_SCALE_RAM` | `first` (library) | keep `layers.1.engram.embed.scale` RAM-resident (~3.07 GiB) while `layers.14` streams behind layers 0..13 (patch `0017`) |
+| `EXL3_ROW_PREFETCH_SERIAL` | 1 (library) | serialize `GatherPool::call_mx` prefetch queue so `layers.1.engram` finishes before `layers.14.engram` (patch `0017`) |
+| `EXL3_HC_FOLD` | 1 (library) | fold `hc_apply` + `D=5120` `RMSNorm` into `hc_mix_fused` under TP + `export_state_layers` (patches `0017`, `0019`) |
+| `EXL3_BC_DSA` | 1 (library) | enable C++ AOT `BC_DSV4Attention` fastpath for `q_head_norm=False` and shared KV/indexer layers (patch `0019`; keep `EXL3_GRAPHS=0` on ROCm) |
+| `EXL3_DSA_N_SPLITS` | 8 (library) | cap `n_splits` in eager `dsa_triton` (patch `0017`) |
+| `OMP_NUM_THREADS` / `MKL_` / `OPENBLAS_` | 8 (TP=3 launchers) | cap OpenMP threads well below 32 logical CPUs so tiny CPU ops do not barrier-contend with `odl_ar3`'s two spinning threads |
+| `EXL3_TP_SPIN_RECV` | 15 (TP=3 launchers) | spin-poll interval for TP worker IPC recv |
+| `EXL3_TP_PROFILE` | 0 | opt-in CUDA-event + wall decode profiler (`exllamav3/util/tp_prof.py`, patch `0017`) |
 | `EXL3_TP_PREFIX_CACHE` | 1 | reuse cached prompt prefixes across requests in the single-session engine (rank 0 only; rank 1 follows the frames); at S>=2 caching is per conversation by design, so use `"cache_prompt": false` or roll back to S=1 |
 | `EXL3_TP_PREFIX_SLOTS` | 2 | recurrent-state checkpoints kept per conversation (LRU; 32 MiB of host RAM each, on both ranks: the last prompt and the last reply end) |
 | `EXL3_TP_PREFIX_MIN` | 256 | shortest prefix worth a checkpoint, in tokens |

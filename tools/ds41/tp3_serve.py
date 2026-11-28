@@ -182,6 +182,12 @@ def build_tp_engine(args: argparse.Namespace) -> Any:
                              f"moe_tensor_split={here_ts}, worker "
                              f"{bool(reply.get('moe_tensor_split', False))}); restart ALL ranks with "
                              "the same tools/ds41 and EXL3_TP_MOE_TENSOR_SPLIT (tp3_start.sh forwards it)")
+        here_dtp = bool(getattr(backend, "dspark_tp", False))
+        if bool(reply.get("dspark_tp", False)) != here_dtp:
+            startup_health.abort(f"worker {i + 1} DSpark TP mismatch")
+            raise SystemExit(f"tp3-serve: DSpark TP mismatch with worker {i + 1} (rank 0 "
+                             f"dspark_tp={here_dtp}, worker {bool(reply.get('dspark_tp', False))}); "
+                             "restart ALL ranks with the same EXL3_TP_DSPARK_TP")
         if proto >= tp_engine.PROTO_SESSIONS:
             if int(reply.get("sessions", -1)) != sessions:
                 startup_health.abort(f"worker {i + 1} session count mismatch")
