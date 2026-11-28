@@ -1,0 +1,811 @@
+From aa7bdfa45efe05eb28c3a34eeee2f1ae24394616 Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Fri, 27 Nov 2026 16:59:26 -0700
+Subject: [PATCH 19/19] DSV4 decode: k-norm-only rope, D=5120 folded HC norm,
+ x_fan, and BC_DSV4Attention
+
+Reduce non-MoE decode launch and kernel overhead on DeepSeek-V4.1-Flash:
+- rope.cu: support k_norm without q_norm in a single fused launch when
+  q_head_norm=False.
+- hc_fuse.cuh, hc_mix.cu, hyperconnections.py: lift the folded RMSNorm
+  width limit from D/4 <= 1024 to <= 2048 (D <= 8192), folding all 79
+  hc_apply and 80 D=5120 RMSNorm launches into hc_mix_fused (bit-exact).
+- dsv4.py: unlock _build_x_fan batched input projection across 39/40
+  layers (guarding gate-less compress_rate=1 compressors like layer 20).
+- dsv4_attn.{h,cpp}, dsv4_attn_bc.h, bc_dsa.py, dsv4.py: enable the C++
+  AOT BC_DSV4Attention fastpath (EXL3_BC_DSA=1, EXL3_GRAPHS=0) for
+  q_head_norm=False and shared KV/indexer layers (36/40 dense, 32/40
+  top-k via shared_indices).
+
+Signed-off-by: David Canar <davidcanar@gmail.com>
+---
+ exllamav3/exllamav3_ext/hc_fuse.cuh           |  62 ++++-----
+ exllamav3/exllamav3_ext/hc_mix.cu             |   2 +-
+ .../exllamav3_ext/libtorch/dsv4_attn.cpp      |  49 ++++---
+ exllamav3/exllamav3_ext/libtorch/dsv4_attn.h  |   6 +-
+ .../exllamav3_ext/libtorch/dsv4_attn_bc.h     |   4 +-
+ exllamav3/exllamav3_ext/rope.cu               |  31 +++--
+ exllamav3/modules/attention_fn/bc_dsa.py      | 124 +++++++++++-------
+ exllamav3/modules/dsv4.py                     |  61 ++++++---
+ exllamav3/modules/hyperconnections.py         |   2 +-
+ 9 files changed, 208 insertions(+), 133 deletions(-)
+
+diff --git a/exllamav3/exllamav3_ext/hc_fuse.cuh b/exllamav3/exllamav3_ext/hc_fuse.cuh
+index e5ef37f1..42c21787 100644
+--- a/exllamav3/exllamav3_ext/hc_fuse.cuh
++++ b/exllamav3/exllamav3_ext/hc_fuse.cuh
+@@ -53,44 +53,47 @@ __device__ __forceinline__ void hc_finalize_norm_row
+     const int r
+ )
+ {
+-    __shared__ half2 sh_norm_x[2048];
++    __shared__ half2 sh_norm_x[4096];
+     __shared__ float sh_sums[32];
+     const int D4 = D / 4;
+ 
+-    // Issue every stream load of this thread first, then the unfused kernel's arithmetic
++    // Issue stream loads in chunks of NIT * nth (supports D <= 8192 / D4 <= 2048 without register growth)
+     constexpr int NIT = 5;
+-    float4 sv[NIT][H];
+-    #pragma unroll
+-    for (int it = 0; it < NIT; ++it)
++    half2* out2 = (half2*) collapsed_row;
++    for (int base = 0; base < D4; base += NIT * nth)
+     {
+-        const int c = tid + it * nth;
+-        if (!sink_warp && c < D4)
++        float4 sv[NIT][H];
++        #pragma unroll
++        for (int it = 0; it < NIT; ++it)
+         {
+-            #pragma unroll
+-            for (int h = 0; h < H; ++h) sv[it][h] = s4[(size_t) h * D4 + c];
++            const int c = base + tid + it * nth;
++            if (!sink_warp && c < D4)
++            {
++                #pragma unroll
++                for (int h = 0; h < H; ++h) sv[it][h] = s4[(size_t) h * D4 + c];
++            }
+         }
+-    }
+-    half2* out2 = (half2*) collapsed_row;
+-    #pragma unroll
+-    for (int it = 0; it < NIT; ++it)
+-    {
+-        const int c = tid + it * nth;
+-        if (sink_warp || c >= D4) continue;
+-        float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+         #pragma unroll
+-        for (int h = 0; h < H; ++h)
++        for (int it = 0; it < NIT; ++it)
+         {
+-            o.x = fmaf(pre_r[h], sv[it][h].x, o.x);
+-            o.y = fmaf(pre_r[h], sv[it][h].y, o.y);
+-            o.z = fmaf(pre_r[h], sv[it][h].z, o.z);
+-            o.w = fmaf(pre_r[h], sv[it][h].w, o.w);
++            const int c = base + tid + it * nth;
++            if (sink_warp || c >= D4) continue;
++            float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++            #pragma unroll
++            for (int h = 0; h < H; ++h)
++            {
++                o.x = fmaf(pre_r[h], sv[it][h].x, o.x);
++                o.y = fmaf(pre_r[h], sv[it][h].y, o.y);
++                o.z = fmaf(pre_r[h], sv[it][h].z, o.z);
++                o.w = fmaf(pre_r[h], sv[it][h].w, o.w);
++            }
++            half2 o01 = __floats2half2_rn(o.x, o.y);
++            half2 o23 = __floats2half2_rn(o.z, o.w);
++            out2[c * 2] = o01;
++            out2[c * 2 + 1] = o23;
++            sh_norm_x[c * 2] = o01;
++            sh_norm_x[c * 2 + 1] = o23;
+         }
+-        half2 o01 = __floats2half2_rn(o.x, o.y);
+-        half2 o23 = __floats2half2_rn(o.z, o.w);
+-        out2[c * 2] = o01;
+-        out2[c * 2 + 1] = o23;
+-        sh_norm_x[c * 2] = o01;
+-        sh_norm_x[c * 2 + 1] = o23;
+     }
+     __syncthreads();
+ 
+@@ -124,9 +127,8 @@ __device__ __forceinline__ void hc_finalize_norm_row
+ 
+     for (int vw = warp; vw < n_vw; vw += blockDim.x / 32)
+     {
+-        const int col = vw * 32 + lane;
+         float sum = 0.0f;
+-        if (col < columns)
++        for (int col = vw * 32 + lane; col < columns; col += T)
+         {
+             float4 x4 = read_x(col);
+             sum = fma(x4.x, x4.x, sum);
+diff --git a/exllamav3/exllamav3_ext/hc_mix.cu b/exllamav3/exllamav3_ext/hc_mix.cu
+index c99e956a..f085a9e2 100644
+--- a/exllamav3/exllamav3_ext/hc_mix.cu
++++ b/exllamav3/exllamav3_ext/hc_mix.cu
+@@ -907,7 +907,7 @@ static void hc_mix_launch
+ 
+     bool half_out = collapsed.dtype() == at::kHalf;
+     if (pend || nrm) TORCH_CHECK(!head && half_out, "hc_mix: folds are for the half-output mix");
+-    if (nrm) TORCH_CHECK(D / 4 <= 1024, "hc_mix: folded norm needs D <= 4096");
++    if (nrm) TORCH_CHECK(D / 4 <= 2048, "hc_mix: folded norm needs D <= 8192");
+     if (pre_out)
+     {
+         TORCH_CHECK(!head && !pend && !nrm, "hc_mix: carried pre weights are for the plain mix");
+diff --git a/exllamav3/exllamav3_ext/libtorch/dsv4_attn.cpp b/exllamav3/exllamav3_ext/libtorch/dsv4_attn.cpp
+index 294603e5..ad9a2099 100644
+--- a/exllamav3/exllamav3_ext/libtorch/dsv4_attn.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/dsv4_attn.cpp
+@@ -77,14 +77,18 @@ void BC_DSV4Attention::run_gr
+     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+     int D = head_dim;
+     bool has_comp = comp_bc != nullptr;
++    bool has_pool = pool_c.has_value();
++    bool has_idx_score = idx_weights_w.has_value();
+     bool topk_regime = regime == 1;
+ 
+     // Stage x (the only per-call input pointer). x_st is padded to >= 8 rows so the wts
+     // hgemm can run full-height (cuBLASLt's M = 2..7 kernel choice is ~13x slower);
+     // every other consumer reads the seq-row view
+     at::Tensor x2 = x.view({seq, hidden_size});
+-    at::Tensor x_rows = s.x_st.narrow(0, 0, seq);
+-    copy2d_gr(x2, x_rows, graph);
++    bool need_stage_x = (graph != nullptr) || (topk_regime && has_idx_score);
++    at::Tensor x_rows = need_stage_x ? s.x_st.narrow(0, 0, seq) : x2;
++    if (need_stage_x)
++        copy2d_gr(x2, x_rows, graph);
+ 
+     // x-side projections: single per-matrix-N mgemm over [q_a, wkv, comp pair, idx pair]
+     // when the fan is available (uniform bits/format), else individual gemms
+@@ -162,10 +166,10 @@ void BC_DSV4Attention::run_gr
+         }
+     }
+ 
+-    int ec = has_comp ? (pos + seq) / m : 0;
++    int ec = has_pool ? (pos + seq) / m : 0;
+ 
+-    // Long-ctx regime: indexer scoring + capture-safe top-k selection
+-    if (topk_regime)
++    // Long-ctx regime: indexer scoring + capture-safe top-k selection (skipped when shared_indices supplied)
++    if (topk_regime && has_idx_score)
+     {
+         exl3_gemm_gr(s.qres_st, idx_wq_b->trellis, s.qidx_st.value(), idx_wq_b->suh,
+                      s.xh_b, idx_wq_b->svh, -1, idx_wq_b->mcg, idx_wq_b->mul1, 0, graph);
+@@ -228,8 +232,8 @@ void BC_DSV4Attention::run_gr
+             (void*) s.q_st.data_ptr(),
+             (void*) ring.data_ptr(),
+             (void*) s.kv_st.data_ptr(),
+-            (void*) (has_comp ? pool_c.value().data_ptr() : s.kv_st.data_ptr()),
+-            (void*) (has_comp ? pool_r.value().data_ptr() : s.kv_st.data_ptr()),
++            (void*) (has_pool ? pool_c.value().data_ptr() : s.kv_st.data_ptr()),
++            (void*) (has_pool ? pool_r.value().data_ptr() : s.kv_st.data_ptr()),
+             (void*) pool_bt.data_ptr(),
+             (void*) (topk_regime ? s.indices_st.value().data_ptr() : pool_bt.data_ptr()),
+             (void*) s.ws_ml.data_ptr(),
+@@ -294,12 +298,14 @@ void BC_DSV4Attention::run_gr
+     }
+     else
+     {
+-        // Per-group 2D transpose into (seq, G * o_lora)
+-        for (int g = 0; g < o_groups; ++g)
++        // Single-kernel transpose copy (same pattern as BC_DSV4BatchAttention)
+         {
+-            at::Tensor src = s.woa_c_st.select(0, g);
+-            at::Tensor dst = s.woa_t_st.narrow(1, g * o_lora, o_lora);
+-            copy2d_gr(src, dst, graph);
++            c10::optional<c10::cuda::CUDAStreamGuard> sg;
++            if (graph)
++                sg.emplace(c10::cuda::getStreamFromExternal(
++                    graph->capture_stream, s.woa_t_st.device().index()));
++            s.woa_t_st.view({(int64_t) seq, (int64_t) o_groups, (int64_t) o_lora})
++                .copy_(s.woa_c_st.transpose(0, 1));
+         }
+         wo_b_in = s.woa_t_st;
+     }
+@@ -624,7 +630,7 @@ at::Tensor BC_DSV4BatchAttention::run(const at::Tensor& x, int B, int S)
+     return s.y_st;
+ }
+ 
+-at::Tensor BC_DSV4Attention::run(const at::Tensor& x, int pos, int win_beg, int regime)
++at::Tensor BC_DSV4Attention::run(const at::Tensor& x, int pos, int win_beg, int regime, c10::optional<at::Tensor> shared_indices)
+ {
+     py::gil_scoped_release release;
+     c10::cuda::CUDAGuard device_guard(x.device());
+@@ -634,6 +640,17 @@ at::Tensor BC_DSV4Attention::run(const at::Tensor& x, int pos, int win_beg, int
+     Slot& s = slot(seq, regime);
+     TORCH_CHECK(s.configured, "BC_DSV4Attention: slot not configured");
+ 
++    bool has_pool = pool_c.has_value();
++    bool has_idx_score = idx_weights_w.has_value();
++    if (regime == 1 && !has_idx_score)
++    {
++        TORCH_CHECK(shared_indices.has_value(), "BC_DSV4Attention: shared_indices required for shared topk regime");
++        const at::Tensor& src = shared_indices.value();
++        at::Tensor& dst = s.indices_st.value();
++        int64_t cols = std::min(src.size(1), dst.size(1));
++        dst.narrow(1, 0, cols).copy_(src.narrow(1, 0, cols), true);
++    }
++
+     if (s.graph->disabled || (!s.graph->ready && !s.graph->ready_to_record))
+     {
+         run_gr(x, seq, regime, pos, win_beg, s, nullptr);
+@@ -648,14 +665,14 @@ at::Tensor BC_DSV4Attention::run(const at::Tensor& x, int pos, int win_beg, int
+         capture.finish();
+     }
+ 
+-    int ec = comp_bc ? (pos + seq) / m : 0;
++    int ec = has_pool ? (pos + seq) / m : 0;
+     int n_prev = std::min(std::min(window - 1, pos - win_beg), pos);
+     int win_floor = pos - n_prev;
+ 
+     // Params must be passed in RECORD (capture) order: x staging, then the indexer sites
+-    // (topk regime), then split, then combine
++    // (topk regime when this layer owns indexer scoring), then split, then combine
+     auto args = std::vector<PPTR> { PPTR(GP_copy2d_src, (void*) x.data_ptr()) };
+-    if (regime == 1)
++    if (regime == 1 && has_idx_score)
+     {
+         args.emplace_back(GP_dsa_T,         (void*) (uintptr_t) (uint32_t) ec);
+         args.emplace_back(GP_dsa_qpos,      (void*) (uintptr_t) (uint32_t) pos);   // indexer
+diff --git a/exllamav3/exllamav3_ext/libtorch/dsv4_attn.h b/exllamav3/exllamav3_ext/libtorch/dsv4_attn.h
+index d69d7143..9c9660e7 100644
+--- a/exllamav3/exllamav3_ext/libtorch/dsv4_attn.h
++++ b/exllamav3/exllamav3_ext/libtorch/dsv4_attn.h
+@@ -45,7 +45,7 @@ struct BC_DSV4Attention
+ 
+     // Tables
+     at::Tensor q_norm_w;         // (q_lora)
+-    at::Tensor q_ones;           // (hd) unweighted q head norm
++    c10::optional<at::Tensor> q_ones; // (hd) unweighted q head norm (nullopt when q_head_norm=false)
+     at::Tensor kv_norm_w;        // (hd)
+     at::Tensor inv_freq;         // (rd / 2) fp32, layer's rope table
+     at::Tensor inv_freq_neg;     // negated (derot)
+@@ -116,7 +116,7 @@ struct BC_DSV4Attention
+         std::shared_ptr<BC_DSV4Compressor> _idx_bc,
+         at::Tensor _woa_trellis, at::Tensor _woa_suh, at::Tensor _woa_svh,
+         at::Tensor _woa_indices, int _woa_k, bool _woa_mcg, bool _woa_mul1,
+-        at::Tensor _q_norm_w, at::Tensor _q_ones, at::Tensor _kv_norm_w,
++        at::Tensor _q_norm_w, c10::optional<at::Tensor> _q_ones, at::Tensor _kv_norm_w,
+         at::Tensor _inv_freq, at::Tensor _inv_freq_neg, at::Tensor _sinks,
+         at::Tensor _ring,
+         c10::optional<at::Tensor> _comp_buf_kv, c10::optional<at::Tensor> _comp_buf_gate,
+@@ -193,7 +193,7 @@ struct BC_DSV4Attention
+                 Slot& s, class Graph* graph);
+ 
+     // Returns the y static (seq, hidden) fp32; consumed by the caller before the next replay
+-    at::Tensor run(const at::Tensor& x, int pos, int win_beg, int regime);
++    at::Tensor run(const at::Tensor& x, int pos, int win_beg, int regime, c10::optional<at::Tensor> shared_indices = {});
+ };
+ 
+ 
+diff --git a/exllamav3/exllamav3_ext/libtorch/dsv4_attn_bc.h b/exllamav3/exllamav3_ext/libtorch/dsv4_attn_bc.h
+index 0020092c..ca521816 100644
+--- a/exllamav3/exllamav3_ext/libtorch/dsv4_attn_bc.h
++++ b/exllamav3/exllamav3_ext/libtorch/dsv4_attn_bc.h
+@@ -6,7 +6,7 @@ py::class_<BC_DSV4Attention, std::shared_ptr<BC_DSV4Attention>>(m, "BC_DSV4Atten
+         std::shared_ptr<BC_LinearEXL3>, c10::optional<at::Tensor>,
+         std::shared_ptr<BC_DSV4Compressor>, std::shared_ptr<BC_DSV4Compressor>,
+         at::Tensor, at::Tensor, at::Tensor, at::Tensor, int, bool, bool,
+-        at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
++        at::Tensor, c10::optional<at::Tensor>, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+         at::Tensor,
+         c10::optional<at::Tensor>, c10::optional<at::Tensor>, c10::optional<at::Tensor>,
+         c10::optional<at::Tensor>, c10::optional<at::Tensor>,
+@@ -21,7 +21,7 @@ py::class_<BC_DSV4Attention, std::shared_ptr<BC_DSV4Attention>>(m, "BC_DSV4Atten
+ )
+ .def("needs_configure", &BC_DSV4Attention::needs_configure)
+ .def("configure_slot", &BC_DSV4Attention::configure_slot)
+-.def("run", &BC_DSV4Attention::run);
++.def("run", &BC_DSV4Attention::run, py::arg("x"), py::arg("pos"), py::arg("win_beg"), py::arg("regime"), py::arg("shared_indices") = c10::nullopt);
+ 
+ py::class_<BC_DSV4BatchAttention, std::shared_ptr<BC_DSV4BatchAttention>>(m, "BC_DSV4BatchAttention").def
+ (
+diff --git a/exllamav3/exllamav3_ext/rope.cu b/exllamav3/exllamav3_ext/rope.cu
+index 35829b90..15a84737 100644
+--- a/exllamav3/exllamav3_ext/rope.cu
++++ b/exllamav3/exllamav3_ext/rope.cu
+@@ -198,9 +198,10 @@ void rope_kernel
+             __syncthreads();
+         };
+ 
+-        // RMS Norm
++        // RMS Norm (per-head gated by norm_weight != nullptr so q_norm or k_norm may be passed independently)
+         auto apply_norm = [&] ()
+         {
++            const bool do_norm = active && norm_weight != nullptr;
+             half2 *tptr = (half2*)(sh_head + t * 2);
+             int lane_id = threadIdx.x % 32;
+             int warp_id = threadIdx.x / 32;
+@@ -212,7 +213,7 @@ void rope_kernel
+             float v1 = 0.0f;
+             float v2 = 0.0f;
+             float sum = 0.0f;
+-            if (active)
++            if (do_norm)
+             {
+                 v = *tptr;
+                 v1 = __low2float(v);
+@@ -223,7 +224,7 @@ void rope_kernel
+             }
+             __syncthreads();
+ 
+-            if (active)
++            if (do_norm)
+             {
+                 sum = sums[warps * t_head];
+                 for (int i = 1; i < warps; ++i) sum += sums[warps * t_head + i];
+@@ -236,7 +237,7 @@ void rope_kernel
+ 
+             // Downcast, apply weight and store. Lanes past head_dim / 2 (block rounded up to whole warps)
+             // hold padding and must not read the weight
+-            if (active && t * 2 < head_dim)
++            if (do_norm && t * 2 < head_dim)
+             {
+                 if constexpr (norm_bf16)
+                 {
+@@ -277,7 +278,7 @@ void rope_kernel
+ 
+         // Do the things
+         load_head();
+-        if (q_norm) apply_norm();
++        if (q_norm || k_norm) apply_norm();
+         apply_rope();
+         if (l4_scaling != 1.0f) apply_l4_scaling(head_idx < num_heads_q ? l4_scaling : 1.0f);
+         store_head();
+@@ -416,19 +417,21 @@ void rope_gr
+     void* k_norm_ptr = (void*) OPTPTR(k_norm);
+     bool norm_fp16 = true;
+     bool norm_bf16 = false;
+-    // The kernel normalizes k heads only when q heads are, and then reads k_norm unguarded
+-    TORCH_CHECK(q_norm.has_value() || !k_norm.has_value(), "rope: k_norm requires q_norm");
+-    TORCH_CHECK(!q_norm.has_value() || !k.has_value() || k_norm.has_value(), "rope: q_norm with k requires k_norm");
+-    if (q_norm.has_value())
++    TORCH_CHECK(!k_norm.has_value() || k.has_value(), "rope: k_norm requires k");
++    if (q_norm.has_value() || k_norm.has_value())
+     {
+         TORCH_CHECK(head_dim > 0, "rope: q/k norm over an empty head_dim");
+-        TORCH_CHECK_DIM(q_norm.value(), 1);
+-        TORCH_CHECK(q_norm.value().size(0) == head_dim, "q_norm is incorrect size");
+-        norm_bf16 = q_norm.value().dtype() == at::kBFloat16;
+-        norm_fp16 = q_norm.value().dtype() == at::kHalf;
++        auto n_dt = q_norm.has_value() ? q_norm.value().dtype() : k_norm.value().dtype();
++        norm_bf16 = n_dt == at::kBFloat16;
++        norm_fp16 = n_dt == at::kHalf;
++        if (q_norm.has_value())
++        {
++            TORCH_CHECK_DIM(q_norm.value(), 1);
++            TORCH_CHECK(q_norm.value().size(0) == head_dim, "q_norm is incorrect size");
++        }
+         if (k_norm.has_value())
+         {
+-            TORCH_CHECK(k_norm.value().dtype() == q_norm.value().dtype(), "q_norm and k_norm must be same dtype");
++            TORCH_CHECK(k_norm.value().dtype() == n_dt, "q_norm and k_norm must be same dtype");
+             TORCH_CHECK(k_norm.value().dim() == 1 && k_norm.value().size(0) == head_dim, "k_norm is incorrect size");
+         }
+     }
+diff --git a/exllamav3/modules/attention_fn/bc_dsa.py b/exllamav3/modules/attention_fn/bc_dsa.py
+index a736f197..37788a62 100644
+--- a/exllamav3/modules/attention_fn/bc_dsa.py
++++ b/exllamav3/modules/attention_fn/bc_dsa.py
+@@ -64,13 +64,19 @@ class BCDsa:
+         self.H = m.num_q_heads
+         self.G = m.o_groups
+         self.o_lora = m.wo_a[0].out_features
+-        self.m_rate = m.compress_rate if m.compressor is not None else 1
+-        self.window = m.sliding_window
++        if getattr(m, "idx_wk", None) is not None or (m.compressor is not None and m.compressor.wgate is None):
++            raise RuntimeError("idx_wk layers use eager path")
+         self.has_comp = m.compressor is not None
++        self.has_pool = m.kv_source is not None and kl is not None
+         self.has_idx = m.indexer is not None
++        self.has_shared_idx = (m.indexer_mode == "shared")
++        self.m_rate = m.compress_rate if self.has_pool else 1
++        self.window = m.sliding_window
+         self.kl = kl
+-        self.pool_bits = kl.k_bits if (self.has_comp and kl.quant) else 0
+-        self.epp = kl.epp if self.has_comp else PAGE_SIZE
++        if self.has_pool and kl.pool_r.device != self.device:
++            raise RuntimeError("shared pool on another device")
++        self.pool_bits = kl.k_bits if (self.has_pool and kl.quant) else 0
++        self.epp = kl.epp if self.has_pool else PAGE_SIZE
+         self.slot = rs.slot
+         slot = rs.slot
+ 
+@@ -80,6 +86,8 @@ class BCDsa:
+             raise RuntimeError("compressor BC missing")
+         if self.has_idx and m.indexer.bc is None:
+             raise RuntimeError("indexer BC missing")
++        if not getattr(m, "woa_multi_ready", False) and m.device is not None:
++            m._build_woa_multi()
+         if m.wo_a_multi is None:
+             raise RuntimeError("wo_a multilinear missing")
+         for lin in [m.q_a, m.q_b, m.wkv, m.wo_b] + ([m.idx_wq_b] if self.has_idx else []):
+@@ -101,20 +109,27 @@ class BCDsa:
+         # (state, device). The graphs bake the bt pointer; its CONTENT is refreshed once
+         # per job step (the job's table row can gain valid columns as the batch table
+         # widens, and a new job on the slot brings a new table)
+-        num_pages = rs.cache.max_num_tokens // PAGE_SIZE
+-        key = ("bc_dsa_pos", self.device)
+         store = rs.__dict__.setdefault("_bc_dsa_pos", {})
+-        if key not in store:
+-            store[key] = (
++        pkey = ("bc_dsa_pos", self.device)
++        if pkey not in store:
++            store[pkey] = (
+                 torch.zeros(1, dtype = torch.int32, device = self.device),
+                 torch.zeros(1, dtype = torch.int32, device = self.device),
+                 torch.zeros(2, dtype = torch.int32, pin_memory = True),
+                 [-1, -1],   # host mirror (pos, ring_beg)
+-                torch.zeros(num_pages, dtype = torch.int32, device = self.device),
+-                [-1, -1],   # bt mirror (state serial, pos)
+             )
+-        self.pos_dev, self.rb_dev, self.pos_pin, self.pos_mirror, self.bt_st, self.bt_mirror \
+-            = store[key]
++        self.pos_dev, self.rb_dev, self.pos_pin, self.pos_mirror = store[pkey]
++        if self.has_pool:
++            num_pages = kl.num_pages
++            bkey = ("bc_dsa_bt", self.device)
++            if bkey not in store or store[bkey][0].shape[0] < num_pages:
++                store[bkey] = (
++                    torch.zeros(num_pages, dtype = torch.int32, device = self.device),
++                    [-1, -1, -1, -1],   # bt mirror (state serial, pos, width, ptr)
++                )
++            self.bt_st, self.bt_mirror = store[bkey]
++        else:
++            self.bt_st, self.bt_mirror = None, None
+ 
+         mu = m.wo_a_multi
+         q_lora = m.q_a.out_features
+@@ -148,8 +163,8 @@ class BCDsa:
+                 n = torch.tensor(self.fan_ns, dtype = torch.int32, device = dev),
+                 idx = torch.arange(len(fan_lins), dtype = torch.long, device = dev).unsqueeze(0),
+             )
+-        cap = kl.capacity if self.has_comp else PAGE_SIZE
+-        bt = self.bt_st.view(1, -1) if self.has_comp else \
++        cap = kl.capacity if self.has_pool else PAGE_SIZE
++        bt = self.bt_st.view(1, -1) if self.has_pool else \
+             torch.zeros((1, 1), dtype = torch.int32, device = self.device)
+ 
+         self.bc = ext.BC_DSV4Attention(
+@@ -159,14 +174,14 @@ class BCDsa:
+             m.indexer.bc if self.has_idx else None,
+             mu.ptrs_trellis, mu.ptrs_suh, mu.ptrs_svh, m.woa_indices,
+             mu.K, mu.mcg, mu.mul1,
+-            m.q_norm.weight.data, m.q_ones, m.kv_norm_w,
++            m.q_norm.weight.data, m.q_ones if m.q_head_norm else None, m.kv_norm_w,
+             m._rope_type(), m._rope_type_neg(), m.sinks,
+             rsl.ring[slot],
+             rsl.comp_buf_kv[slot] if self.has_comp else None,
+             rsl.comp_buf_gate[slot] if self.has_comp else None,
+             rsl.comp_ovl[slot] if (self.has_comp and rsl.comp_ovl is not None) else None,
+-            kl.pool_c_view() if self.has_comp else None,
+-            kl.pool_r.view(-1, kl.D_r) if self.has_comp else None,
++            kl.pool_c_view() if self.has_pool else None,
++            kl.pool_r.view(-1, kl.D_r) if self.has_pool else None,
+             rsl.idx_buf_kv[slot] if self.has_idx else None,
+             rsl.idx_buf_gate[slot] if self.has_idx else None,
+             rsl.idx_ovl[slot] if self.has_idx else None,
+@@ -176,7 +191,7 @@ class BCDsa:
+             self.G, self.o_lora,
+             m.index_n_heads if self.has_idx else 1,
+             m.index_head_dim if self.has_idx else 1,
+-            m.index_topk if self.has_idx else 1,
++            m.index_topk if (self.has_idx or self.has_shared_idx) else 1,
+             self.window, self.m_rate, self.epp, m.sm_scale, m.rms_norm_eps,
+             N_SPLITS, BLOCK_H,
+             self.fan["trellis"] if self.fan else None,
+@@ -191,10 +206,10 @@ class BCDsa:
+     def _pool_quant_args(self, kl, stage_shape, tag):
+         """Packed-pool extras for the C++ graph: scales, per-step fp16 staging static (the
+         compressor emits this step's entries there, quantize + scatter follows), H32, bits."""
+-        if not (self.has_comp and kl.quant):
++        if not (self.has_pool and kl.quant):
+             return None, None, None, 0
+         from .triton_paged import _get_h32
+-        stage = g_tensor_cache.get(self.device, stage_shape, torch.half, tag)
++        stage = g_tensor_cache.get(self.device, stage_shape, torch.half, tag) if self.has_comp else None
+         return kl.pool_s.view(-1, kl.G), stage, _get_h32(self.device), kl.k_bits
+ 
+     def _configure(self, seq, regime):
+@@ -228,27 +243,28 @@ class BCDsa:
+         qidx_st = wts_st = scores_st = indices_st = None
+         k_fewq = None
+         if regime == 1:
+-            Hi, Di = m_mod.index_n_heads, m_mod.index_head_dim
+-            qidx_st = st((seq, Hi * Di), torch.half, "bcd_qidx")
+-            wts_st = st((seq_p, Hi), torch.half, "bcd_wts")
+-            scores_st = st((seq, self.scores_max), torch.half, "bcd_scores")
+-            scores_st.fill_(-float("inf"))   # stale region must stay -inf (topk scans full width)
+             kp = -(-m_mod.index_topk // 32) * 32
+             indices_st = st((seq, kp), torch.int32, "bcd_indices")
+-            sig = {
+-                "q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16", "scores": "*fp16:16",
+-                "T": "i32", "R": "i32", "q_pos0": "i32", "bound_max": "i32",
+-                "block_table": "*i32:16", "num_pages_per_row": "i32",
+-            } | {n: "constexpr" for n in (
+-                "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
+-                "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")}
+-            consts = dict(
+-                H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
+-                S_stride = self.scores_max, compress_rate = self.m_rate,
+-                scale = Di ** -0.5 * Hi ** -0.5, BLOCK_N = 128,
+-                SEQ = 1, MULTIROW = 0, EPP = self.epp, DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
+-            )
+-            k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2)
++            if self.has_idx:
++                Hi, Di = m_mod.index_n_heads, m_mod.index_head_dim
++                qidx_st = st((seq, Hi * Di), torch.half, "bcd_qidx")
++                wts_st = st((seq_p, Hi), torch.half, "bcd_wts")
++                scores_st = st((seq, self.scores_max), torch.half, "bcd_scores")
++                scores_st.fill_(-float("inf"))   # stale region must stay -inf (topk scans full width)
++                sig = {
++                    "q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16", "scores": "*fp16:16",
++                    "T": "i32", "R": "i32", "q_pos0": "i32", "bound_max": "i32",
++                    "block_table": "*i32:16", "num_pages_per_row": "i32",
++                } | {n: "constexpr" for n in (
++                    "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
++                    "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")}
++                consts = dict(
++                    H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
++                    S_stride = self.scores_max, compress_rate = self.m_rate,
++                    scale = Di ** -0.5 * Hi ** -0.5, BLOCK_N = 128,
++                    SEQ = 1, MULTIROW = 0, EPP = self.epp, DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
++                )
++                k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2)
+ 
+         hb = -(-H // BLOCK_H)
+         # Split-decode partials: one backing per device sized for the largest slot, viewed to
+@@ -262,7 +278,7 @@ class BCDsa:
+         y_st = st((seq, self.hidden), torch.float, "bcd_y")
+ 
+         D_c = hd - self.rd
+-        kp = -(-self.module.index_topk // 32) * 32 if self.has_idx else 32
++        kp = -(-self.module.index_topk // 32) * 32 if (self.has_idx or self.has_shared_idx) else 32
+         sig_s = {
+             "q": "*fp16:16", "ring": "*fp16:16", "kv_chunk": "*fp16:16",
+             "pool_c": "*i32:16" if self.pool_bits else "*fp16:16",
+@@ -316,7 +332,7 @@ class BCDsa:
+             ws_ml, ws_acc, attn_out, woa_c, woa_t, woa_xh, y_st,
+             k_split, k_combine, k_fewq, fan_c, fan_ah)
+ 
+-    def run(self, x, rs, rsl, bt_row = None):
++    def run(self, x, rs, rsl, bt_row = None, shared_indices = None):
+         """x (1, seq, hidden) fp16 contiguous, bt_row (1, npr) i32 device block-table row of
+         this job (paged pools). Returns y (1, seq, hidden) fp32 (a static: consume before
+         the next BC call), or None to decline (host-side ring maintenance needed this
+@@ -329,9 +345,13 @@ class BCDsa:
+         # that step (page-granular, rare)
+         if pos - win_beg + seq > rsl.ring_rows:
+             return None
+-        ec = (pos + seq) // self.m_rate if self.has_comp else 0
+-        regime = 1 if (self.has_idx and ec > self.module.index_topk) else 0
+-        if self.has_comp and (bt_row is None or ec > bt_row.shape[1] * self.epp):
++        ec = (pos + seq) // self.m_rate if self.has_pool else 0
++        topk_regime = self.module.indexer_mode is not None and ec > self.module.index_topk
++        regime = 1 if topk_regime else 0
++        if regime == 1 and not self.has_idx:
++            if not self.has_shared_idx or shared_indices is None or self.module.candidate_mode is not None:
++                return None
++        if self.has_pool and (bt_row is None or ec > bt_row.shape[1] * self.epp):
+             return None
+ 
+         if self.bc.needs_configure(seq, regime):
+@@ -340,16 +360,21 @@ class BCDsa:
+             except BCKernelTooLarge:
+                 return None   # eager path sizes its own tiles
+ 
+-        # Refresh the block-table static once per job step (any compressor layer may be the
++        # Refresh the block-table static once per job step (any pool layer may be the
+         # one to do it; sliding layers never touch it, so this is tracked separately from
+         # the position mirror)
+-        if self.has_comp:
++        if self.has_pool:
+             serial = getattr(rs, "serial", -1)
+-            if self.bt_mirror[0] != serial or self.bt_mirror[1] != pos:
+-                npr = min(bt_row.shape[1], self.bt_st.shape[0])
++            bt_w = int(bt_row.shape[1])
++            bt_ptr = int(bt_row.data_ptr())
++            if (self.bt_mirror[0] != serial or self.bt_mirror[1] != pos
++                    or self.bt_mirror[2] != bt_w or self.bt_mirror[3] != bt_ptr):
++                npr = min(bt_w, self.bt_st.shape[0])
+                 self.bt_st[:npr].copy_(bt_row[0, :npr])
+                 self.bt_mirror[0] = serial
+                 self.bt_mirror[1] = pos
++                self.bt_mirror[2] = bt_w
++                self.bt_mirror[3] = bt_ptr
+ 
+         # One 8-byte host write per step per job, shared by every layer
+         if self.pos_mirror[0] != pos or self.pos_mirror[1] != win_beg:
+@@ -360,7 +385,8 @@ class BCDsa:
+             self.pos_mirror[0] = pos
+             self.pos_mirror[1] = win_beg
+ 
+-        y = self.bc.run(x, pos, win_beg, regime)
++        sh_idx = shared_indices if (regime == 1 and not self.has_idx) else None
++        y = self.bc.run(x, pos, win_beg, regime, sh_idx)
+         return y.view(1, seq, self.hidden)
+ 
+ 
+diff --git a/exllamav3/modules/dsv4.py b/exllamav3/modules/dsv4.py
+index 0e5f8d14..57d540b0 100644
+--- a/exllamav3/modules/dsv4.py
++++ b/exllamav3/modules/dsv4.py
+@@ -13,6 +13,7 @@ from ..ext import exllamav3_ext as ext
+ from ..util.rope import RopeStyle, yarn_inv_freq
+ from ..util.tensor import g_tensor_cache, get_for_device
+ from ..util.device_copy import to_device
++from ..util import tp_prof as _tp_prof
+ from .quant.exl3 import LinearEXL3
+ from ..cache.dsa import DSV4LayerState, CacheLayer_dsa
+ from .multilinear import MultiLinear
+@@ -990,19 +991,10 @@ class DSV4Attention(Module):
+         q_res = self.q_norm.forward(self.q_a.forward(x, params), params, out_dtype = torch.half)
+         q = self.q_b.forward(q_res, params).view(bsz, seq, self.num_q_heads, self.head_dim)
+         kv = self.wkv.forward(x, params).view(bsz, seq, 1, self.head_dim)
+-        if not self.q_head_norm:
+-            _ext_rope(q[..., -rd:], self._rope_type(), position, positions = positions)
+-            ext.rope(
+-                kv, kv, None, None,
+-                self._rope_type(), position, positions, None,
+-                int(RopeStyle.GPTJ), 1.0, self.kv_norm_w, None,
+-                self.rms_norm_eps, 0.0, 0.0, 0, 1, self.head_dim - rd,
+-            )
+-            return q_res, q, kv.view(bsz, seq, self.head_dim)
+         ext.rope(
+             q, q, kv, kv,
+             self._rope_type(), position, positions, None,
+-            int(RopeStyle.GPTJ), 1.0, self.q_ones, self.kv_norm_w,
++            int(RopeStyle.GPTJ), 1.0, self.q_ones if self.q_head_norm else None, self.kv_norm_w,
+             self.rms_norm_eps, 0.0, 0.0, 0, 1, self.head_dim - rd,
+         )
+         return q_res, q, kv.view(bsz, seq, self.head_dim)
+@@ -1014,11 +1006,13 @@ class DSV4Attention(Module):
+         widest). Mirrors the BC_DSV4Attention fan. A second fan pairs q_b with idx_wq_b
+         (both consume q_res) for the top-k regime."""
+         self.x_fan_ready = True
+-        if not self.q_head_norm or os.environ.get("EXL3_DSV4_NO_XFAN", "0") != "0":
++        if os.environ.get("EXL3_DSV4_NO_XFAN", "0") != "0":
+             return
+         device = torch.device(self.device)
+ 
+         def mk_fan(lins):
++            if any(l is None for l in lins):
++                return None
+             inner = [l.inner for l in lins]
+             if not all(l.quant_type == "exl3" for l in lins):
+                 return None
+@@ -1040,8 +1034,11 @@ class DSV4Attention(Module):
+ 
+         lins = [self.q_a, self.wkv]
+         if self.compressor is not None:
+-            self.compressor._build_fused() if not self.compressor.fused_ready else None
+-            lins += [self.compressor.wkv, self.compressor.wgate]
++            if self.compressor.wgate is None:
++                lins = [None]
++            else:
++                self.compressor._build_fused() if not self.compressor.fused_ready else None
++                lins += [self.compressor.wkv, self.compressor.wgate]
+         if self.indexer is not None:
+             self.indexer._build_fused() if not self.indexer.fused_ready else None
+             lins += [self.indexer.wkv, self.indexer.wgate]
+@@ -1785,7 +1782,7 @@ class DSV4Attention(Module):
+ 
+         # Whole-step graph path (EXL3_BC_DSA=1); not used when the batched path already
+         # projected this job's rows (pre)
+-        if pre is None and self.q_head_norm and \
++        if pre is None and \
+                 bc_dsa_enable and seq <= 16 and x.dtype == torch.half and x.is_contiguous():
+             if not hasattr(self, "_bc_dsa"):
+                 self._bc_dsa = {}
+@@ -1795,7 +1792,16 @@ class DSV4Attention(Module):
+                 bcd = build_bc_dsa(self, rs, rsl, kl)
+                 self._bc_dsa[key] = bcd if bcd is not None else False
+             if bcd:
+-                y = bcd.run(x, rs, rsl, bt_row)
++                sh_idx = None
++                if self.indexer_mode == "shared":
++                    sh_slot = params.get("dsv4_shared", {}).get(rs.slot)
++                    if sh_slot is not None and "topk" in sh_slot:
++                        idx_t, _ = sh_slot["topk"]
++                        if idx_t.device != x.device:
++                            idx_t = to_device(idx_t, x.device)
++                            sh_slot["topk"] = (idx_t, sh_slot["topk"][1])
++                        sh_idx = idx_t
++                y = bcd.run(x, rs, rsl, bt_row, shared_indices = sh_idx)
+                 if y is not None:
+                     # y is a shared static, overwritten by the next slot's replay; batch
+                     # rows are assembled only after all slots have run
+@@ -1870,13 +1876,17 @@ class DSV4Attention(Module):
+             ext.rope(
+                 q, q, kv, kv,
+                 self._rope_type(), pos0, None, None,
+-                int(RopeStyle.GPTJ), 1.0, self.q_ones, self.kv_norm_w,
++                int(RopeStyle.GPTJ), 1.0, self.q_ones if self.q_head_norm else None, self.kv_norm_w,
+                 self.rms_norm_eps, 0.0, 0.0, 0, 1,
+                 self.head_dim - self.rope_head_dim,
+             )
+             kv = kv.view(1, seq, self.head_dim)
+         else:
++            _pr = _tp_prof.PROF if (_tp_prof.ENABLED and _tp_prof.PROF.active) else None
++            _tq = _pr.start("attn_qkv") if _pr else None
+             q_res, q, kv = self._project_qkv(x, params, pos0)
++            if _pr:
++                _pr.stop(_tq)
+ 
+         # Window sources for the kernel: this chunk's kv rows plus prior rows read from the
+         # ring at abs - window_beg; the kernel derives all per-query addressing from the
+@@ -1893,6 +1903,8 @@ class DSV4Attention(Module):
+         pool_len = 0
+         dense_m = 1
+         epp = 256
++        _pr = _tp_prof.PROF if (_tp_prof.ENABLED and _tp_prof.PROF.active) else None
++        _tc = _pr.start("attn_comp") if (_pr and self.compressor is not None) else None
+         if self.compressor is not None:
+             m = self.compress_rate
+             dense_m = m
+@@ -1953,6 +1965,9 @@ class DSV4Attention(Module):
+             assert kl.pool_r.device == device, "DSV4Attention: shared pool on another device"
+             dense_m, epp, pool_len = self.compress_rate, kl.epp, ec
+ 
++        if _pr and _tc is not None:
++            _pr.stop(_tc)
++        _ti = _pr.start("attn_idx") if (_pr and topk_regime) else None
+         if topk_regime:
+             # Selection is only non-trivial once the pool exceeds index_topk: below that,
+             # top-k keeps every entry under the causal bound, which is exactly DENSE_POOL
+@@ -1976,9 +1991,12 @@ class DSV4Attention(Module):
+             pool_r = x.new_empty((1, self.rope_head_dim), dtype = torch.half)
+             bt = torch.zeros((1, 1), dtype = torch.int32, device = device)
+ 
++        if _pr and _ti is not None:
++            _pr.stop(_ti)
+         # eq. 26 de-rotation and the group-major store for the grouped o_proj are fused into
+         # the kernel epilogue: output is (G, seq, hpg * D), fp16
+         hpg = self.num_q_heads // self.o_groups
++        _ta = _pr.start("attn_dsa") if _pr else None
+         out = dsa_attn(
+             q[0].half().contiguous(), pool_c, pool_r, bt, sinks = self.sinks,
+             ring = ring, kv_chunk = kv[0], win_len = self.sliding_window,
+@@ -1998,6 +2016,9 @@ class DSV4Attention(Module):
+         # fits; SWA-style page shift for small appends near the ring end; a window rebase
+         # for chunks that overflow the ring outright. All layers compute the same wshift
+         # for the same forward, so setting it is idempotent
++        if _pr:
++            _pr.stop(_ta)
++        _tr = _pr.start("attn_ring") if _pr else None
+         offset = pos0 - rs.window_beg
+         pos_end = pos0 + seq
+         if offset + seq <= rsl.ring_rows:
+@@ -2020,7 +2041,13 @@ class DSV4Attention(Module):
+             ring[n_from_ring : n_keep].copy_(kv[0, seq - n_from_kv:])
+             rs.wshift = new_beg - rs.window_beg
+ 
++        if _pr:
++            _pr.stop(_tr)
+         if return_o:
+             return out
+-        return self._project_o_grouped(out.unsqueeze(1), params, out_dtype)
++        _to = _pr.start("attn_oproj") if _pr else None
++        _res = self._project_o_grouped(out.unsqueeze(1), params, out_dtype)
++        if _pr:
++            _pr.stop(_to)
++        return _res
+ 
+diff --git a/exllamav3/modules/hyperconnections.py b/exllamav3/modules/hyperconnections.py
+index 62e3c278..0971a0ea 100644
+--- a/exllamav3/modules/hyperconnections.py
++++ b/exllamav3/modules/hyperconnections.py
+@@ -148,7 +148,7 @@ class HyperConnection(Module):
+ 
+     def _fold_norm_ok(self, norm, D: int) -> bool:
+         from .rmsnorm import RMSNorm
+-        return isinstance(norm, RMSNorm) and not norm.span_heads and norm.groups == 1 and D // 4 <= 1024 \
++        return isinstance(norm, RMSNorm) and not norm.span_heads and norm.groups == 1 and D // 4 <= 2048 \
+             and (norm.weight is None or (norm.weight.dtype in (torch.half, torch.bfloat16) and norm.weight.numel() == D))
+ 
+     def mix_norm(self, streams: torch.Tensor, params: dict, norm):
+-- 
+2.56.0
+

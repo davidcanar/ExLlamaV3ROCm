@@ -1,0 +1,607 @@
+From 3ccaf7e8e599cf1870f771d27890fd920ada1495 Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Fri, 27 Nov 2026 16:59:26 -0700
+Subject: [PATCH 17/19] TP decode: Engram prefetch ordering, HC fold under TP,
+ DSA split cap, and profiler
+
+Four non-MoE decode improvements for DeepSeek-V4.1-Flash under cross-host TP:
+- Engram prefetch (row_table.py, ngram_embedding.py): serialize the
+  GatherPool::call_mx prefetch queue (EXL3_ROW_PREFETCH_SERIAL=1, default)
+  so layers.1.engram completes ahead of layers.14.engram, co-stage the
+  companion scale table prefetch, and support RAM-resident first-layer
+  scale table via EXL3_ENGRAM_SCALE_RAM=first (~3.07 GiB RAM).
+- HyperConnection fold (hyperconnections.py, transformer.py, model_tp_fn.py):
+  enable EXL3_HC_FOLD=1 under TP and export_state_layers, flushing pending
+  HC updates via hc_flush() before tap export, layer_scalar, or stream hash.
+- Eager dsa_triton (dsa_triton.py): cap n_splits via EXL3_DSA_N_SPLITS
+  (default 8) to avoid excessive split-KV reduction overhead on ROCm.
+- Opt-in CUDA-event + wall profiler (exllamav3/util/tp_prof.py) gated by
+  EXL3_TP_PROFILE=1 (zero overhead when off).
+
+Signed-off-by: David Canar <davidcanar@gmail.com>
+---
+ exllamav3/model/model_tp_backend.py          |  23 +++-
+ exllamav3/model/model_tp_fn.py               |  33 ++++-
+ exllamav3/modules/attention_fn/dsa_triton.py |   4 +-
+ exllamav3/modules/hyperconnections.py        |   5 +-
+ exllamav3/modules/ngram_embedding.py         |  16 ++-
+ exllamav3/modules/row_table.py               |  59 ++++++++-
+ exllamav3/modules/transformer.py             |  27 ++++
+ exllamav3/util/tp_prof.py                    | 126 +++++++++++++++++++
+ 8 files changed, 277 insertions(+), 16 deletions(-)
+ create mode 100644 exllamav3/util/tp_prof.py
+
+diff --git a/exllamav3/model/model_tp_backend.py b/exllamav3/model/model_tp_backend.py
+index c56e1fac..4d4ac364 100644
+--- a/exllamav3/model/model_tp_backend.py
++++ b/exllamav3/model/model_tp_backend.py
+@@ -15,6 +15,7 @@ from .model_tp_cuda import (
+ from ..ext import exllamav3_ext as ext
+ from multiprocessing import shared_memory
+ from ..util import log_tp
++from ..util import tp_prof as _tp_prof
+ 
+ GLOBALS_SIZE = 128*1024
+ SHBUF_SIZE = 16 * 1024 ** 2
+@@ -241,20 +242,32 @@ class TPBackendNCCL:
+ 
+     def broadcast(self, tensor: torch.Tensor, src_device: int):
+         if self.cross_host:
+-            # In cross-host mode device identities passed through the TP plan are global ranks.
++            _pr = _tp_prof.PROF if (_tp_prof.ENABLED and _tp_prof.PROF.active) else None
++            _t = _pr.start("rccl_bcast") if _pr else None
+             self._trace_collective("broadcast", tensor, f"src={src_device}")
+             dist.broadcast(tensor, src = src_device)
+             self._sync_after_collective()
++            if _pr:
++                _pr.stop(_t)
+         else:
+             self.fallback.broadcast(tensor, src_device)
+ 
+ 
+     def all_reduce(self, tensor: torch.Tensor, contribution: bool = True):
++        _pr = _tp_prof.PROF if (_tp_prof.ENABLED and _tp_prof.PROF.active) else None
++        _stg = _pr.stage if _pr else ""
+         if self.cross_host:
+             self._trace_collective("all_reduce", tensor, f"contribution={contribution}")
+             # Decode-sized: OdinLink stream all-reduce, stream-ordered (no host sync needed)
+-            if self.odl is not None and self.odl.try_all_reduce_(tensor):
+-                return
++            if self.odl is not None:
++                _t = _pr.start(f"{_stg}_odl_ar" if _stg else "odl_ar") if _pr else None
++                if self.odl.try_all_reduce_(tensor):
++                    if _pr:
++                        _pr.stop(_t)
++                    return
++                if _pr:
++                    _pr.stop(_t)
++        _t = _pr.start(f"{_stg}_rccl_ar" if _stg else "rccl_ar") if _pr else None
+         # fp32 payloads normally go over a bf16 wire like the native backend; EXL3_TP_NCCL_FP32=1
+         # reduces them in fp32 (A/B testing of the wire rounding)
+         if tensor.dtype == torch.float32 and not _nccl_fp32:
+@@ -266,6 +279,10 @@ class TPBackendNCCL:
+             dist.all_reduce(tensor, async_op = False)
+         if self.cross_host:
+             self._sync_after_collective()
++        if _pr:
++            _pr.stop(_t)
++
++
+ 
+ 
+     def _gather_cross_host(
+diff --git a/exllamav3/model/model_tp_fn.py b/exllamav3/model/model_tp_fn.py
+index fdc464ad..dbc96c15 100644
+--- a/exllamav3/model/model_tp_fn.py
++++ b/exllamav3/model/model_tp_fn.py
+@@ -10,7 +10,9 @@ from ..ext import exllamav3_ext as ext
+ from functools import lru_cache
+ from .model_tp_backend import TPBackendNCCL, TPBackendNative, TPBackendNull
+ from ..tokenizer.mm_embedding import recv_embeddings
+-from ..util import log_tp, set_t0
++from ..util import log_tp
++from ..util import tp_prof as _tp_prof, set_t0
++from ..modules.hyperconnections import hc_flush
+ 
+ _no_fwd_barrier = os.environ.get("EXL3_TP_NO_FWD_BARRIER", "1") != "0"
+ _stream_hash_passes = int(os.environ.get("EXL3_TP_STREAM_HASH", "0") or "0")
+@@ -315,12 +317,21 @@ def mp_model_forward(
+ 
+     x = consumer.recv(shared_input)
+ 
++    _do_prof = _tp_prof.ENABLED and not warmup and not prefill and single_idx is None and x.ndim >= 2 and x.shape[1] <= 16
++    if _do_prof:
++        _rs = params.get("recurrent_states")
++        _pos = int(_rs[0].position) if (_rs and hasattr(_rs[0], "position")) else 0
++        _tp_prof.PROF.begin_pass(x.shape[1], _pos)
++
+     # Modules that stage input-dependent data on a worker thread (PLE n-gram rows) go first, as
+     # in the layer-split forward, so the gather overlaps the leading blocks
+     if x.dtype == torch.long and single_idx is None:
++        _pt = _tp_prof.PROF.start("prefetch_ids") if _do_prof else None
+         for module in modules:
+             if module.caps.get("prefetch_ids"):
+                 module.prefetch(x, params)
++        if _do_prof:
++            _tp_prof.PROF.stop(_pt)
+ 
+     # EXL3_TP_STREAM_HASH: print a digest of the residual stream after every module on every rank
+     # for the first forward passes, to locate where ranks stop agreeing bit for bit (debug)
+@@ -335,18 +346,36 @@ def mp_model_forward(
+         if prefill:
+             params["prefill"] = (idx == last_kv_module_idx)
+         x = module.prepare_for_device(x, params)
+-        x = module.forward(x, params)
++        if _do_prof:
++            _cname = type(module).__name__
++            if _cname == "TransformerBlock":
++                x = module.forward(x, params)
++            else:
++                _tag = "lm_head" if module.key == "head" else ("lm_gather" if _cname == "Gather" else _cname.lower())
++                _tp_prof.PROF.stage = _tag
++                _mt = _tp_prof.PROF.start(_tag)
++                x = module.forward(x, params)
++                _tp_prof.PROF.stop(_mt)
++                _tp_prof.PROF.stage = ""
++        else:
++            x = module.forward(x, params)
+         if stream_hash and x is not None:
++            hc_flush(params)
+             import hashlib
+             h = hashlib.sha1(x.detach().contiguous().cpu().numpy().tobytes()).hexdigest()[:12]
+             print(f"stream-hash dev={local_context['device']} pass={local_context['_hash_passes']} {idx:3d} {module.key:<44} {h} {tuple(x.shape)} {x.dtype}", flush = True)
+         if prefill and idx == last_kv_module_idx:
++            hc_flush(params)
+             backend.end_cpu_reduce_jobs()
+             del params["prefill"]
+             return _wshift_readback_result(local_context, params, warmup, single_idx)
+ 
+     backend.end_cpu_reduce_jobs()
++    _wt = _tp_prof.PROF.start("wshift_readback") if _do_prof else None
+     readback = _wshift_readback_result(local_context, params, warmup, single_idx)
++    if _do_prof:
++        _tp_prof.PROF.stop(_wt)
++        _tp_prof.PROF.end_pass()
+     return readback if readback is not None else x
+ 
+ 
+diff --git a/exllamav3/modules/attention_fn/dsa_triton.py b/exllamav3/modules/attention_fn/dsa_triton.py
+index abbadb12..fcb725ce 100644
+--- a/exllamav3/modules/attention_fn/dsa_triton.py
++++ b/exllamav3/modules/attention_fn/dsa_triton.py
+@@ -30,7 +30,7 @@ The lightning-indexer scoring kernel is shared as-is between raw-token (V3.2) an
+ import math
+ import os
+ import torch
+-from ...util.backend import DSA_MQA
++from ...util.backend import DSA_MQA, DSA_N_SPLITS
+ from ...util.tensor import g_tensor_cache
+ 
+ # EXL3_DSA_DEBUG_BOUNDS=1: compile the JIT DSA kernels with device-side bounds asserts on
+@@ -1034,7 +1034,7 @@ def dsa_attn(
+         if R <= 8:
+             est = (win_len if has_window else 0) + \
+                   (k_len if indices is not dummy_i else min(pool_len, (q_pos0 + R) // max(compress_rate, 1)))
+-            n_splits = 16 if est > 256 else 8
++            n_splits = min(16 if est > 256 else 8, DSA_N_SPLITS)
+         else:
+             n_splits = 1
+ 
+diff --git a/exllamav3/modules/hyperconnections.py b/exllamav3/modules/hyperconnections.py
+index a74cfa70..62e3c278 100644
+--- a/exllamav3/modules/hyperconnections.py
++++ b/exllamav3/modules/hyperconnections.py
+@@ -281,8 +281,9 @@ class HyperConnection(Module):
+                 and post.dtype == torch.float and post.is_contiguous() and comb.is_contiguous():
+             R = b * s
+             # ROCm, decode rows: hand the update to the next site's mix (mix_norm), which runs it inside its
+-            # partials kernel. Not while states are exported or under TP, where other readers see the streams
+-            if _hc_fold and R <= _HC_FOLD_MAX_R and not params.get("export_state_layers") and "backend" not in params:
++            # partials kernel. Safe under TP (streams are replicated per rank) and export_state_layers
++            # (TransformerBlock flushes via hc_flush before reading x for export_state or layer_scalar).
++            if _hc_fold and R <= _HC_FOLD_MAX_R:
+                 params["hc_pending"] = (x, y, post, comb)
+                 return x
+             ext.hc_apply(x.view(R, H, D), y.view(R, D), post.view(R, H), comb.view(R, H, H), None, None)
+diff --git a/exllamav3/modules/ngram_embedding.py b/exllamav3/modules/ngram_embedding.py
+index 6cb5f117..71b18568 100644
+--- a/exllamav3/modules/ngram_embedding.py
++++ b/exllamav3/modules/ngram_embedding.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ from typing_extensions import override
++import os
+ import torch
+ from ..model.config import Config
+ from ..ext import exllamav3_ext as ext
+@@ -170,6 +171,7 @@ class NGramEmbedding(Module):
+         self._set_table(table, quantized)
+         if self.scale is not None:
+             self.scale.open(stc, stream_from_disk and not lock, lock = lock)
++            self.table.set_aux(self.scale)
+ 
+     def _set_table(self, table: RowTable, quantized: bool):
+         self.table = table
+@@ -241,6 +243,13 @@ class NGramEmbedding(Module):
+         module.device = device
+         module._set_table(RowTable.from_export(exported["table"]), exported["quantized"])
+         module.scale = RowTable.from_export(exported["scale"]) if exported.get("scale") is not None else None
++        if module.scale is not None:
++            # EXL3_ENGRAM_SCALE_RAM: "first" (default, ~3 GB for layers.1 which has only 1 block of overlap),
++            # "all" (~6 GB for all engram layers), or "0"/"off" (streamed + co-prefetched behind table)
++            sram = os.environ.get("EXL3_ENGRAM_SCALE_RAM", "first").strip().lower()
++            if sram in ("all", "1", "true", "yes") or (sram == "first" and ".1." in module.key):
++                module.scale.load_to_ram()
++            module.table.set_aux(module.scale)
+         module.head_offsets = consumer.recv(exported["head_offsets"], cuda = False).long().contiguous()
+         module.head_vocab_sizes = consumer.recv(exported["head_vocab_sizes"], cuda = False).long().contiguous()
+         module.layer_multipliers = consumer.recv(exported["layer_multipliers"], cuda = False).long().contiguous()
+@@ -337,8 +346,11 @@ class NGramEmbedding(Module):
+         if not self.K:
+             rows = packed.float()
+             if self.scale is not None:
+-                s = self.scale.lookup(pin.uids[:U], U, lambda ids, _: (ids, True),
+-                                      lambda r, *_: (r.float() - 127.0).exp2(), packed.device)
++                if pin.aux_packed is not None:
++                    s = (pin.aux_packed[:U].to(packed.device, non_blocking = True).float() - 127.0).exp2()
++                else:
++                    s = self.scale.lookup(pin.uids[:U], U, lambda ids, _: (ids, True),
++                                          lambda r, *_: (r.float() - 127.0).exp2(), packed.device)
+                 rows = (rows.view(U, s.shape[1], -1) * s.unsqueeze(-1)).view(U, -1)
+             return rows
+         heads = pin.heads[:U].to(packed.device, non_blocking = True)
+diff --git a/exllamav3/modules/row_table.py b/exllamav3/modules/row_table.py
+index e8a72f8b..1a132b13 100644
+--- a/exllamav3/modules/row_table.py
++++ b/exllamav3/modules/row_table.py
+@@ -24,10 +24,13 @@ writer waits on it before reusing the buffers.
+ """
+ 
+ PREFETCH_ENABLED = os.environ.get("EXL3_NGRAM_PREFETCH", "1") != "0"   # debug/A-B switch
++PREFETCH_SERIAL = os.environ.get("EXL3_ROW_PREFETCH_SERIAL", "1") != "0"  # single ordered worker avoids GatherPool call_mx inversion
+ PREFETCH_MIN_TOKENS = 256   # positions (bsz * seq) below which prefetch() declines (decode-sized)
+ MAX_PIN_SETS = 2            # staging sets: one with the last forward's uploads in flight, one being staged
+ INLINE_MAX_ROWS = 16        # rows of a table that gets read-ahead hints, below which a gather reads in line
+ 
++_SHARED_PREFETCH_EXECUTOR = None
++
+ 
+ class _PinSet:
+     """Pinned staging buffers for one resolve + gather: unique row ids, the inverse map, the
+@@ -39,16 +42,22 @@ class _PinSet:
+         self.inverse = None
+         self.heads = None
+         self.packed = None
++        self.aux_packed = None
+         self.event = None
+         self.held = False
+ 
+-    def grow(self, n: int, row_words: int, row_dtype: torch.dtype):
++    def grow(self, n: int, row_words: int, row_dtype: torch.dtype,
++             aux_words: int = 0, aux_dtype: torch.dtype | None = None):
+         if self.uids is None or self.uids.numel() < n or self.packed.shape[1] != row_words \
+                 or self.packed.dtype != row_dtype:
+             self.packed = torch.empty((n, row_words), dtype = row_dtype, pin_memory = True)
+             self.inverse = torch.empty(n, dtype = torch.int64, pin_memory = True)
+             self.heads = torch.empty(n, dtype = torch.int32, pin_memory = True)
+             self.uids = torch.empty(n, dtype = torch.int64, pin_memory = True)
++        if aux_words > 0:
++            if self.aux_packed is None or self.aux_packed.shape[0] < n \
++                    or self.aux_packed.shape[1] != aux_words or self.aux_packed.dtype != aux_dtype:
++                self.aux_packed = torch.empty((n, aux_words), dtype = aux_dtype, pin_memory = True)
+ 
+ 
+ class RowTable:
+@@ -70,9 +79,33 @@ class RowTable:
+         self._pins = []             # pinned staging sets (see _PinSet)
+         self._pending = []          # queued prefetches, oldest first: {"ids", "pin", "future"}
+         self._executor = None
++        self._aux = None            # optional companion RowTable (e.g. FP8 E8M0 scale) staged alongside
+         self.prefetch_stats = {"hit": 0, "miss": 0, "retired": 0}
+         self.hinted = False         # the owner announces rows ahead of their lookup (advise())
+ 
++    def set_aux(self, aux: RowTable | None):
++        self._aux = aux
++
++    def load_to_ram(self):
++        """Load a disk-backed RowTable into host RAM (uint8-safe sequential pread)."""
++        if not self.on_disk or not self.stores:
++            return
++        tensors = []
++        for h in self.stores:
++            nbytes = h.num_rows * h.row_bytes
++            t = torch.empty(h.shape, dtype = h.dtype)
++            fd = h._ensure_open()
++            mv = memoryview(t.view(torch.uint8).numpy()).cast("B")
++            pos = 0
++            while pos < nbytes:
++                chunk = os.pread(fd, min(64 * 1024 * 1024, nbytes - pos), h.abs_offset + pos)
++                if not chunk:
++                    raise EOFError(f"Short read loading {self.key} to RAM at {pos}/{nbytes}")
++                mv[pos : pos + len(chunk)] = chunk
++                pos += len(chunk)
++            tensors.append(t)
++        self._set_stores(tensors)
++
+     @staticmethod
+     def find(stc, key: str, suffix: str) -> RowTable | None:
+         """Table stored as <key>.<suffix> or split into <key>.shard_N.<suffix>"""
+@@ -224,9 +257,9 @@ class RowTable:
+     def drain_prefetch(self):
+         for e in list(self._pending):
+             self._retire(e)
+-        if self._executor is not None:
++        if self._executor is not None and self._executor is not _SHARED_PREFETCH_EXECUTOR:
+             self._executor.shutdown(wait = True)
+-            self._executor = None
++        self._executor = None
+ 
+     def _forget(self, entry: dict):
+         # by identity: list.remove would compare the entries' id tensors
+@@ -255,7 +288,11 @@ class RowTable:
+             self._retire(done[0] if done else self._pending[0])
+             free = [p for p in self._pins if not p.held]
+         pin = free[0]
+-        pin.grow(n, self.row_words, self.row_dtype)
++        aux = self._aux
++        if aux is not None and aux.stores is not None:
++            pin.grow(n, self.row_words, self.row_dtype, aux.row_words, aux.row_dtype)
++        else:
++            pin.grow(n, self.row_words, self.row_dtype)
+         pin.held = True
+         return pin
+ 
+@@ -271,6 +308,9 @@ class RowTable:
+         uids, in_order = resolve(ids, pin)
+         U = uids.numel()
+         self._gather_rows(uids, pin.packed[:U])
++        aux = self._aux
++        if aux is not None and aux.stores is not None and pin.aux_packed is not None:
++            aux._gather_rows(uids, pin.aux_packed[:U])
+         return U, in_order
+ 
+     def _match(self, ids: torch.Tensor) -> dict | None:
+@@ -328,9 +368,18 @@ class RowTable:
+         if self.on_disk:
+             for h in self.stores:
+                 h._ensure_open()    # lazy open isn't thread-safe; do it here, not on the worker
++        if self._aux is not None and self._aux.on_disk and self._aux.stores:
++            for h in self._aux.stores:
++                h._ensure_open()
+         pin = self._acquire_pin(n)
+         if self._executor is None:
+-            self._executor = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "row_prefetch")
++            if PREFETCH_SERIAL:
++                global _SHARED_PREFETCH_EXECUTOR
++                if _SHARED_PREFETCH_EXECUTOR is None:
++                    _SHARED_PREFETCH_EXECUTOR = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "row_prefetch")
++                self._executor = _SHARED_PREFETCH_EXECUTOR
++            else:
++                self._executor = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "row_prefetch")
+         self._pending.append({
+             "ids": ids,
+             "pin": pin,
+diff --git a/exllamav3/modules/transformer.py b/exllamav3/modules/transformer.py
+index 9c110af4..5fc2917b 100644
+--- a/exllamav3/modules/transformer.py
++++ b/exllamav3/modules/transformer.py
+@@ -6,6 +6,7 @@ from ..model.config import Config
+ from . import Module, RMSNorm, LayerNorm, Attention, GatedDeltaNet, GatedMLP, MLP, BlockSparseMLP, Linear
+ from .hyperconnections import HyperConnection, hc_flush
+ from ..util import profile_opt
++from ..util import tp_prof as _tp_prof
+ 
+ class TransformerBlock(Module):
+ 
+@@ -153,7 +154,10 @@ class TransformerBlock(Module):
+ 
+         y_resid = None  # pending attn output whose residual add is folded into the MLP input norm
+ 
++        _pr = _tp_prof.PROF if (_tp_prof.ENABLED and _tp_prof.PROF.active) else None
++
+         if self.attn:
++            _t = _pr.start("attn_hc_in") if _pr else None
+             if self.attn_hc:
+                 hc_post, hc_comb, y, normed = self.attn_hc.mix_norm(x, params, self.attn_norm)
+                 y = y.half()
+@@ -163,9 +167,17 @@ class TransformerBlock(Module):
+                 y = self.attn_norm.forward(x, params, out_dtype = torch.half)
+             else:
+                 y = x.half()
++            if _pr:
++                _pr.stop(_t)
++                _pr.stage = "attn"
++                _t = _pr.start("attn_total")
+             y = self.attn.forward(y, params)
++            if _pr:
++                _pr.stop(_t)
++                _pr.stage = ""
+             if params.get("prefill") and not export_state:
+                 return x
++            _t = _pr.start("attn_hc_out") if _pr else None
+             if self.attn_resid_scalar is not None:
+                 y *= self.attn_resid_scalar
+             if self.attn_hc:
+@@ -176,8 +188,11 @@ class TransformerBlock(Module):
+                 y_resid = y
+             else:
+                 x += y
++            if _pr:
++                _pr.stop(_t)
+ 
+         if self.mlp:
++            _t = _pr.start("mlp_hc_in") if _pr else None
+             if self.mlp_hc:
+                 hc_post, hc_comb, y, normed = self.mlp_hc.mix_norm(x, params, self.mlp_norm)
+                 y = y.half()
+@@ -191,7 +206,15 @@ class TransformerBlock(Module):
+                     y = self.mlp_norm.forward(x, params, out_dtype = torch.half)
+                 else:
+                     y = x.half()
++            if _pr:
++                _pr.stop(_t)
++                _pr.stage = "moe"
++                _t = _pr.start("moe_total")
+             y = self.mlp.forward(y, params)
++            if _pr:
++                _pr.stop(_t)
++                _pr.stage = ""
++            _t = _pr.start("mlp_hc_out") if _pr else None
+             if self.mlp_resid_scalar is not None:
+                 y *= self.mlp_resid_scalar
+             if self.mlp_hc:
+@@ -200,8 +223,11 @@ class TransformerBlock(Module):
+                 self.mlp_post_norm.forward(y, params, residual = x)
+             else:
+                 x += y
++            if _pr:
++                _pr.stop(_t)
+ 
+         if export_state:
++            hc_flush(params)
+             s = params.get("export_states")
+             if not s:
+                 s = params["export_states"] = []
+@@ -216,6 +242,7 @@ class TransformerBlock(Module):
+                 s.append(x_)
+ 
+         if self.layer_scalar_f is not None:
++            hc_flush(params)
+             x *= self.layer_scalar_f
+ 
+         return to2(x, out_dtype, self.out_dtype)
+diff --git a/exllamav3/util/tp_prof.py b/exllamav3/util/tp_prof.py
+new file mode 100644
+index 00000000..af129b0c
+--- /dev/null
++++ b/exllamav3/util/tp_prof.py
+@@ -0,0 +1,126 @@
++"""Lightweight opt-in CUDA-event + wall profiler for cross-host TP decode (EXL3_TP_PROFILE=1)."""
++import json
++import os
++import time
++import torch
++
++ENABLED = os.environ.get("EXL3_TP_PROFILE", "0") != "0"
++RANK = int(os.environ.get("EXL3_TP_NODE_RANK", "0"))
++OUT_PATH = f"/tmp/tp_prof_rank{RANK}.json"
++RESET_FLAG = f"/tmp/tp_prof_reset_r{RANK}"
++
++
++class _Profiler:
++    def __init__(self):
++        self.active = False
++        self.events = []          # list of (tag, ev_start, ev_end)
++        self.counts = {}          # tag -> count in current pass
++        self.pass_t0 = 0.0
++        self.pass_ev0 = None
++        self.pass_ev1 = None
++        self.pass_seq = 0
++        self.pass_pos = 0
++        self.stage = ""           # current parent stage ("attn", "moe", "head", etc.)
++        self.buckets = {}         # key (e.g. "seq=1") -> {"n": int, "gpu_ms": {tag: sum}, "span_ms": sum, "wall_ms": sum, "counts": {tag: sum}}
++        self.engine_buckets = {}  # key ("plain" / "spec") -> {"n": int, "ms": {tag: sum}}
++        self._dump_n = 0
++
++    def _check_reset(self):
++        if os.path.exists(RESET_FLAG):
++            try:
++                os.remove(RESET_FLAG)
++            except OSError:
++                pass
++            self.buckets.clear()
++            self.engine_buckets.clear()
++            self._dump_n = 0
++
++    def begin_pass(self, seq, pos: int = 0):
++        self._check_reset()
++        self.active = True
++        self.events = []
++        self.counts = {}
++        self.pass_seq = seq
++        self.pass_pos = int(pos)
++        self.pass_t0 = time.perf_counter()
++        self.pass_ev0 = torch.cuda.Event(enable_timing=True)
++        self.pass_ev0.record()
++
++    def start(self, tag: str):
++        if not self.active:
++            return None
++        ev = torch.cuda.Event(enable_timing=True)
++        ev.record()
++        return (tag, ev)
++
++    def stop(self, tok):
++        if tok is None or not self.active:
++            return
++        tag, ev0 = tok
++        ev1 = torch.cuda.Event(enable_timing=True)
++        ev1.record()
++        self.events.append((tag, ev0, ev1))
++        self.counts[tag] = self.counts.get(tag, 0) + 1
++
++    def end_pass(self):
++        if not self.active:
++            return
++        self.active = False
++        self.pass_ev1 = torch.cuda.Event(enable_timing=True)
++        self.pass_ev1.record()
++        torch.cuda.synchronize()
++        wall_ms = (time.perf_counter() - self.pass_t0) * 1000.0
++        span_ms = self.pass_ev0.elapsed_time(self.pass_ev1)
++        key = self.pass_seq if isinstance(self.pass_seq, str) else f"seq={self.pass_seq}"
++        b = self.buckets.setdefault(key, {"n": 0, "span_ms": 0.0, "wall_ms": 0.0, "gpu_ms": {}, "counts": {}, "pos_last": 0})
++        b["n"] += 1
++        b["span_ms"] += span_ms
++        b["wall_ms"] += wall_ms
++        b["pos_last"] = self.pass_pos
++        for tag, ev0, ev1 in self.events:
++            dt = ev0.elapsed_time(ev1)
++            b["gpu_ms"][tag] = b["gpu_ms"].get(tag, 0.0) + dt
++        for tag, cnt in self.counts.items():
++            b["counts"][tag] = b["counts"].get(tag, 0) + cnt
++        self.events = []
++        self._dump_n += 1
++        if self._dump_n % 10 == 0 or b["n"] <= 3:
++            self.dump()
++
++    def record_engine(self, mode: str, timings_ms: dict):
++        self._check_reset()
++        b = self.engine_buckets.setdefault(mode, {"n": 0, "ms": {}})
++        b["n"] += 1
++        for k, v in timings_ms.items():
++            b["ms"][k] = b["ms"].get(k, 0.0) + float(v)
++        if b["n"] % 10 == 0 or b["n"] <= 3:
++            self.dump()
++
++    def dump(self):
++        summary = {"rank": RANK, "passes": {}, "engine": {}}
++        for key, b in self.buckets.items():
++            n = max(1, b["n"])
++            summary["passes"][key] = {
++                "n": b["n"],
++                "pos_last": b["pos_last"],
++                "wall_ms": round(b["wall_ms"] / n, 3),
++                "gpu_span_ms": round(b["span_ms"] / n, 3),
++                "gpu_ms": {k: round(v / n, 3) for k, v in sorted(b["gpu_ms"].items(), key=lambda kv: -kv[1])},
++                "counts_per_pass": {k: round(v / n, 1) for k, v in b["counts"].items()},
++            }
++        for mode, b in self.engine_buckets.items():
++            n = max(1, b["n"])
++            summary["engine"][mode] = {
++                "n": b["n"],
++                "ms": {k: round(v / n, 3) for k, v in b["ms"].items()},
++            }
++        tmp = OUT_PATH + ".tmp"
++        try:
++            with open(tmp, "w", encoding="utf-8") as f:
++                json.dump(summary, f, indent=2)
++            os.replace(tmp, OUT_PATH)
++        except OSError:
++            pass
++
++
++PROF = _Profiler()
+-- 
+2.56.0
+

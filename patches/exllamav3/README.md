@@ -1,6 +1,6 @@
 # patches/exllamav3 — the `multi-node-rocm` branch of ExLlamaV3
 
-Fifteen commits on top of the PR #449 (`dsv41f`) base of ExLlamaV3 that add the
+Nineteen commits on top of the PR #449 (`dsv41f`) base of ExLlamaV3 that add the
 cross-host tensor-parallel runtime this deployment runs on and its decode
 performance work. Generated with:
 
@@ -8,7 +8,7 @@ performance work. Generated with:
 
 (`0008`–`0011` were exported with `git format-patch --start-number 8
 0e259659..multi-node-rocm`, `0012` with `git format-patch -1 63776921`, `0014` with `git format-patch -1
-25cd9a2d --start-number 14`, `0015` with `git format-patch -1 bf86feee --start-number 15`; `0013` is the diff of publish commit `faa86f1` with its
+25cd9a2d --start-number 14`, `0015` with `git format-patch -1 bf86feee --start-number 15`, `0016`–`0019` with `git format-patch --start-number 16` atop `0001`–`0015`; `0013` is the diff of publish commit `faa86f1` with its
 mail header, so `git am` takes the whole series.)
 
 Upstream / base:
@@ -48,6 +48,28 @@ Commits (in order):
     tracker (Python < 3.13: a consumer's register + unregister removed the producer's
     entry in the host's shared tracker, so each overflow segment's unlink raised KeyError
     there, ~35,000 tracebacks per model load in every rank log; Python only, no rebuild)
+16. `0016` RDNA MoE decode: shared-expert TP split and hybrid fold
+    (`EXL3_ROCM_MOE_SH_FOLD=1`, `EXL3_ROCM_MOE_SH_FOLD_MAX_BSZ=1`, `EXL3_MOE_DEC_FUSE_IN=0`;
+    splits all 40 6-bit shared experts across ranks alongside tensor-split routed MoE, using
+    a 4-launch pre-rotated fold at `bsz == 1` and multi-row `shared_experts->run_bszN` +
+    fused `exl3_rocm_moe_merge_shared` at `bsz >= 2`; rebuild the extension)
+17. `0017` TP decode: Engram prefetch ordering (`EXL3_ROW_PREFETCH_SERIAL=1`, co-staged
+    scale prefetch, `EXL3_ENGRAM_SCALE_RAM=first` for ~3.07 GiB RAM-resident `layers.1`
+    scale table), `EXL3_HC_FOLD=1` under TP and `export_state_layers`, `EXL3_DSA_N_SPLITS`
+    cap (default 8) for eager `dsa_triton`, and opt-in `exllamav3/util/tp_prof.py` profiler
+    (`EXL3_TP_PROFILE=1`; Python only, no rebuild)
+18. `0018` TP: shard DSpark drafter across ranks (`model_tp_dspark.py`, `EXL3_TP_DSPARK_TP=1`
+    default at TP=3): shards `mtp.0..2` attention (`4/2/2`, `2/4/2`, `2/4/2`), MoE + shared
+    experts (`768/768/768`), and `markov_w2`, reuses trunk `Embedding` and sharded `lm_head`,
+    adds exact 24-byte FP32 `odl_ar3` all-reduce (`all_reduce_fp32_exact`) for 5-step Markov
+    argmax, expands draft inputs on GPU, skips worker-side confidence/sync, and calls
+    `malloc_trim(0)` + RAM prefaulting (+6.4 GiB free VRAM on Box1; Python only, no rebuild)
+19. `0019` DSV4 decode: k-norm-only single-launch `rope.cu` (`q_head_norm=False`), folded HC
+    RMSNorm limit lifted from `D/4 <= 1024` to `<= 2048` (`D <= 8192`, folding all 79
+    `hc_apply` + 80 `RMSNorm` launches into `hc_mix_fused`), batched `_build_x_fan` (39/40
+    layers, guarding gate-less `compress_rate=1` layer 20), and `BC_DSV4Attention` C++ AOT
+    fastpath (`EXL3_BC_DSA=1`, `EXL3_GRAPHS=0`) for `q_head_norm=False` + shared KV/indexer
+    layers (36/40 dense, 32/40 top-k via `shared_indices`; rebuild the extension)
 
 Apply with `git am` to preserve authorship and commit identity:
 

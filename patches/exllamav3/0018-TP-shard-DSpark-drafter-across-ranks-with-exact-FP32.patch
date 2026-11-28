@@ -1,0 +1,813 @@
+From a86409649d2c89bfcefec30c9180d5651012509d Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Fri, 27 Nov 2026 16:59:26 -0700
+Subject: [PATCH 18/19] TP: shard DSpark drafter across ranks with exact FP32
+ odl_ar3 all-reduce
+
+Run the 3-layer DSpark MTP drafter tensor-parallel across all ranks inside
+each rank's TP worker instead of holding a rank-0-only copy:
+- Reuses trunk Embedding, sharded lm_head, and per-rank last_export_states.
+- Shards mtp.0..2.attn with power-of-two o_groups (TP=3: 4/2/2, 2/4/2,
+  2/4/2), mtp.0..2.ffn + shared_experts (768/768/768), and markov_w2.
+- Adds try_all_reduce_fp32_exact_() / all_reduce_fp32_exact() over odl_ar3
+  for 24-byte raw FP32 5-step Markov argmax with zero intermediate host syncs.
+- Expands draft inputs on GPU (10 KiB pinned copy instead of CPU OpenMP
+  expansion), skips worker-side confidence/sync for async draft -> verify
+  pipelining, and prefaults RAM tables + malloc_trim(0) after load.
+- Frees ~6.4 GiB VRAM on rank 0 at TP=3 while accelerating drafting.
+
+Signed-off-by: David Canar <davidcanar@gmail.com>
+---
+ exllamav3/model/model_tp_backend.py       |  19 +-
+ exllamav3/model/model_tp_dspark.py        | 635 ++++++++++++++++++++++
+ exllamav3/model/model_tp_fn.py            |   8 +
+ exllamav3/model/model_tp_odl.py           |  18 +
+ exllamav3/modules/arch_specific/dspark.py |  27 +-
+ 5 files changed, 703 insertions(+), 4 deletions(-)
+ create mode 100644 exllamav3/model/model_tp_dspark.py
+
+diff --git a/exllamav3/model/model_tp_backend.py b/exllamav3/model/model_tp_backend.py
+index 4d4ac364..14548444 100644
+--- a/exllamav3/model/model_tp_backend.py
++++ b/exllamav3/model/model_tp_backend.py
+@@ -74,7 +74,7 @@ class TPBackendNull:
+     def fwd_barrier(self):
+         pass
+ 
+-    def broadcast(self, tensor: torch.Tensor, src_device: int):
++    def broadcast(self, tensor: torch.Tensor, src_device: int = 0):
+         pass
+ 
+     def all_reduce(self, tensor: torch.Tensor, contribution: bool = True):
+@@ -283,6 +283,23 @@ class TPBackendNCCL:
+             _pr.stop(_t)
+ 
+ 
++    def all_reduce_fp32_exact(self, tensor: torch.Tensor):
++        _pr = _tp_prof.PROF if (_tp_prof.ENABLED and _tp_prof.PROF.active) else None
++        if self.cross_host and self.odl is not None and hasattr(self.odl, "try_all_reduce_fp32_exact_"):
++            _t = _pr.start("odl_ar32") if _pr else None
++            if self.odl.try_all_reduce_fp32_exact_(tensor):
++                if _pr:
++                    _pr.stop(_t)
++                return
++            if _pr:
++                _pr.stop(_t)
++        _t = _pr.start("rccl_ar32") if _pr else None
++        dist.all_reduce(tensor, async_op = False)
++        if self.cross_host:
++            self._sync_after_collective()
++        if _pr:
++            _pr.stop(_t)
++
+ 
+ 
+     def _gather_cross_host(
+diff --git a/exllamav3/model/model_tp_dspark.py b/exllamav3/model/model_tp_dspark.py
+new file mode 100644
+index 00000000..ea479767
+--- /dev/null
++++ b/exllamav3/model/model_tp_dspark.py
+@@ -0,0 +1,635 @@
++"""
++Tensor-parallel DSpark drafter (DeepSeek-V4.1 MTP) inside cross-host TP workers.
++
++Runs inside each rank's existing TP worker `local_context`, reusing:
++  - `local_context["backend"]` (OdinLink `odl_ar3` + RCCL)
++  - `local_context["modules"][0]` (trunk Embedding, zero duplicate CPU embedding)
++  - `local_context["logits_module"]` (trunk sharded lm_head, zero duplicate 500 MB head)
++  - `local_context["last_export_states"]` (trunk tap states already resident on each rank)
++
++Shards across ranks:
++  - `mtp.0..2.attn` (DSparkAttention): power-of-two o_groups split (world=3: 4/2/2, 2/4/2, 2/4/2)
++  - `mtp.0..2.ffn` (BlockSparseMLP): intermediate channel split (768/768/768 routed + 768/768/768 shared)
++  - `mtp.2.markov_head.head` (F16 [129280, 256]): vocab-sharded to match `logits_module`
++  - 5-step Markov argmax: exact 24-byte FP32 `odl_ar3` all-reduce (`all_reduce_fp32_exact`)
++    packing `[v0, idx0, v1, idx1, v2, idx2]` on GPU with zero intermediate host syncs.
++"""
++from __future__ import annotations
++import ctypes
++import gc
++import os
++import time
++import torch
++import torch.nn.functional as F
++
++from ..constants import PAGE_SIZE
++from ..cache.dsa import CacheLayer_dspark
++from ..modules.arch_specific.dspark import DSparkAttention, to_dev
++from ..util import tp_prof as _tp_prof
++
++
++def _malloc_trim():
++    try:
++        ctypes.CDLL("libc.so.6").malloc_trim(0)
++    except Exception:
++        pass
++
++
++def _prefault_ram_tables(local_context: dict) -> int:
++    """Touch one byte per 4 KiB page of resident CPU embedding + RAM-backed engram scales
++    so pages swapped out during peak model load are pulled back into RAM before serving."""
++    touched_mib = 0
++    tensors = []
++    mods = local_context.get("modules") or []
++    if mods:
++        emb = getattr(mods[0], "embedding", None)
++        w = getattr(emb, "weight", None)
++        if isinstance(w, torch.Tensor) and w.device.type == "cpu":
++            tensors.append(w)
++    for m in mods:
++        for sub in (getattr(m, "engram", None), m):
++            ng = getattr(sub, "embed", None) if sub is not None else None
++            sc = getattr(ng, "scale", None) if ng is not None else None
++            if sc is not None and not getattr(sc, "on_disk", True):
++                for st in getattr(sc, "stores", ()) or ():
++                    if isinstance(st, torch.Tensor) and st.device.type == "cpu":
++                        tensors.append(st)
++    for t in tensors:
++        try:
++            flat = t.detach().contiguous().view(torch.uint8).reshape(-1)
++            _ = int(flat[::4096].sum().item())
++            touched_mib += flat.numel() // (1024 * 1024)
++        except Exception:
++            pass
++    return touched_mib
++
++
++class _LocalShm:
++    """In-process producer/consumer for local per-rank TP export/import without /dev/shm."""
++
++    def __init__(self, device: torch.device):
++        self.device = device
++
++    def send(self, tensor: torch.Tensor | None, cache_id = None):
++        return tensor
++
++    def recv(
++        self,
++        tensor: torch.Tensor | None,
++        cuda: bool = False,
++        slice_dim: int | None = None,
++        first: int | None = None,
++        last: int | None = None,
++    ) -> torch.Tensor | None:
++        if tensor is None:
++            return None
++        if slice_dim is not None:
++            tensor = tensor.narrow(slice_dim, first, last - first)
++        if cuda:
++            return tensor.contiguous().to(self.device)
++        return tensor.contiguous().clone()
++
++
++class _DraftCache:
++    """Minimal paged main-KV cache for the TP-sharded DSpark drafter."""
++
++    def __init__(self, attn_modules: list[DSparkAttention], max_num_tokens: int, device: torch.device):
++        self.layers = {}
++        for attn in attn_modules:
++            cl = CacheLayer_dspark(None, attn, 0, max_num_tokens)
++            cl.alloc(device)
++            self.layers[(attn.layer_idx, 0)] = cl
++
++    def storage_size(self) -> int:
++        return sum(l.kv.numel() * l.kv.element_size() for l in self.layers.values() if l.kv is not None)
++
++
++def _split_channels(total: int, world_size: int, align: int = 16) -> list[tuple[int, int]]:
++    """Split `total` channels evenly across `world_size` ranks, aligned to `align`."""
++    units = total // align
++    base, rem = divmod(units, world_size)
++    out = []
++    cur = 0
++    for r in range(world_size):
++        w = (base + (1 if r < rem else 0)) * align
++        out.append((cur, cur + w))
++        cur += w
++    assert cur == total
++    return out
++
++
++def _split_ogroups_pow2(o_groups: int, world_size: int, layer_idx: int) -> list[tuple[int, int]]:
++    """Power-of-two per-rank o_groups split (required by dsa_attn's HP tiling).
++    At world=3, o_groups=8: layer 0 -> 4/2/2, layers 1,2 -> 2/4/2 (keeps box3 light at 2 groups = 16H
++    and places the extra 32H peak on box2 which has the most thermal headroom).
++    At world=2, o_groups=8: 4/4.
++    """
++    if world_size == 1:
++        return [(0, o_groups)]
++    if world_size == 2 and o_groups == 8:
++        counts = [4, 4]
++    elif world_size == 3 and o_groups == 8:
++        counts = [4, 2, 2] if layer_idx == 0 else [2, 4, 2]
++    elif world_size == 4 and o_groups == 8:
++        counts = [2, 2, 2, 2]
++    else:
++        # Generic power-of-two fallback
++        counts = []
++        rem = o_groups
++        for r in range(world_size):
++            left = world_size - r
++            if rem == 0:
++                c = 0
++            elif left == 1:
++                c = rem
++            else:
++                target = max(1, rem // left)
++                c = 1 << (target.bit_length() - 1)
++                while rem - c < left - 1 and c > 1:
++                    c //= 2
++            counts.append(c)
++            rem -= c
++    out = []
++    cur = 0
++    for c in counts:
++        out.append((cur, cur + c))
++        cur += c
++    assert cur == o_groups
++    return out
++
++
++def build_dspark_tp_plan(shell, active_devices: list[int]) -> dict[int, dict]:
++    """Build deterministic full per-rank TP plan for all MTP blocks."""
++    devs = sorted(active_devices)
++    ws = len(devs)
++    sh_split_ok = os.environ.get("EXL3_ROCM_MOE_SH_FOLD", "0") != "0"
++    plan = {d: {} for d in devs}
++    for m in shell.modules:
++        if getattr(m, "attn", None) is not None and isinstance(m.attn, DSparkAttention):
++            og = m.attn.o_groups
++            splits = _split_ogroups_pow2(og, ws, m.attn.layer_idx)
++            for d, (a, b) in zip(devs, splits):
++                plan[d][m.attn.key] = (a, b, "heads")
++        if getattr(m, "mlp", None) is not None:
++            mlp = m.mlp
++            splits = _split_channels(mlp.intermediate_size, ws, align = 16)
++            for d, (a, b) in zip(devs, splits):
++                plan[d][mlp.key] = (a, b, "channels")
++            if getattr(mlp, "shared_experts", None) is not None:
++                sh = mlp.shared_experts
++                if sh_split_ok:
++                    sh_splits = _split_channels(sh.intermediate_size, ws, align = 16)
++                    for d, (a, b) in zip(devs, sh_splits):
++                        plan[d][sh.key] = (a, b, "channels")
++                else:
++                    plan[devs[0]][sh.key] = (0, sh.intermediate_size, "channels")
++                    for d in devs[1:]:
++                        plan[d][sh.key] = (0, 0, "channels")
++    return plan
++
++
++def mp_dspark_tp_load(
++    local_context: dict,
++    model_dir: str,
++    cache_pages: int,
++    ring: int,
++    n_rings: int,
++    vocab_size: int,
++    conf_threshold: float | None = None,
++) -> dict:
++    """Load THIS rank's TP-sharded DSpark drafter directly inside the TP worker `local_context`."""
++    from ..model.config import Config
++    from ..model.model import Model
++    from ..modules.linear import Linear
++
++    t0 = time.time()
++    device = torch.device("cuda", local_context["device"]) if isinstance(local_context["device"], int) \
++        else torch.device(local_context["device"])
++    torch.cuda.set_device(device)
++    active_devices = list(local_context["active_devices"])
++    plan_key = local_context["rank"] if local_context.get("cross_host") else local_context["device"]
++    rank = int(local_context.get("rank", sorted(active_devices).index(plan_key)))
++    output_rank = int(local_context.get("output_rank", 0))
++    world_size = len(active_devices)
++
++    # Trunk's already-loaded sharded lm_head and vocab slice
++    trunk_embed = local_context["modules"][0]
++    trunk_head = local_context["logits_module"]
++    trunk_plan = local_context["plan"][plan_key]
++    head_a, head_b, _ = trunk_plan[trunk_head.key]
++    v_end = min(int(head_b), int(vocab_size))
++    v_len = max(0, v_end - int(head_a))
++
++    config = Config.from_directory(model_dir)
++    shell = Model.from_config(config, component = "mtp")
++    draft_plan_full = build_dspark_tp_plan(shell, active_devices)
++    draft_plan_local = draft_plan_full[plan_key]
++
++    shm = _LocalShm(device)
++    tmp_ctx = {
++        "device": local_context["device"],
++        "output_device": local_context["output_device"],
++        "active_devices": active_devices,
++        "plan": draft_plan_full,
++        "consumer": shm,
++        "modules": [],
++        "cross_host": local_context.get("cross_host", False),
++        "rank": rank,
++        "world_size": world_size,
++    }
++
++    # 1. Input layer (main_proj + main_norm on GPU; borrows trunk_embed on CPU)
++    input_layer = shell.input_layer
++    input_layer.load(device)
++    input_layer.own_embed = trunk_embed
++
++    # 2. TransformerBlocks (mtp.0..2): load one layer at a time on CPU, slice THIS rank onto GPU, free immediately
++    fwd_modules = [input_layer]
++    attn_modules = []
++    for idx in range(1, shell.fwd_end_idx):
++        mod = shell.modules[idx]
++        if getattr(mod, "attn", None) is not None:
++            defer = mod.can_defer_load()
++            if defer:
++                config.stc.begin_deferred_load()
++            mod.load(torch.device("cpu"))
++            if defer:
++                config.stc.end_deferred_load()
++            exported = mod.tp_export(draft_plan_full, shm)
++            imp = exported["cls"].tp_import(tmp_ctx, exported, draft_plan_local)
++            mod.unload()
++            del exported
++            fwd_modules.append(imp)
++            tmp_ctx["modules"].append(imp)
++            if getattr(imp, "attn", None) is not None:
++                attn_modules.append(imp.attn)
++        else:
++            # HyperHead / final RMSNorm: tiny, load straight to GPU (replicated)
++            mod.load(device)
++            fwd_modules.append(mod)
++            tmp_ctx["modules"].append(mod)
++
++    # 3. Markov head (w1 replicated on GPU, w2 sliced to match trunk_head [head_a : v_end]) + confidence head
++    shell.markov_w1.load(torch.device("cpu"))
++    markov_w1_dev = shell.markov_w1.embedding.weight.data.to(device).contiguous()
++    shell.markov_w1.unload()
++
++    shell.markov_w2.load(torch.device("cpu"))
++    if v_len > 0:
++        w2_exp = shell.markov_w2.tp_export(draft_plan_full, shm)
++        markov_w2_shard = Linear.tp_import_split(tmp_ctx, w2_exp, draft_plan_local, (True, int(head_a), int(v_end)))
++        del w2_exp
++    else:
++        markov_w2_shard = None
++    shell.markov_w2.unload()
++
++    shell.confidence.load(device)
++    confidence = shell.confidence
++
++    # Release shell references & safetensors handles, trim glibc heap, prefault resident RAM tables
++    config.stc.close()
++    del shell
++    gc.collect()
++    _malloc_trim()
++    prefault_mib = _prefault_ram_tables(local_context)
++
++    # 4. Paged main-KV ring cache + per-slot block tables
++    draft_cache = _DraftCache(attn_modules, n_rings * ring * PAGE_SIZE, device)
++    draft_bts = [
++        (torch.arange(cache_pages, dtype = torch.int32) % ring + s * ring).view(1, -1).to(device)
++        for s in range(n_rings)
++    ]
++
++    block_size = int(input_layer.block_size)
++    hc_mult = int(input_layer.hc_mult)
++    if conf_threshold is None:
++        conf_threshold = float(os.environ.get("EXL3_DSPARK_CONF", "0.5"))
++
++    # Fast GPU-side input expansion buffers: avoids CPU .float().repeat(1,1,4,1) OpenMP barrier
++    # contention against odl_ar3's spinning progress threads (4.2 ms -> 0.03 ms!) and cuts H2D 8x.
++    emb_weight = None
++    emb_pin = None
++    emb_dev = None
++    emb_mod = getattr(trunk_embed, "embedding", None)
++    if (
++        emb_mod is not None
++        and hasattr(emb_mod, "weight")
++        and getattr(trunk_embed, "multiplier", 1.0) == 1.0
++        and not getattr(trunk_embed, "normalize", False)
++        and getattr(trunk_embed, "out_dtype", torch.float32) in (None, torch.float32)
++    ):
++        emb_weight = emb_mod.weight.data
++        hdim = emb_weight.shape[1]
++        emb_pin = torch.empty((1, block_size, hdim), dtype = emb_weight.dtype, pin_memory = True)
++        noise_row = emb_weight[int(input_layer.noise_token_id)]
++        for j in range(1, block_size):
++            emb_pin[0, j].copy_(noise_row)
++        emb_dev = torch.empty((1, block_size, hdim), dtype = emb_weight.dtype, device = device)
++
++    # Reusable GPU/CPU scratch for zero-alloc drafting
++    ar_buf = torch.zeros((world_size * 2,), dtype = torch.float32, device = device)
++    out_buf = torch.empty((1, block_size + 1), dtype = torch.long, device = device)
++    pos_buf = torch.zeros((1,), dtype = torch.int32, pin_memory = True)
++    pos_dev = torch.zeros((1,), dtype = torch.int32, device = device)
++
++    state = {
++        "device": device,
++        "rank": rank,
++        "output_rank": output_rank,
++        "world_size": world_size,
++        "input_layer": input_layer,
++        "fwd_modules": fwd_modules,
++        "attn_modules": attn_modules,
++        "trunk_head": trunk_head,
++        "head_a": int(head_a),
++        "head_b": int(head_b),
++        "v_len": int(v_len),
++        "vocab_size": int(vocab_size),
++        "markov_w1_dev": markov_w1_dev,
++        "markov_w2_shard": markov_w2_shard,
++        "confidence": confidence,
++        "draft_cache": draft_cache,
++        "draft_bts": draft_bts,
++        "block_size": block_size,
++        "hc_mult": hc_mult,
++        "conf_threshold": float(conf_threshold),
++        "emb_weight": emb_weight,
++        "emb_pin": emb_pin,
++        "emb_dev": emb_dev,
++        "ar_buf": ar_buf,
++        "out_buf": out_buf,
++        "pos_buf": pos_buf,
++        "pos_dev": pos_dev,
++    }
++    local_context["dspark_tp"] = state
++
++    free_b, total_b = torch.cuda.mem_get_info(device)
++    attn_groups = [a.o_groups for a in attn_modules]
++    ffn_ch = [
++        (draft_plan_local[f"mtp.{i}.ffn"][1] - draft_plan_local[f"mtp.{i}.ffn"][0])
++        for i in range(len(attn_modules))
++    ]
++    return {
++        "rank": rank,
++        "load_s": round(time.time() - t0, 2),
++        "block_size": block_size,
++        "ring_mib": round(draft_cache.storage_size() / 2**20, 2),
++        "head_slice": (int(head_a), int(v_end)),
++        "attn_groups": attn_groups,
++        "ffn_channels": ffn_ch,
++        "prefault_mib": prefault_mib,
++        "vram_free_gib": round(free_b / 2**30, 2),
++        "vram_total_gib": round(total_b / 2**30, 2),
++    }
++
++
++def mp_dspark_tp_unload(local_context: dict):
++    st = local_context.pop("dspark_tp", None)
++    if st is None:
++        return None
++    for m in st["fwd_modules"]:
++        try:
++            m.unload()
++        except Exception:
++            pass
++    for cl in st["draft_cache"].layers.values():
++        cl.free()
++    gc.collect()
++    _malloc_trim()
++    torch.cuda.empty_cache()
++    return None
++
++
++def mp_dspark_tp_draft(
++    local_context: dict,
++    anchor: int,
++    position: int,
++    k_cap: int,
++    slot: int = 0,
++) -> tuple[int, list[int]]:
++    """Run one TP-split DSpark draft pass across all ranks in lockstep."""
++    _pr = _tp_prof.PROF if _tp_prof.ENABLED else None
++    if _pr:
++        _pr.begin_pass("draft", int(position))
++    st = local_context["dspark_tp"]
++    backend = local_context["backend"]
++    rank = st["rank"]
++    is_out_rank = (rank == st["output_rank"])
++    bt = st["draft_bts"][slot if slot < len(st["draft_bts"]) else 0]
++
++    pos_cpu = st["pos_buf"]
++    pos_cpu[0] = int(position)
++
++    dparams = {
++        "attn_mode": "flash_attn",
++        "backend": backend,
++        "cache": st["draft_cache"],
++        "block_table": bt,
++        "cache_seqlens": pos_cpu,
++        "hc_pre": None,
++    }
++
++    fwd = st["fwd_modules"]
++    n_fwd = len(fwd)
++    prenorm = None
++
++    # Module 0 (DSparkInputLayer): single 10 KB pinned row copy + GPU float/repeat expansion
++    _tok0 = _pr.start("d_input") if _pr else None
++    emb_w = st["emb_weight"]
++    if emb_w is not None:
++        emb_pin = st["emb_pin"]
++        emb_pin[0, 0].copy_(emb_w[int(anchor)])
++        emb_dev = st["emb_dev"]
++        emb_dev.copy_(emb_pin, non_blocking = True)
++        x = emb_dev.float().unsqueeze(2).repeat(1, 1, st["hc_mult"], 1)
++    else:
++        x = fwd[0].forward(torch.tensor([[int(anchor)]], dtype = torch.long), dparams)
++    if _pr:
++        _pr.stop(_tok0)
++
++    for i in range(1, n_fwd):
++        m = fwd[i]
++        _tok = None
++        if _pr:
++            tag = f"d_mtp{i - 1}" if i <= 3 else f"d_tail{i}"
++            _pr.stage = tag
++            _tok = _pr.start(tag)
++        x = m.prepare_for_device(x, dparams)
++        if i == n_fwd - 1 and is_out_rank:
++            prenorm = x.clone()
++        x = m.forward(x, dparams)
++        if _pr:
++            _pr.stop(_tok)
++
++    # Sharded lm_head over all `block_size` positions at once (reusing trunk's sharded head)
++    if _pr:
++        _pr.stage = "d_head"
++        _tok = _pr.start("d_head")
++    lm = st["trunk_head"]
++    v_len = st["v_len"]
++    head_a = st["head_a"]
++    if v_len > 0:
++        logits_local = lm.forward(lm.prepare_for_device(x, dparams), dparams)
++        logits_local = logits_local[:, :, :v_len].float()
++    else:
++        logits_local = None
++    if _pr:
++        _pr.stop(_tok)
++
++    # 5-step sequential greedy Markov loop with exact 24-byte FP32 odl_ar3 argmax
++    s = st["block_size"]
++    w1 = st["markov_w1_dev"]
++    w2 = st["markov_w2_shard"]
++    ar_buf = st["ar_buf"]
++    out = st["out_buf"]
++    out[0:1, 0:1].fill_(int(anchor))
++    embs = [] if is_out_rank else None
++    if _pr:
++        _pr.stage = "d_markov"
++    for i in range(s):
++        _tm = _pr.start("d_markov_w2") if _pr else None
++        emb = F.embedding(out[:, i], w1).half()          # (1, 256)
++        if is_out_rank:
++            embs.append(emb)
++        ar_buf.zero_()
++        if v_len > 0:
++            bias = w2.forward(emb.unsqueeze(1), dparams)  # (1, 1, v_len)
++            row = logits_local[0, i] + bias[0, 0].float()
++            max_val, max_idx = row.max(dim = 0)
++            ar_buf[2 * rank] = max_val
++            ar_buf[2 * rank + 1] = (max_idx + head_a).float()
++        else:
++            ar_buf[2 * rank] = -1e38
++            ar_buf[2 * rank + 1] = 0.0
++        if _pr:
++            _pr.stop(_tm)
++        backend.all_reduce_fp32_exact(ar_buf)
++        _tw = _pr.start("d_markov_pick") if _pr else None
++        winner = ar_buf[0::2].argmax()
++        out[0, i + 1] = ar_buf[2 * winner + 1].long()
++        if _pr:
++            _pr.stop(_tw)
++
++    # Non-output ranks do not need confidence or host sync: return immediately so workers
++    # are already waiting in recv("round") and enqueue verify kernels with zero gap.
++    if not is_out_rank:
++        if _pr:
++            _pr.stage = ""
++            _pr.end_pass()
++        return 0, []
++
++    # Confidence head (output rank only)
++    _tc = _pr.start("d_conf") if _pr else None
++    me = torch.stack(embs, dim = 1)                      # (1, s, 256)
++    conf = st["confidence"].forward(torch.cat((prenorm.half(), me), dim = -1), dparams)
++    cs = torch.sigmoid(conf.float().squeeze(-1))         # (1, s)
++    keep = cs >= st["conf_threshold"]
++    conf_len = int(torch.cumprod(keep.to(torch.int32), dim = 1).sum(dim = 1).max().item())
++
++    k = max(0, min(s, conf_len, int(k_cap)))
++    drafts = out[0, 1 : 1 + k].tolist() if k > 0 else []
++    if _pr:
++        _pr.stop(_tc)
++        _pr.stage = ""
++        _pr.end_pass()
++    return k, [int(t) for t in drafts]
++
++
++def mp_dspark_tp_update_kv(
++    local_context: dict,
++    position: int,
++    slot: int = 0,
++    accepted: int | None = None,
++) -> None:
++    """Update THIS rank's local draft_cache from `local_context['last_export_states'][slot]`.
++    Zero collectives, zero IPC copies of tap tensors.
++    - Prefill chunk: `accepted=None`, writes all rows starting at `position`.
++    - Verify refresh: `accepted=a+1`, crops taps to `[:, :accepted]` and writes at `position - accepted`.
++    """
++    _pr = _tp_prof.PROF if _tp_prof.ENABLED else None
++    if _pr:
++        _pr.begin_pass("refresh_kv", int(position))
++    st = local_context["dspark_tp"]
++    export_map = local_context.get("last_export_states")
++    taps = export_map.pop(int(slot), None) if export_map is not None else None
++    if not taps:
++        raise RuntimeError(f"dspark_tp: missing exported trunk taps for slot {slot} at pos {position}")
++
++    if accepted is not None:
++        acc = int(accepted)
++        taps = [t[:, :acc] for t in taps]
++        write_pos = int(position) - acc
++    else:
++        write_pos = int(position)
++
++    dev = st["device"]
++    bt = st["draft_bts"][slot if slot < len(st["draft_bts"]) else 0]
++    th = torch.cat([to_dev(t, dev) for t in taps], dim = -1)
++    main_x = st["input_layer"].project_taps(th, {})
++    params = {
++        "cache": st["draft_cache"],
++        "block_table": bt,
++        "cache_seqlens": torch.tensor([write_pos], dtype = torch.int32),
++    }
++    for attn in st["attn_modules"]:
++        attn.update_kv_rows(main_x, params)
++    if _pr:
++        _pr.end_pass()
++    return None
++
++
++def _window_rows(bt_cpu: torch.Tensor, position: int, window_rows: int) -> torch.Tensor | None:
++    lo = max(0, int(position) - int(window_rows))
++    if int(position) <= lo:
++        return None
++    pos = torch.arange(lo, int(position))
++    pages = bt_cpu[0].long()[pos // PAGE_SIZE]
++    return pages * PAGE_SIZE + pos % PAGE_SIZE
++
++
++def mp_dspark_tp_get_window(
++    local_context: dict,
++    position: int,
++    slot: int = 0,
++    window_rows: int = 128,
++):
++    """Host copy of the trailing drafter main-KV window for prefix cache checkpointing (rank 0)."""
++    st = local_context["dspark_tp"]
++    bt = st["draft_bts"][slot if slot < len(st["draft_bts"]) else 0].cpu()
++    rows = _window_rows(bt, position, window_rows)
++    if rows is None:
++        return None
++    dev = st["device"]
++    rows_dev = rows.to(dev)
++    return [l.kv.view(-1, l.width)[rows_dev].cpu() for l in st["draft_cache"].layers.values()]
++
++
++def mp_dspark_tp_set_window(
++    local_context: dict,
++    saved,
++    position: int,
++    slot: int = 0,
++    window_rows: int = 128,
++    n_rows: int = 0,
++) -> None:
++    """Broadcast rank 0's prefix-cached drafter main-KV window to all ranks and restore it."""
++    st = local_context["dspark_tp"]
++    backend = local_context["backend"]
++    dev = st["device"]
++    bt = st["draft_bts"][slot if slot < len(st["draft_bts"]) else 0].cpu()
++    rows = _window_rows(bt, position, window_rows)
++    if rows is None:
++        return None
++    layers = list(st["draft_cache"].layers.values())
++    n_layers = len(layers)
++    width = layers[0].width
++    nr = int(n_rows) if n_rows else int(rows.numel())
++    if saved is not None:
++        buf = torch.stack([t.to(dev, dtype = torch.half) for t in saved], dim = 0).contiguous()
++    else:
++        buf = torch.empty((n_layers, nr, width), dtype = torch.half, device = dev)
++    backend.broadcast(buf, 0)
++    rows_dev = rows.to(dev)
++    for i, l in enumerate(layers):
++        l.kv.view(-1, l.width)[rows_dev] = buf[i]
++    return None
+diff --git a/exllamav3/model/model_tp_fn.py b/exllamav3/model/model_tp_fn.py
+index dbc96c15..796ab0f1 100644
+--- a/exllamav3/model/model_tp_fn.py
++++ b/exllamav3/model/model_tp_fn.py
+@@ -366,10 +366,18 @@ def mp_model_forward(
+             print(f"stream-hash dev={local_context['device']} pass={local_context['_hash_passes']} {idx:3d} {module.key:<44} {h} {tuple(x.shape)} {x.dtype}", flush = True)
+         if prefill and idx == last_kv_module_idx:
+             hc_flush(params)
++            if params.get("export_states"):
++                _rs = params.get("recurrent_states")
++                _slot = int(_rs[0].slot) if _rs else 0
++                local_context.setdefault("last_export_states", {})[_slot] = params["export_states"]
+             backend.end_cpu_reduce_jobs()
+             del params["prefill"]
+             return _wshift_readback_result(local_context, params, warmup, single_idx)
+ 
++    if params.get("export_states"):
++        _rs = params.get("recurrent_states")
++        _slot = int(_rs[0].slot) if _rs else 0
++        local_context.setdefault("last_export_states", {})[_slot] = params["export_states"]
+     backend.end_cpu_reduce_jobs()
+     _wt = _tp_prof.PROF.start("wshift_readback") if _do_prof else None
+     readback = _wshift_readback_result(local_context, params, warmup, single_idx)
+diff --git a/exllamav3/model/model_tp_odl.py b/exllamav3/model/model_tp_odl.py
+index b7b2ad8a..5ec6de6f 100644
+--- a/exllamav3/model/model_tp_odl.py
++++ b/exllamav3/model/model_tp_odl.py
+@@ -233,6 +233,24 @@ class OdlAllReduceMesh:
+         self.ops += 1
+         return True
+ 
++    def try_all_reduce_fp32_exact_(self, t: torch.Tensor) -> bool:
++        """In-place exact raw FP32 SUM all-reduce (no bf16 wire truncation), for tiny control/argmax payloads."""
++        if not (t.is_cuda and t.is_contiguous() and t.dtype == torch.float32):
++            return False
++        nbytes = t.numel() * 4
++        if nbytes == 0 or nbytes > self.max_wire:
++            return False
++        if self.lib.odl3_last_error():
++            raise RuntimeError("odl_ar3: transport error latched by a previous all-reduce "
++                               "(peer gone or link down); restart all ranks")
++        stream = torch.cuda.current_stream(t.device).cuda_stream
++        rc = self.lib.odl3_enqueue(ctypes.c_void_p(stream), ctypes.c_void_p(t.data_ptr()),
++                                   ctypes.c_void_p(t.data_ptr()), nbytes, _DT_FP32)
++        if rc != 0:
++            raise RuntimeError(f"odl_ar3: fp32 exact enqueue failed ({rc})")
++        self.ops += 1
++        return True
++
+     def close(self):
+         if self.lib is not None:
+             self.lib.odl3_shutdown()
+diff --git a/exllamav3/modules/arch_specific/dspark.py b/exllamav3/modules/arch_specific/dspark.py
+index cb9bed89..4c627729 100644
+--- a/exllamav3/modules/arch_specific/dspark.py
++++ b/exllamav3/modules/arch_specific/dspark.py
+@@ -66,6 +66,19 @@ class DSparkAttention(DSV4Attention):
+         return CacheLayer_dspark, {}
+ 
+ 
++    def tp_export(self, plan, producer):
++        exp = super().tp_export(plan, producer)
++        exp["cls"] = DSparkAttention
++        return exp
++
++    @staticmethod
++    def tp_import(local_context, exported, plan, **kwargs):
++        module = DSV4Attention.tp_import(local_context, exported, plan, **kwargs)
++        module.__class__ = DSparkAttention
++        module.caps["recurrent_cache"] = False
++        module.caps["kv_cache"] = True
++        return module
++
+     @override
+     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
+         """Draft-block forward: x (bsz, block, hidden) fp16 (collapsed+normed stream mix).
+@@ -73,6 +86,11 @@ class DSparkAttention(DSV4Attention):
+         range [p0 - hist, p0 + block): the last min(window, p0) main-kv rows (read paged
+         via the job's block table) plus the whole block, non-causally, in one softmax with
+         sinks. All through the trunk's own kernels (fused norm+rope, dsa_attn NC_BLOCK)."""
++        if self.num_q_heads == 0:
++            y = torch.zeros_like(x, dtype = out_dtype or self.out_dtype)
++            if getattr(self, "tp_reduce", False):
++                self.tp_collect(params["backend"], y, False)
++            return y
+         bsz, s, _ = x.shape
+         device = x.device
+         cache = params["cache"]
+@@ -117,9 +135,12 @@ class DSparkAttention(DSV4Attention):
+                 nc_block = True,
+                 out = torch.empty((self.o_groups, s, hpg * D), dtype = torch.half, device = device),
+             ))
+-        o = torch.stack(outs, dim = 0).permute(0, 2, 1, 3)      # (bsz, s, G, hpg * D)
+-        o = torch.cat([self.wo_a[g].forward(o[:, :, g].contiguous(), params) for g in range(self.o_groups)], dim = -1)
+-        return self.wo_b.forward(o, params, out_dtype = out_dtype or self.out_dtype)
++        # (G, bsz, s, hpg * D) -> fused wo_a_multi exl3_mgemm + wo_b + optional TP all-reduce
++        o = outs[0].unsqueeze(1) if bsz == 1 else torch.stack(outs, dim = 1).contiguous()
++        y = self._project_o_grouped(o, params, out_dtype)
++        if getattr(self, "tp_reduce", False):
++            self.tp_collect(params["backend"], y, True)
++        return y
+ 
+ 
+     def update_kv_rows(self, main_x: torch.Tensor, params: dict):
+-- 
+2.56.0
+
