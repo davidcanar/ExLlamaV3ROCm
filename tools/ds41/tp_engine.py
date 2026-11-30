@@ -2983,7 +2983,7 @@ class TPEngine:
         self._closing = False
         self._fatal: BaseException | None = None
         self.sched_counters = {"admitted": 0, "deferred_conversation": 0, "deferred_pool": 0,
-                               "cancelled_pending": 0, "switches": 0, "max_active": 0}
+                               "cancelled_pending": 0, "cancelled_prefill": 0, "switches": 0, "max_active": 0}
         self._last_job: "_Job | None" = None
         self._thread = threading.Thread(target=self._sched_main, name="tp-model", daemon=True)
         self._thread.start()
@@ -3551,7 +3551,7 @@ class TPEngine:
 
     def _prefix_end(self, state, frame: dict, start: int, spec: bool, committed: list[int] | None,
                     pending: int | None, use_cache: bool, end_pos: int | None = None,
-                    draft_from: int | None = None) -> None:
+                    draft_from: int | None = None, partial_prefill: bool = False) -> None:
         """Settle the record after a request, before its state is released: `committed` is the
         token sequence now at positions [0, E) (None: the request failed). Drops the checkpoints
         its writes invalidated, saves the final state, and adds both to the end frame. Runs for
@@ -3607,9 +3607,17 @@ class TPEngine:
                 frame["evict"] = [ctx.session.sid]
             else:
                 # a failed request leaves the header position where the record says it was:
-                # its prompt never committed, and the retry must still match the session
-                self.mgr.finish(ctx.session,
-                                prompt_len=ctx.prompt_len if committed is not None else None)
+                # its prompt never committed, and the retry must still match the session.
+                # A partial-prefill cancel that saved progress sets last_prompt_len only on a
+                # brand-new session (preventing unrelated conversations from hijacking it while
+                # letting retries resume at pos), and preserves last_prompt_len on existing ones.
+                if committed is None:
+                    pl = None
+                elif partial_prefill:
+                    pl = len(committed) if ctx.session.last_prompt_len == 0 else None
+                else:
+                    pl = ctx.prompt_len
+                self.mgr.finish(ctx.session, prompt_len=pl)
         if keys:
             frame["drop"] = keys
         if PREFIX_LOG:
@@ -3647,17 +3655,34 @@ class TPEngine:
                              f"({type(exc).__name__}: {exc}); the ranks' collectives are no "
                              f"longer paired") from exc
 
+    def _partial_prefill_commit(self, ids: list[int], start: int, pos: int,
+                                use_cache: bool) -> list[int] | None:
+        """On mid-prefill cancellation at settled chunk boundary `pos` (< len(ids) - 1), keep
+        the already-prefilled prefix `[0, pos)` as a checkpoint when caching is enabled and `pos`
+        reaches `min_tokens`; otherwise roll back cleanly to `start` (committed=None)."""
+        px = self._active_px()
+        if (pos > start and use_cache and px is not None and px.save_end
+                and pos >= px.min_tokens
+                and (self.mgr is None or not self._req.ephemeral)):
+            return ids[:pos]
+        return None
+
     def _prefill_steps(self, job: "_Job", ids: list[int], state, spec: bool, start: int,
                        embeddings, alloc):
         """Proto 6: the prompt prefill as chunk frames, one chunk per step. A chunk is the full
         span while the request runs alone, EXL3_TP_INTERLEAVE_CHUNK rows while others are in
-        flight (the step bounds how long they wait). Returns the last chunk's params."""
+        flight (the step bounds how long they wait). Stops cleanly at a settled chunk boundary if
+        `job.cancelled()` becomes set (or raises EngineShutdown on `job.abort`). Returns
+        `(last_params, pos)` where `pos < len(ids) - 1` indicates mid-prefill cancellation."""
         n = len(ids) - 1
         a = int(start)
         last: dict = {}
         while a < n:
             if job.abort:                  # shutdown: stop between chunks (the end frame settles it)
                 raise EngineShutdown("the TP engine is shutting down")
+            if job.cancelled():            # client left mid-prefill: stop at settled chunk boundary
+                self.sched_counters["cancelled_prefill"] += 1
+                return last, a
             rows = int(getattr(self.backend, "span", 0) or n)
             if len(self._active) > 1:
                 rows = min(rows, self.interleave_chunk)
@@ -3674,13 +3699,16 @@ class TPEngine:
             a = b
             if a < n:
                 yield
-        return last
+        return last, a
 
     def _run_steps(self, job: "_Job"):
         ids, max_tokens, sampler, eos_id = job.ids, job.max_tokens, job.sampler, job.eos_id
         stops, cancel, emit = job.stops, job.cancel, job.emit
         use_cache, images = job.use_cache, job.images
         rid = job.rid
+        if self._interleave and job.cancelled():
+            self.sched_counters["cancelled_pending"] += 1
+            raise RequestCancelled("cancelled before prefill (nothing was sent to the ranks)")
         # routing phase 1 (pure, done at admission) -> everything fallible (vision encode +
         # shipment of the images the prefill reads) -> commit
         plan = job.plan
@@ -3694,7 +3722,9 @@ class TPEngine:
         self.channel.send(begin)
         end = {"op": "end", "req": rid}
         state = None
-        committed = None
+        committed = end_pos = None
+        partial_prefill = False
+        prefill_pos = len(ids) - 1
         n_new = 0
         eos = False
         reason = "max_new_tokens"
@@ -3707,73 +3737,84 @@ class TPEngine:
                                      "state setup", rid, frame_implies_calls=not self._interleave)
             job.state = state
             if self._interleave:
-                yield from self._prefill_steps(job, ids, state, False, start, embeddings, alloc)
+                _, prefill_pos = yield from self._prefill_steps(job, ids, state, False, start, embeddings, alloc)
             else:
                 self._settled(lambda: _prefill(self.backend, ids, state, False, start, embeddings, alloc),
                               "prefill", rid)
-            self._prefix_save(pending, state, ids)
-            pending = None
-            cur, pos = int(ids[-1]), len(ids) - 1
-            # a prompt ending on an image span is refused in generate(); the decode loop's
-            # first forward is therefore always a text token (no rows to attach)
-            assert cur < FIRST_MM_EMBEDDING_INDEX, "image-span prompt tail slipped through"
-            fed = list(ids)              # the tokens at positions [0, pos) once `cur` is forwarded
-            first = True
-            # Lockstep rule: every stop decision happens after sampling, before the step frame
-            # that would feed the token (proto 4/5: begin already implied the first forward).
-            while True:
-                _ep0 = time.perf_counter()
-                if self._interleave or not first:
-                    self.channel.send({"op": "step", "req": rid, "token": cur})
-                _ep1 = time.perf_counter()
-                first = False
-                row = self._settled(lambda: _forward(self.backend, cur, pos, state, None, alloc),
-                                    "decode forward", rid)
-                _ep2 = time.perf_counter()
-                pos += 1
-                if t_first is None:
-                    t_first = time.perf_counter()
-                token = int(sampler.sample(row))
-                _ep3 = time.perf_counter()
-                if os.environ.get("EXL3_TP_PROFILE", "0") != "0":
-                    from exllamav3.util import tp_prof as _tp_prof
-                    _tp_prof.PROF.record_engine("plain", {
-                        "chan_step": (_ep1 - _ep0) * 1e3,
-                        "forward": (_ep2 - _ep1) * 1e3,
-                        "sample": (_ep3 - _ep2) * 1e3,
-                        "total_step": (_ep3 - _ep0) * 1e3,
-                    })
-                if eos_id is not None and token == eos_id:
-                    eos, reason = True, "eos"
-                    break
-                piece = detok.push([token])
-                text += piece
-                if piece:
-                    emit(piece)
-                n_new += 1
-                if stops and stop_text(text, stops)[1] is not None:
-                    reason = "stop_word"
-                    break
-                if n_new >= max_tokens:
-                    reason = "max_new_tokens"
-                    break
-                if job.cancelled():
-                    reason = "cancelled"
-                    break
-                cur = token
-                fed.append(token)
-                yield                    # settled: both ranks ran every forward sent so far
-            committed = fed[:pos]
-            tail = detok.flush()
-            if tail:
-                text += tail
-                emit(tail)
+            if prefill_pos < len(ids) - 1:
+                reason = "cancelled"
+                partial_prefill = True
+                committed = self._partial_prefill_commit(ids, start, prefill_pos, use_cache)
+                end_pos = prefill_pos if committed is not None else None
+            else:
+                self._prefix_save(pending, state, ids)
+                pending = None
+                cur, pos = int(ids[-1]), len(ids) - 1
+                # a prompt ending on an image span is refused in generate(); the decode loop's
+                # first forward is therefore always a text token (no rows to attach)
+                assert cur < FIRST_MM_EMBEDDING_INDEX, "image-span prompt tail slipped through"
+                fed = list(ids)              # the tokens at positions [0, pos) once `cur` is forwarded
+                first = True
+                # Lockstep rule: every stop decision happens after sampling, before the step frame
+                # that would feed the token (proto 4/5: begin already implied the first forward).
+                while True:
+                    if self._interleave and job.cancelled():
+                        reason = "cancelled"
+                        break
+                    _ep0 = time.perf_counter()
+                    if self._interleave or not first:
+                        self.channel.send({"op": "step", "req": rid, "token": cur})
+                    _ep1 = time.perf_counter()
+                    first = False
+                    row = self._settled(lambda: _forward(self.backend, cur, pos, state, None, alloc),
+                                        "decode forward", rid)
+                    _ep2 = time.perf_counter()
+                    pos += 1
+                    if t_first is None:
+                        t_first = time.perf_counter()
+                    token = int(sampler.sample(row))
+                    _ep3 = time.perf_counter()
+                    if os.environ.get("EXL3_TP_PROFILE", "0") != "0":
+                        from exllamav3.util import tp_prof as _tp_prof
+                        _tp_prof.PROF.record_engine("plain", {
+                            "chan_step": (_ep1 - _ep0) * 1e3,
+                            "forward": (_ep2 - _ep1) * 1e3,
+                            "sample": (_ep3 - _ep2) * 1e3,
+                            "total_step": (_ep3 - _ep0) * 1e3,
+                        })
+                    if eos_id is not None and token == eos_id:
+                        eos, reason = True, "eos"
+                        break
+                    piece = detok.push([token])
+                    text += piece
+                    if piece:
+                        emit(piece)
+                    n_new += 1
+                    if stops and stop_text(text, stops)[1] is not None:
+                        reason = "stop_word"
+                        break
+                    if n_new >= max_tokens:
+                        reason = "max_new_tokens"
+                        break
+                    if job.cancelled():
+                        reason = "cancelled"
+                        break
+                    cur = token
+                    fed.append(token)
+                    yield                    # settled: both ranks ran every forward sent so far
+                committed = fed[:pos]
+                tail = detok.flush()
+                if tail:
+                    text += tail
+                    emit(tail)
         finally:
-            self._finish_request(state, end, start, False, committed, pending, use_cache, len(ids))
+            self._finish_request(state, end, start, False, committed, pending, use_cache, len(ids),
+                                 end_pos, partial_prefill=partial_prefill)
             job.state = None
         t1 = time.perf_counter()
         t_first = t_first if t_first is not None else t1
-        stats = {"cached_tokens": start, "new_tokens": n_new, "prompt_tokens": len(ids),
+        stats = {"cached_tokens": start, "new_tokens": n_new,
+                 "prompt_tokens": prefill_pos if partial_prefill else len(ids),
                  "time_prefill": t_first - t0, "time_generate": t1 - t_first,
                  "eos": eos, "eos_reason": reason, "spec_used": False}
         if self._interleave:
@@ -3787,11 +3828,12 @@ class TPEngine:
 
     def _finish_request(self, state, end: dict, start: int, spec: bool, committed: list[int] | None,
                         pending: int | None, use_cache: bool, n_ids: int, end_pos: int | None = None,
-                        draft_from: int | None = None) -> None:
+                        draft_from: int | None = None, partial_prefill: bool = False) -> None:
         """Request teardown on rank 0 (both paths): prefix record and end-of-request checkpoint,
         state release, memory trim, then the end frame that makes rank 1 do the same."""
         try:
-            self._prefix_end(state, end, start, spec, committed, pending, use_cache, end_pos, draft_from)
+            self._prefix_end(state, end, start, spec, committed, pending, use_cache, end_pos,
+                             draft_from, partial_prefill=partial_prefill)
         except Exception as exc:                                        # noqa: BLE001
             # the record no longer matches what the ranks hold: forget every checkpoint
             self.log(f"tp: prefix cache bookkeeping failed ({type(exc).__name__}: {exc}); clearing it")
@@ -3932,6 +3974,9 @@ class TPEngine:
         ids, max_tokens, stops, cancel, emit = job.ids, job.max_tokens, job.stops, job.cancel, job.emit
         spec_k, eos_id, sampler, use_cache, images = job.spec_k, job.eos_id, job.sampler, job.use_cache, job.images
         rid = job.rid
+        if self._interleave and job.cancelled():
+            self.sched_counters["cancelled_pending"] += 1
+            raise RequestCancelled("cancelled before prefill (nothing was sent to the ranks)")
         # routing phase 1 (pure, at admission) -> vision encode/shipment of the images the
         # prefill reads -> commit (nothing fails after it)
         plan = job.plan
@@ -3949,6 +3994,8 @@ class TPEngine:
         end = {"op": "end", "req": rid}
         state = None
         committed = end_pos = draft_from = None
+        partial_prefill = False
+        prefill_pos = len(ids) - 1
         n_new = 0
         eos = False
         reason = "max_new_tokens"
@@ -3967,142 +4014,149 @@ class TPEngine:
                     frame_implies_calls=not self._interleave)
                 job.state = state
                 if self._interleave:
-                    pparams = yield from self._prefill_steps(job, ids, state, True, start, embeddings, alloc)
+                    pparams, prefill_pos = yield from self._prefill_steps(job, ids, state, True, start, embeddings, alloc)
                 else:
                     pparams = self._settled(
                         lambda: _prefill(self.backend, ids, state, True, start, embeddings, alloc),
                         "prefill", rid)
-                taps = (pparams or {}).get("export_states")
-                if taps:
-                    # Stand-ins (and any backend that does not prime its own drafter): prime
-                    # once from the returned taps, as before. The real backend validates each
-                    # chunk's export and primes per chunk inside prefill().
-                    self.backend.draft_prefill_kv(taps)
-                self._prefix_save(pending, state, ids, draft_from)
-                pending = None
-                t_first = time.perf_counter()
-                anchor, position = int(ids[-1]), len(ids) - 1
-                seq = list(ids)          # seq[:position] is committed, seq[position] the anchor
-                # All stop decisions happen after a round has settled on both ranks (post rewind):
-                # the next frame rank 1 sees is either another round or end, never a half-round.
-                first = True
-                while True:
-                    if not first:
-                        yield            # settled: the previous round's accept/rewind ran on both ranks
-                    first = False
-                    if job.cancelled():
-                        reason = "cancelled"
-                        break
-                    budget = max_tokens - n_new
-                    if budget <= 0:
-                        reason = "max_new_tokens"
-                        break
-                    _sp0 = time.perf_counter()
-                    k_cap = min(int(spec_k) if spec_k else block, budget - 1)
-                    if getattr(self.backend, "dspark_tp", False):
-                        if k_cap <= 0:
-                            k, drafts = 0, []
+                if prefill_pos < len(ids) - 1:
+                    reason = "cancelled"
+                    partial_prefill = True
+                    committed = self._partial_prefill_commit(ids, start, prefill_pos, use_cache)
+                    end_pos = prefill_pos if committed is not None else None
+                else:
+                    taps = (pparams or {}).get("export_states")
+                    if taps:
+                        # Stand-ins (and any backend that does not prime its own drafter): prime
+                        # once from the returned taps, as before. The real backend validates each
+                        # chunk's export and primes per chunk inside prefill().
+                        self.backend.draft_prefill_kv(taps)
+                    self._prefix_save(pending, state, ids, draft_from)
+                    pending = None
+                    t_first = time.perf_counter()
+                    anchor, position = int(ids[-1]), len(ids) - 1
+                    seq = list(ids)          # seq[:position] is committed, seq[position] the anchor
+                    # All stop decisions happen after a round has settled on both ranks (post rewind):
+                    # the next frame rank 1 sees is either another round or end, never a half-round.
+                    first = True
+                    while True:
+                        if not first:
+                            yield            # settled: the previous round's accept/rewind ran on both ranks
+                        first = False
+                        if job.cancelled():
+                            reason = "cancelled"
+                            break
+                        budget = max_tokens - n_new
+                        if budget <= 0:
+                            reason = "max_new_tokens"
+                            break
+                        _sp0 = time.perf_counter()
+                        k_cap = min(int(spec_k) if spec_k else block, budget - 1)
+                        if getattr(self.backend, "dspark_tp", False):
+                            if k_cap <= 0:
+                                k, drafts = 0, []
+                            else:
+                                self.channel.send({"op": "draft", "req": rid, "anchor": int(anchor),
+                                                   "position": int(position), "k_cap": int(k_cap)})
+                                k, drafts = self._settled(
+                                    lambda: self.backend.draft(anchor, position, k_cap),
+                                    "spec draft", rid)
                         else:
-                            self.channel.send({"op": "draft", "req": rid, "anchor": int(anchor),
-                                               "position": int(position), "k_cap": int(k_cap)})
-                            k, drafts = self._settled(
-                                lambda: self.backend.draft(anchor, position, k_cap),
-                                "spec draft", rid)
-                    else:
-                        k, drafts = self.backend.draft(anchor, position, k_cap)
-                    _sp1 = time.perf_counter()
-                    window = [int(anchor)] + [int(t) for t in drafts]
-                    self.channel.send({"op": "round", "req": rid, "k": int(k), "window": window})
-                    _sp2 = time.perf_counter()
-                    try:
-                        logits, vparams = self._settled(
-                            lambda: _verify(self.backend, window, position, state, alloc),
-                            "spec verify", rid)
-                    except RankDesync:
-                        raise            # fatal: the peers sit in a collective; nothing to settle
-                    except BaseException:
-                        # a failure the ranks survive (RankLocalError, or any error at C=1):
-                        # rank 1 verified and waits for this round's accept -- settle it
-                        self.channel.send({"op": "accept", "req": rid, "accepted": 0})
-                        self.backend.rewind(state, k)
-                        raise
-                    _sp3 = time.perf_counter()
-                    rounds += 1
-                    drafted_total += k
-                    try:
-                        if logits is None:
-                            raise RuntimeError("spec verify returned no logits on the output rank")
-                        if sampler is not None and sampler.stochastic:
-                            a, bonus = _accept_sampled(logits, drafts, k, sampler)
-                        else:
-                            greedy = logits.argmax(dim=-1).tolist()
-                            a = 0
-                            while a < k and int(drafts[a]) == greedy[a]:
-                                a += 1
-                            bonus = int(greedy[a])
-                    except BaseException:
-                        # every rank ran the verify and rank 1 now waits for this round's accept:
-                        # settle it (accept nothing, rewind the whole window on both ranks) so the
-                        # end frame finds a settled round -- this request fails, rank 1 lives on
-                        self.channel.send({"op": "accept", "req": rid, "accepted": 0})
-                        self.backend.rewind(state, k)
-                        raise
-                    _sp4 = time.perf_counter()
-                    self.channel.send({"op": "accept", "req": rid, "accepted": int(a)})
-                    _sp5 = time.perf_counter()
-                    self.backend.rewind(state, k - a)
-                    _sp6 = time.perf_counter()
-                    position += a + 1
-                    seq += [int(t) for t in drafts[:a]] + [int(bonus)]
-                    accepted_total += a
-                    self.backend.refresh_draft_kv((vparams or {}).get("export_states"), a + 1, position)
-                    _sp7 = time.perf_counter()
-                    if os.environ.get("EXL3_TP_PROFILE", "0") != "0":
-                        from exllamav3.util import tp_prof as _tp_prof
-                        _tp_prof.PROF.record_engine(f"spec_w{len(window)}", {
-                            "draft": (_sp1 - _sp0) * 1e3,
-                            "chan_round": (_sp2 - _sp1) * 1e3,
-                            "verify": (_sp3 - _sp2) * 1e3,
-                            "accept_sample": (_sp4 - _sp3) * 1e3,
-                            "chan_accept": (_sp5 - _sp4) * 1e3,
-                            "rewind": (_sp6 - _sp5) * 1e3,
-                            "refresh_draft_kv": (_sp7 - _sp6) * 1e3,
-                            "total_round": (_sp7 - _sp0) * 1e3,
-                        })
-                    # Emit the round's tokens; eos/stop/max cut inside the round are safe: both
-                    # ranks already settled (rewind done), the state is discarded at end anyway.
-                    done = False
-                    for tok in [int(t) for t in drafts[:a]] + [bonus]:
-                        if eos_id is not None and tok == eos_id:
-                            eos, reason, done = True, "eos", True
+                            k, drafts = self.backend.draft(anchor, position, k_cap)
+                        _sp1 = time.perf_counter()
+                        window = [int(anchor)] + [int(t) for t in drafts]
+                        self.channel.send({"op": "round", "req": rid, "k": int(k), "window": window})
+                        _sp2 = time.perf_counter()
+                        try:
+                            logits, vparams = self._settled(
+                                lambda: _verify(self.backend, window, position, state, alloc),
+                                "spec verify", rid)
+                        except RankDesync:
+                            raise            # fatal: the peers sit in a collective; nothing to settle
+                        except BaseException:
+                            # a failure the ranks survive (RankLocalError, or any error at C=1):
+                            # rank 1 verified and waits for this round's accept -- settle it
+                            self.channel.send({"op": "accept", "req": rid, "accepted": 0})
+                            self.backend.rewind(state, k)
+                            raise
+                        _sp3 = time.perf_counter()
+                        rounds += 1
+                        drafted_total += k
+                        try:
+                            if logits is None:
+                                raise RuntimeError("spec verify returned no logits on the output rank")
+                            if sampler is not None and sampler.stochastic:
+                                a, bonus = _accept_sampled(logits, drafts, k, sampler)
+                            else:
+                                greedy = logits.argmax(dim=-1).tolist()
+                                a = 0
+                                while a < k and int(drafts[a]) == greedy[a]:
+                                    a += 1
+                                bonus = int(greedy[a])
+                        except BaseException:
+                            # every rank ran the verify and rank 1 now waits for this round's accept:
+                            # settle it (accept nothing, rewind the whole window on both ranks) so the
+                            # end frame finds a settled round -- this request fails, rank 1 lives on
+                            self.channel.send({"op": "accept", "req": rid, "accepted": 0})
+                            self.backend.rewind(state, k)
+                            raise
+                        _sp4 = time.perf_counter()
+                        self.channel.send({"op": "accept", "req": rid, "accepted": int(a)})
+                        _sp5 = time.perf_counter()
+                        self.backend.rewind(state, k - a)
+                        _sp6 = time.perf_counter()
+                        position += a + 1
+                        seq += [int(t) for t in drafts[:a]] + [int(bonus)]
+                        accepted_total += a
+                        self.backend.refresh_draft_kv((vparams or {}).get("export_states"), a + 1, position)
+                        _sp7 = time.perf_counter()
+                        if os.environ.get("EXL3_TP_PROFILE", "0") != "0":
+                            from exllamav3.util import tp_prof as _tp_prof
+                            _tp_prof.PROF.record_engine(f"spec_w{len(window)}", {
+                                "draft": (_sp1 - _sp0) * 1e3,
+                                "chan_round": (_sp2 - _sp1) * 1e3,
+                                "verify": (_sp3 - _sp2) * 1e3,
+                                "accept_sample": (_sp4 - _sp3) * 1e3,
+                                "chan_accept": (_sp5 - _sp4) * 1e3,
+                                "rewind": (_sp6 - _sp5) * 1e3,
+                                "refresh_draft_kv": (_sp7 - _sp6) * 1e3,
+                                "total_round": (_sp7 - _sp0) * 1e3,
+                            })
+                        # Emit the round's tokens; eos/stop/max cut inside the round are safe: both
+                        # ranks already settled (rewind done), the state is discarded at end anyway.
+                        done = False
+                        for tok in [int(t) for t in drafts[:a]] + [bonus]:
+                            if eos_id is not None and tok == eos_id:
+                                eos, reason, done = True, "eos", True
+                                break
+                            piece = detok.push([tok])
+                            text += piece
+                            if piece:
+                                emit(piece)
+                            n_new += 1
+                            if stops and stop_text(text, stops)[1] is not None:
+                                reason, done = "stop_word", True
+                                break
+                            if n_new >= max_tokens:
+                                reason, done = "max_new_tokens", True
+                                break
+                        if done:
                             break
-                        piece = detok.push([tok])
-                        text += piece
-                        if piece:
-                            emit(piece)
-                        n_new += 1
-                        if stops and stop_text(text, stops)[1] is not None:
-                            reason, done = "stop_word", True
-                            break
-                        if n_new >= max_tokens:
-                            reason, done = "max_new_tokens", True
-                            break
-                    if done:
-                        break
-                    anchor = bonus
-                committed = seq[:position]
-                end_pos = min(position, len(ids) + n_new)   # where the emitted reply ends
-                tail = detok.flush()
-                if tail:
-                    text += tail
-                    emit(tail)
+                        anchor = bonus
+                    committed = seq[:position]
+                    end_pos = min(position, len(ids) + n_new)   # where the emitted reply ends
+                    tail = detok.flush()
+                    if tail:
+                        text += tail
+                        emit(tail)
         finally:
             self._finish_request(state, end, start, True, committed, pending, use_cache, len(ids), end_pos,
-                                 draft_from)
+                                 draft_from, partial_prefill=partial_prefill)
             job.state = None
         t1 = time.perf_counter()
         t_first = t_first if t_first is not None else t1
-        stats = {"cached_tokens": start, "new_tokens": n_new, "prompt_tokens": len(ids),
+        stats = {"cached_tokens": start, "new_tokens": n_new,
+                 "prompt_tokens": prefill_pos if partial_prefill else len(ids),
                  "time_prefill": t_first - t0, "time_generate": t1 - t_first,
                  "eos": eos, "eos_reason": reason, "spec_used": True,
                  "spec_rounds": rounds, "spec_k_last": k if rounds else None,

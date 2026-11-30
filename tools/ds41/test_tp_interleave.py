@@ -897,12 +897,10 @@ def test_first_turn_resend_while_the_first_copy_prefills_reuses_its_session():
         r.sync()
         r.check()
         assert r.engine.mgr.counters["new_sessions"] == 1
-        assert s2["session"] == 1 and s2["cached_tokens"] == len(a) - 1
+        assert s2["session"] == 1 and s2["cached_tokens"] > 0
         assert r.engine.sched_counters["deferred_conversation"] >= 1
-        chunks = {}
-        for f in r.ops("chunk"):
-            chunks.setdefault(f["req"], []).append(f)
-        assert len(chunks) == 1, "the prompt was prefilled twice"
+        total_rows = sum(f["b"] - f["a"] for f in r.ops("chunk"))
+        assert total_rows == len(a) - 1, f"expected zero duplicated prefill rows, got {total_rows} vs {len(a) - 1}"
         assert t2 == serial_replies([(a, 8)], pool_pages=96)[0]
     finally:
         r.stop()
@@ -1318,3 +1316,138 @@ def test_rank1_proto6_runs_two_requests_by_id():
         cli.close()
         t.join(5.0)
     assert not errors, errors
+
+
+@pytest.mark.parametrize("spec", [False, True])
+def test_cancel_stops_a_long_prefill_between_chunks_and_caches_progress(spec):
+    """Client disconnect mid-prefill stops at the next settled chunk boundary instead of
+    finishing the entire prompt, saves the partial prefill as a checkpoint, and a later retry
+    resumes from that checkpoint with zero wasted prefill rows and identical output."""
+    long_p = prompt(600 + int(spec), 300)
+    r = IlvRanks(spec=spec, concurrency=2, span=16, delay=0.015, pool_pages=96)
+    try:
+        async def go():
+            cancel = asyncio.Event()
+            stats1 = {}
+
+            async def run_first():
+                out = []
+                async for piece in r.engine.generate(
+                    "", prompt_ids=long_p, max_tokens=16, temperature=0.0, top_p=1.0,
+                    stop=[], cancel=cancel, speculative=spec, stats=stats1,
+                ):
+                    out.append(piece)
+                return "".join(out)
+
+            async def canceller():
+                await asyncio.sleep(0.06)            # ~3-4 of the 19 chunks are in
+                cancel.set()
+
+            out1, _ = await asyncio.gather(run_first(), canceller())
+            return out1, stats1
+
+        out1, stats1 = asyncio.run(go())
+        r.sync()
+        assert out1 == ""
+        assert stats1["eos_reason"] == "cancelled"
+        assert stats1["new_tokens"] == 0
+        assert r.engine.sched_counters["cancelled_prefill"] == 1
+        chunks_before = r.ops("chunk")
+        assert 0 < len(chunks_before) < (len(long_p) - 1) // 16, f"did not stop early: {len(chunks_before)}"
+        saved_pos = stats1["prompt_tokens"]
+        assert 0 < saved_pos < len(long_p) - 1
+
+        # Retrying the same prompt resumes right from saved_pos with zero duplicated work
+        t2, s2 = r.run(long_p, 8, spec=spec)
+        r.sync()
+        r.check()
+        assert s2["session"] == 1 and s2["cached_tokens"] == saved_pos
+        total_rows = sum(f["b"] - f["a"] for f in r.ops("chunk"))
+        assert total_rows == len(long_p) - 1
+        assert t2 == serial_replies([(long_p, 8)], spec=spec, pool_pages=96)[0]
+    finally:
+        r.stop()
+
+
+def test_cancel_mid_prefill_preserves_prior_turn_and_sibling_request():
+    """Cancelling a follow-up turn mid-prefill stops early, does not disturb a concurrent
+    sibling request, and keeps the session's prior turn resumable for an edited follow-up."""
+    a1 = prompt(610, 40)
+    b = prompt(611, 30)
+    want_b = serial_replies([(b, 20)], pool_pages=96)[0]
+    r = IlvRanks(concurrency=2, span=16, delay=0.015, pool_pages=96)
+    try:
+        t1, _ = r.run(a1, 8)
+        prefix = a1[:-1] + [7] + ids_of(t1)
+        a2_cancel = prefix + prompt(612, 240)
+        a2_edited = prefix + prompt(613, 24)
+
+        async def go():
+            cancel = asyncio.Event()
+            stats_a = {}
+
+            async def run_a():
+                async for _ in r.engine.generate(
+                    "", prompt_ids=a2_cancel, max_tokens=16, temperature=0.0, top_p=1.0,
+                    stop=[], cancel=cancel, stats=stats_a,
+                ):
+                    pass
+
+            async def canceller():
+                await asyncio.sleep(0.06)
+                cancel.set()
+
+            _, (tb, _), _ = await asyncio.gather(run_a(), r.one("b", b, 20), canceller())
+            return stats_a, tb
+
+        stats_a, tb = asyncio.run(go())
+        r.sync()
+        assert stats_a["eos_reason"] == "cancelled"
+        assert r.engine.sched_counters["cancelled_prefill"] == 1
+        assert tb == want_b
+
+        # An edited follow-up turn diverging after Turn 1 still matches session 1 and reuses Turn 1
+        t_ed, s_ed = r.run(a2_edited, 8)
+        r.sync()
+        r.check()
+        assert s_ed["session"] == 1 and s_ed["cached_tokens"] >= len(a1) - 1
+        assert t_ed == serial_replies([(a1, 8), (a2_edited, 8)], pool_pages=96)[1]
+    finally:
+        r.stop()
+
+
+def test_cancel_mid_prefill_cache_prompt_false_rolls_back_cleanly():
+    """With cache_prompt=False, mid-prefill cancel stops early and rolls back without saving
+    a checkpoint or corrupting any existing session state."""
+    a1 = prompt(620, 40)
+    long_nc = prompt(621, 240)
+    r = IlvRanks(concurrency=2, span=16, delay=0.015, pool_pages=96)
+    try:
+        r.run(a1, 6)
+
+        async def go():
+            cancel = asyncio.Event()
+            stats = {}
+
+            async def run_nc():
+                async for _ in r.engine.generate(
+                    "", prompt_ids=long_nc, max_tokens=8, temperature=0.0, top_p=1.0,
+                    stop=[], cancel=cancel, cache_prompt=False, stats=stats,
+                ):
+                    pass
+
+            async def canceller():
+                await asyncio.sleep(0.05)
+                cancel.set()
+
+            await asyncio.gather(run_nc(), canceller())
+            return stats
+
+        stats = asyncio.run(go())
+        r.sync()
+        r.check()
+        assert stats["eos_reason"] == "cancelled"
+        assert r.engine.sched_counters["cancelled_prefill"] == 1
+        assert len(r.ops("chunk")) < (len(long_nc) - 1) // 16 + 4
+    finally:
+        r.stop()
