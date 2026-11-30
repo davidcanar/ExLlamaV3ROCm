@@ -1351,3 +1351,45 @@ def test_a_moved_restore_point_is_fatal_before_the_begin_leaves():
         assert r.be0.vision.seen == []
     finally:
         r.stop()
+
+
+def test_prepare_images_allows_up_to_configured_limit(monkeypatch):
+    """EXL3_TP_MAX_IMAGES=100 allows >20 images in one request while still rejecting limit+1."""
+    pair = VisionPair([10], span=8)
+    try:
+        pair.start()
+        eng = pair.engine
+        rec = {"data": base64.b64encode(tiny_png(16, 16)).decode("ascii")}
+        monkeypatch.setenv("EXL3_TP_MAX_IMAGES", "25")
+        imgs = eng.prepare_images([rec] * 25)
+        assert len(imgs) == 25
+        with pytest.raises(tp_vision.ImageError, match="26 images exceed the per-request limit of 25"):
+            eng.prepare_images([rec] * 26)
+    finally:
+        pair.stop()
+
+
+@needs_exl
+def test_arm_images_releases_pil_for_encoded_and_skipped_images():
+    """Decoded RGB PIL images are dropped once _arm_images finishes (both encoded and skipped)."""
+    cls = _ilv_vision(ilv.IlvBackend)
+    r = ilv.IlvRanks(concurrency=2, backend_cls=cls, tokenizer=VisionTokenizer())
+    try:
+        eng = r.engine
+        rec1 = _rec(64, 48)
+        rec2 = _rec(48, 64)
+        base = "a long enough conversation prefix so the first turn leaves a checkpoint. "
+        a1, _ = r.run(eng.prompt_ids(base), 6)
+        imgs1 = eng.prepare_images([rec1])
+        assert imgs1[0].pil is not None
+        p1 = base + a1 + "<｜deepseek_image｜> first shot"
+        a2, _ = r.run(eng.prompt_ids(p1, imgs1), 6, images=imgs1)
+        assert imgs1[0].pil is None
+
+        imgs2 = eng.prepare_images([rec1, rec2])
+        assert imgs2[0].pil is not None and imgs2[1].pil is not None
+        p2 = p1 + a2 + "<｜deepseek_image｜> second shot"
+        r.run(eng.prompt_ids(p2, imgs2), 6, images=imgs2)
+        assert imgs2[0].pil is None and imgs2[1].pil is None
+    finally:
+        r.stop()

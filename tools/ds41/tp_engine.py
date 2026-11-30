@@ -3114,6 +3114,10 @@ class TPEngine:
         if need:
             embeddings = self._vision_encode(need)
             self._ship_embeddings(need, embeddings)    # imgmeta + blobs + imgmeta_ok, before begin
+        # Decoded RGB PIL images are never needed past _vision_encode (nor for image_skip hits);
+        # release them immediately so multi-image histories do not stay pinned in RAM during prefill.
+        for img in images:
+            img.pil = None
         vc = self.vision_counters
         vc["image_requests"] += 1
         vc["images"] += len(images)

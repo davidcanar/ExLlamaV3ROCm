@@ -46,7 +46,7 @@ three Kyojin servers (`tools/glm`, `tools/qwen`, `tools/strix_halo`) that are no
 folder; the helpers themselves are covered through the suite above.
 
 `*` adapted: `ds41_testkit.serve_module()` loads `tp_serve.py`; `tokenizer_json()` also checks
-`$EXL3_TP_MODEL_DIR`; `ds41_serve.py` carries three marked `LOCAL (exl3-tp)` blocks (applied by
+`$EXL3_TP_MODEL_DIR`; `ds41_serve.py` carries four marked `LOCAL (exl3-tp)` blocks (applied by
 `vendor_kyojin.py`) that validate and forward the per-request `speculative` / `spec_k` fields and
 the optional `session` slot to `engine.generate` -- everything else in it is byte-identical
 upstream.
@@ -416,7 +416,7 @@ all key off them).
   no-drafter defaults, no file edits). If the tower still does not fit, the rank degrades to
   text-only with a loud log instead of wedging (`EXL3_TP_VISION_STRICT=1` makes it fatal).
 - **Limits:** prompts must end on a text token (the chat template always does); at most
-  `EXL3_TP_MAX_IMAGES` (16) images per request; `EXL3_TP_IMAGE_HTTP=0` disables URL fetches.
+  `EXL3_TP_MAX_IMAGES` (16 on TP=2, 100 on TP=3) images per request; `EXL3_TP_MAX_BODY_MIB` (256 MiB) caps the HTTP POST body; `EXL3_TP_IMAGE_HTTP=0` disables URL fetches.
 
 Validated live (2026-10-29, `proto 4`, DSpark on, 512K cache; revalidated on the
 multi-session build on 2026-10-30):
@@ -600,7 +600,8 @@ combined sessions+disk run: **44 passed**.
 | `EXL3_TP_DISK_TIMEOUT` | 300 s | spill/load reply timeout; a late reply is drained exactly once |
 | `EXL3_TP_DRAFT_RING` | span/256 + 2 (10) | DSpark drafter main-kv ring in pages (rank 0); 0 = allocate the whole context (1.5 GiB at 512K) |
 | `EXL3_TP_VISION` | 1 (auto) | rank 0 loads the vision tower + aligner; a load or memory-floor failure degrades to text-only (loud log) unless `EXL3_TP_VISION_STRICT=1` |
-| `EXL3_TP_MAX_IMAGES` | 16 | per-request image limit (each image costs up to `max_image_tokens - 2` prompt rows) |
+| `EXL3_TP_MAX_IMAGES` | 16 (TP=3: 100) | per-request image limit (each image costs up to `max_image_tokens - 2` prompt rows) |
+| `EXL3_TP_MAX_BODY_MIB` | 256 | aiohttp `client_max_size` HTTP request body limit in MiB (rank 0; allows large base64 multi-image histories) |
 | `KYOJIN_SSE_PING_S` | 30 s | SSE keep-alive interval during long prefills (controller default) |
 | `EXL3_TP_IMAGE_HTTP` | 1 | allow http(s) image URL fetches (data:/base64 always allowed); 0 refuses URLs |
 | `EXL3_TP_IMAGE_MAX_BYTES` / `_MAX_PIXELS` / `_FETCH_TIMEOUT` | 32 MiB / 100 Mpx / 30 s | caps on fetched image bytes, decoded pixels (decompression bombs) and fetch timeout |

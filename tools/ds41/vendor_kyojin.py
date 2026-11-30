@@ -7,8 +7,9 @@ Source:                  <exl3ds4>/src/kyojin  (Yamz-Labs/kyojin @ e2f3756, rele
                          cloned by setup.sh; override with EXL3_KYOJIN_SRC)
 Root defaults to two directories above this file; override with EXL3DS4_ROOT.
 
-ds41_serve.py (from Kyojin serve.py) additionally carries three small, clearly marked
-LOCAL blocks that forward per-request fields of the two-node engines to generate():
+ds41_serve.py (from Kyojin serve.py) additionally carries four small, clearly marked
+LOCAL blocks: configurable HTTP body cap (`EXL3_TP_MAX_BODY_MIB`, default 256 MiB for
+multi-image sessions) and forwarding per-request fields of the TP engines to generate():
 `speculative` / `spec_k` (DSpark) and `session` (multi-session slot pinning, tp_sessions);
 everything else stays byte-identical to upstream.
 """
@@ -90,12 +91,22 @@ def patch_serve(text: str) -> str:
         '                            **({"spec_k": body["spec_k"]} if body.get("spec_k") is not None else {}),                 # LOCAL (exl3-tp)\n'
         '                            **({"session": body["session"]} if body.get("session") is not None else {}),              # LOCAL (exl3-tp): explicit session slot\n'
     )
+    anchor_c = '    app = web.Application(client_max_size=64 * 1024**2, middlewares=[startup_health.json_errors_middleware()])\n'
+    insert_c = (
+        '    # LOCAL (exl3-tp): configurable HTTP body cap for multi-image sessions (default 256 MiB)\n'
+        '    try:\n'
+        '        _max_body_mib = max(1, int(os.environ.get("EXL3_TP_MAX_BODY_MIB", "256")))\n'
+        '    except ValueError:\n'
+        '        _max_body_mib = 256\n'
+        '    app = web.Application(client_max_size=_max_body_mib * 1024**2, middlewares=[startup_health.json_errors_middleware()])\n'
+    )
     assert anchor_a in text, "serve.py validation anchor not found (upstream changed?)"
     assert anchor_b in text, "serve.py worker-call anchor not found (upstream changed?)"
-    out = text.replace(anchor_a, insert_a, 1).replace(anchor_b, insert_b, 1)
-    # the session block must survive re-vendoring: exactly one forwarded field line,
-    # after spec_k, or the multi-session override silently disappears from the HTTP API
+    assert anchor_c in text, "serve.py client_max_size anchor not found (upstream changed?)"
+    out = text.replace(anchor_c, insert_c, 1).replace(anchor_a, insert_a, 1).replace(anchor_b, insert_b, 1)
+    # the session and body-cap blocks must survive re-vendoring
     assert out.count('"session": body["session"]') == 1, "session LOCAL block not applied exactly once"
+    assert out.count('EXL3_TP_MAX_BODY_MIB') == 1, "body-cap LOCAL block not applied exactly once"
     return out
 
 
@@ -107,11 +118,12 @@ def main() -> None:
             note = (
                 "# Near-verbatim copy for the two-node EXL3 TP server; entry points here are\n"
                 "# tp_serve.py (rank 0, HTTP) and tp_rank1.py (rank 1, mirror worker).\n"
-                "# LOCAL modifications (marked 'LOCAL (exl3-tp)', applied by vendor_kyojin.py): the\n"
-                "# per-request `speculative` / `spec_k` fields are validated and forwarded to\n"
-                "# engine.generate for the DSpark engine, and the optional `session` field pins a\n"
-                "# multi-session slot (tp_sessions; the engine validates the id). Everything else\n"
-                "# is byte-identical upstream.\n"
+                "# LOCAL modifications (marked 'LOCAL (exl3-tp)', applied by vendor_kyojin.py):\n"
+                "# `EXL3_TP_MAX_BODY_MIB` (default 256 MiB) sets aiohttp client_max_size for\n"
+                "# multi-image requests; the per-request `speculative` / `spec_k` fields are\n"
+                "# validated and forwarded to engine.generate for the DSpark engine, and the\n"
+                "# optional `session` field pins a multi-session slot (tp_sessions; the engine\n"
+                "# validates the id). Everything else is byte-identical upstream.\n"
             )
             text = patch_serve(text)
             (DST / name).write_text(header(src_rel, note) + text, encoding="utf-8")

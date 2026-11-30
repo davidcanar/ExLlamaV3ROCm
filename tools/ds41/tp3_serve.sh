@@ -59,7 +59,8 @@ export EXL3_TP_CONCURRENCY=${EXL3_TP_CONCURRENCY:-$(( EXL3_TP_SESSIONS < 4 ? EXL
 # Image input: rank 0 loads the vision tower + aligner (~0.7 GiB) beside its shard and ships
 # the rows of the images a request reads past its restore point (workers never load it).
 export EXL3_TP_VISION=${EXL3_TP_VISION:-1}
-export EXL3_TP_MAX_IMAGES=${EXL3_TP_MAX_IMAGES:-20}
+export EXL3_TP_MAX_IMAGES=${EXL3_TP_MAX_IMAGES:-100}
+export EXL3_TP_MAX_BODY_MIB=${EXL3_TP_MAX_BODY_MIB:-256}
 export EXL3_TP_DISK_CACHE=${EXL3_TP_DISK_CACHE:-1}
 export EXL3_TP_DISK_CACHE_DIR=${EXL3_TP_DISK_CACHE_DIR:-$ROOT/diskcache}
 # 100 GiB per box: these boxes serve nothing else, and a spilled conversation costs ~68 MB +

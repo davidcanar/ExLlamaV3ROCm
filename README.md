@@ -318,7 +318,7 @@ four cached conversations (`EXL3_TP_SESSIONS=4`) with per-session prompt reuse
 single-session engine and multi-session keeps one namespace per conversation),
 the NVMe overflow tier on (`EXL3_TP_DISK_CACHE=1`: 32 GiB per rank under
 `EXL3_TP_DISK_CACHE_DIR`, default `$EXL3DS4_ROOT/diskcache`, 300 s frame
-timeout), the vision tower on (`EXL3_TP_VISION=1`, up to 16 images per request;
+timeout), the vision tower on (`EXL3_TP_VISION=1`, up to 16 images per request on TP=2, 100 on TP=3;
 a failed tower load degrades to text-only instead of failing startup;
 `EXL3_TP_VISION_STRICT=1` makes it fatal), and a 30 s SSE keep-alive
 (`KYOJIN_SSE_PING_S=30`). `EXL3_TP_SESSIONS=1` rolls back to the single-session
@@ -362,7 +362,7 @@ and `EXL3_TP_SPIN_RECV` (15), `EXL3_TP_NCCL_SYNC` (`stream`), `EXL3_TP_SPAN`,
 `NCCL_MAX_NCHANNELS` (4), the conversation cache and interleaving knobs (`EXL3_TP_SESSIONS` 4,
 `EXL3_TP_CONCURRENCY` 4, `EXL3_TP_PREFIX_*`, `EXL3_TP_DISK_CACHE` 1, `EXL3_TP_DISK_CACHE_DIR`
 `$EXL3DS4_ROOT/diskcache`, `EXL3_TP_DISK_CACHE_GIB` 100, `EXL3_TP_DISK_TIMEOUT` 300) and
-the vision knobs (`EXL3_TP_VISION` 1, `EXL3_TP_VISION_STRICT`, `EXL3_TP_MAX_IMAGES` 20).
+the vision knobs (`EXL3_TP_VISION` 1, `EXL3_TP_VISION_STRICT`, `EXL3_TP_MAX_IMAGES` 100, `EXL3_TP_MAX_BODY_MIB` 256).
 The 1M pool costs 1.6 GiB per rank more than 512K, and the vision tower ~0.7 GiB on rank 0
 only; with MoE tensor split and the TP-split DSpark drafter, Box1 keeps **~30.4 GiB free VRAM**
 and every box keeps **~19–23 GiB available RAM**. Spilled conversations take ~68 MB plus ~3.3 KB
