@@ -446,14 +446,18 @@ Branch `ergo-1.1t` adds full 3-box Strix Halo TP=3 serving for `Amazon-FMR/Ergo`
     (`3/3/2` KV heads, `2944/2816/2432` shared experts, `85/85/86` routed experts),
     `EXL3_TP_INPROC_WORKER=1`, `EXL3_TP_ODL_AR3_BIG=1`, `EXL3_TP_CACHE_TOKENS=1048576`,
     `EXL3_TP_KV_BITS=k2v2` (`3.75 / 3.75 / 2.50 GiB` global KV), `EXL3_TP_SESSIONS=4`,
-    `EXL3_TP_DISK_CACHE=1`, `EXL3_TP_DSPARK=1`, `EXL3_DSPARK_CONF=0.58`, `EXL3_TP_SPAN=512`,
+    `EXL3_TP_DISK_CACHE=1`, `EXL3_TP_DSPARK=1`, `EXL3_DSPARK_CONF=0.58`,
+    `EXL3_DSPARK_WINDOW=8192` (`4Ã—36` per-session FP16 draft rings), `EXL3_TP_SPAN=512`,
     `EXL3_TP_EMBED_STREAM_FROM_DISK=1`, `EXL3_EMBED_GPU_CACHE_ROWS=1024`.
-- **Measured 3-box performance:** cold load `~60-81 s`; plain decode **`12.6-12.9 t/s`**;
-  with `Ergo-dspark-k6` + Wave 1-3 kernels, **`25.0-27.2 t/s` coding** (`77-88%` acceptance,
-  `4.7-5.3 tok/rd`, greedy & `T=0.7`), **`17.6-18.1 t/s` prose** (up to `28.9 t/s` on context
-  summarization), **`118.7 t/s` cold prefill** (`14.44 s` at `1.7K` tokens via pipelined RDNA
-  `exl3_moe` + mesh `odl_ar3` reduce-scatter/all-gather), and **`98.7%` multi-session prefix
-  cache hits** with **`0.69 s` TTFT (`2,560 t/s` effective)**.
+- **Measured 3-box performance (Wave 1â€“4 active):** cold load `~60-81 s`; plain decode
+  **`12.6-12.9 t/s`** (`12.0 t/s` at `64.5K` context); with `Ergo-dspark-k6`,
+  **`25.0-27.2 t/s` short coding** (`77-88%` acceptance, `4.7-5.3 tok/rd`), **`17.6-18.1 t/s`
+  short prose** (up to `28.9 t/s` on context summarization), **`23.4 t/s` on `64.4K -> 66.5K`
+  2K coding/guide** (`87.8%` acceptance, `4.17 tok/rd`), **`15.5 t/s` on `64.5K` multi-session
+  resumed `<ctrl1>` thinking + prose** (`144.0 ms/rd`, `99.9%` prefix cache hit), **`118.7 t/s`
+  (`1.7K`) to `134.9 t/s` (`64.5K`) cold prefill** via pipelined RDNA `exl3_moe` + mesh
+  `odl_ar3` + tail-only drafter priming, and **`98.7-99.95%` multi-session prefix cache hits**
+  (`0.69 s` TTFT at `1.7K`, `1.15 s` TTFT at `66.5K`).
 
 ## Repository layout
 
@@ -470,7 +474,7 @@ tools/ds41/            the OpenAI server, the TP engine and the launchers (+ CPU
   odl_peer_probe.py    per-boot OdinLink cable map, used by both controllers
   tp_sessions.py       shared-pool conversation slots and prefix auto-matching
   tp_disk.py           per-rank NVMe image store for spilled conversations
-patches/exllamav3/     26 ExLlamaV3 commits (git am) on PR #449
+patches/exllamav3/     28 ExLlamaV3 commits (git am) on PR #449
 patches/odinlink/      12 OdinLink-Five patches (git apply): driver fixes, multi-cable demux, RCCL plugin
 patches/linux/         thunderbolt core: source-XDomain protocol handlers (multi-cable fabric)
 odinlink-multilink/    builds and installs the patched core + driver for a kernel; RUNBOOK

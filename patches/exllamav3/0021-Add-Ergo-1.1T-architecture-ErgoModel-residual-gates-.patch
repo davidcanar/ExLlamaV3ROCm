@@ -1,7 +1,7 @@
-From d00fab8af1e08c11241ba214cfaefb68018ea3b9 Mon Sep 17 00:00:00 2001
+From 7e2a93f3cdbf24edc27475db0d5853c505abc5d1 Mon Sep 17 00:00:00 2001
 From: David Canar <davidcanar@gmail.com>
 Date: Sat, 5 Dec 2026 19:18:16 -0700
-Subject: [PATCH 20/24] Add Ergo-1.1T architecture (ErgoModel, residual gates,
+Subject: [PATCH 21/28] Add Ergo-1.1T architecture (ErgoModel, residual gates,
  per-expert norm, RDNA MoE decode)
 
 ---

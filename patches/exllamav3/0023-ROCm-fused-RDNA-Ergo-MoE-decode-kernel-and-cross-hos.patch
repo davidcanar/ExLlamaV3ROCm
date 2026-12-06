@@ -1,7 +1,7 @@
-From e6be39c31b93223c952845b88a1a2c8d5270a8e1 Mon Sep 17 00:00:00 2001
+From 6eec9e797a1ad2579491100c41e41bfad725bec4 Mon Sep 17 00:00:00 2001
 From: David Canar <davidcanar@gmail.com>
 Date: Sun, 6 Dec 2026 00:17:11 -0700
-Subject: [PATCH 22/24] ROCm: fused RDNA Ergo MoE decode kernel and cross-host
+Subject: [PATCH 23/28] ROCm: fused RDNA Ergo MoE decode kernel and cross-host
  expert-slice TP load
 
 - Add 5-launch fused exl3_rocm_ergo_moe_decode HIP pipeline (had_u, dot_u,

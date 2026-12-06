@@ -5,7 +5,13 @@
 set -euo pipefail
 ROOT="${EXL3DS4_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 
-export EXL3_SRC_DIR="${EXL3_SRC_DIR:-$ROOT/src/exllamav3-ergo}"
+if [ -z "${EXL3_SRC_DIR:-}" ]; then
+    if [ -d "$ROOT/src/exllamav3-ergo" ]; then
+        export EXL3_SRC_DIR="$ROOT/src/exllamav3-ergo"
+    else
+        export EXL3_SRC_DIR="$ROOT/src/exllamav3-dsv41f"
+    fi
+fi
 export EXL3_TP_MODEL_ID="${EXL3_TP_MODEL_ID:-ergo-1.1t}"
 export EXL3_TP_MODEL_DIR="${EXL3_TP_MODEL_DIR:-$ROOT/ergo-k6}"
 export EXL3_TP_BUDGETS="${EXL3_TP_BUDGETS:-111.4,111.5,110.9}"

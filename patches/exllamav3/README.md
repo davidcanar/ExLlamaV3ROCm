@@ -1,6 +1,6 @@
 # patches/exllamav3 — the `multi-node-rocm` branch of ExLlamaV3
 
-Twenty-four commits on top of the PR #449 (`dsv41f`) base of ExLlamaV3 that add the
+Twenty-eight commits on top of the PR #449 (`dsv41f`) base of ExLlamaV3 that add the
 cross-host tensor-parallel runtime this deployment runs on and its decode
 performance work. Generated with:
 
@@ -71,37 +71,40 @@ Commits (in order):
     fastpath (`EXL3_BC_DSA=1`, `EXL3_GRAPHS=0`) for `q_head_norm=False` + shared KV/indexer
     layers (36/40 dense, 32/40 top-k via `shared_indices`; rebuild the extension)
 
-20. `0020` Add Ergo-1.1T architecture (`ErgoConfig`/`ErgoModel`, `RopeStyle.GPTJ` 3:1
+20. `0020` MoE: native mixed 3/4-bit per-expert quantization support (`EXL3_MIXED_BITS_34` /
+    `EXL3_MIXED_BITS_ANY` in `exl3_gemv_multirow_rdna.{cuh,cu}`, `block_sparse_mlp.py`,
+    `multilinear.py`, `moe_batch_recon.py`) for `model-3.84bpw` (rebuild the extension)
+21. `0021` Add Ergo-1.1T architecture (`ErgoConfig`/`ErgoModel`, `RopeStyle.GPTJ` 3:1
     sliding/global attention, FP32 residual stream + `ErgoResidualGate`, `fp32_weight`
     RMSNorm `eps=1e-12`, per-expert output RMSNorm with FP16 `relu2` overflow scaling,
     NVMe `pread` `tok_embeddings` streaming, expert-range TP `85/85/86`, TP-split shared
     experts)
-21. `0021` Prevent TP load VRAM fragmentation and unified-memory glibc RSS bloat
-22. `0022` ROCm: fused 5-launch RDNA Ergo MoE decode kernel (`exl3_rocm_ergo_moe_decode`,
+22. `0022` Prevent TP load VRAM fragmentation and unified-memory glibc RSS bloat
+23. `0023` ROCm: fused 5-launch RDNA Ergo MoE decode kernel (`exl3_rocm_ergo_moe_decode`,
     `bsz <= 8` directly and `bsz <= 64` in 8-row chunks; `EXL3_ROCM_ERGO_MOE=0` opts out;
     rebuild the extension) and cross-host expert-slice TP load (`-6.7 GiB` transient RAM/box,
     cutting 3-box Ergo cold boot from ~222 s to ~71 s)
-23. `0023` DSpark: standalone `DSparkDraftModel` (`Amazon-FMR/Ergo-dspark`) TP-split drafter
-    with FP16 32K draft ring, chunked `update_kv` (`<=16` rows), automatic in-place
-    `suh`/`svh` rescaling + FP32 residual/RMSNorm for large-weight BF16-trained drafters,
-    and `BCAttn` `window_right` fix
-24. `0024` TP: multi-chunk `odl_ar3` latency path up to `EXL3_TP_ODL_AR3_CHUNK_MAX`
-    (default `256 KiB`) so `D=8192` DSpark draft (`128 KiB`) and verify (`bsz=5..8`)
+24. `0024` DSpark: standalone `DSparkDraftModel` (`Amazon-FMR/Ergo-dspark`) TP-split drafter
+    with FP16 draft ring, chunked `update_kv` (`<=16` rows), automatic in-place `suh`/`svh`
+    rescaling + FP32 residual/RMSNorm for large-weight BF16-trained drafters, and `BCAttn`
+    `window_right` fix
+25. `0025` TP: multi-chunk `odl_ar3` latency path up to `EXL3_TP_ODL_AR3_CHUNK_MAX`
+    (default `512 KiB`) so `D=8192` DSpark draft (`128 KiB`) and verify (`bsz=5..8`)
     all-reduces stay on the 1-hop OdinLink mesh instead of falling back to host-synced RCCL
-25. `0025` Ergo-1.1T Wave 1-3 decode & prefill speedups: in-process cross-host TP workers +
+26. `0026` Ergo-1.1T Wave 1-3 decode & prefill speedups: in-process cross-host TP workers +
     compute-weighted TP split (`1.06,1.06,0.88`), C++ `BC_Attention` `ROPESTYLE_NONE` norm-only
     fastpath + 1M `split_config` fix, fused 10-matrix DSpark `update_kv` + `tok_embeddings` GPU
     LRU cache, native `fp32` `ext.rms_norm` + register-resident `ext.ergo_post_gate_norm` +
-    `BC_MLP::run_bszN` + combined `[routed, shared]` `odl_ar3` MoE collective, verify-time
-    active expert deduplication (`exl3_ergo_moe_dot_bkt`), and pipelined RDNA `exl3_moe`
-    (`MOE_ACT_ERGO_RELU2` + `exl3_moe_gather_ergo`) + gateless `BatchReconLayer` prefill
-    (rebuild the extension)
-26. `0026` Ergo MoE: restore combined `[routed, shared]` `odl_ar3` collective (191 -> 128
+    `BC_MLP::run_bszN`, verify-time active expert deduplication (`exl3_ergo_moe_dot_bkt`), and
+    pipelined RDNA `exl3_moe` (`MOE_ACT_ERGO_RELU2` + `exl3_moe_gather_ergo`) + gateless
+    `BatchReconLayer` prefill (rebuild the extension)
+27. `0027` Ergo MoE: restore combined `[routed, shared]` `odl_ar3` collective (191 -> 128
     cross-box barriers/step) + fused `RES_POST` `shared_experts_post_norm` in `block_sparse_mlp.py`
-27. `0027` Long-context decode & DSpark speedups: preserve host `cache_seqlens_cpu` in `model_tp_fn.py`
-    for `BC_Attention::split_config`, RDNA 3.5 (`gfx115x`) `(32, 4, 2)` paged-decode tile + `BLOCK_ROWS=64`
-    single-pass KV verify/draft + WGP-to-CU split sizing (`attn_cu_count`), `EXL3_DSPARK_WINDOW` runtime
-    drafter sliding-window cap, and per-session drafter KV rings (`mp_dspark_tp_clear_ring`)
+28. `0028` Long-context decode & DSpark speedups: preserve host `cache_seqlens_cpu` in
+    `model_tp_fn.py` for `BC_Attention::split_config`, RDNA 3.5 (`gfx115x`) `(32, 4, 2)`
+    paged-decode tile + `BLOCK_ROWS=64` single-pass KV verify/draft + WGP-to-CU split sizing
+    (`attn_cu_count`), `EXL3_DSPARK_WINDOW` runtime drafter sliding-window cap, and per-session
+    drafter KV rings (`mp_dspark_tp_clear_ring`)
 
 Apply with `git am` to preserve authorship and commit identity:
 

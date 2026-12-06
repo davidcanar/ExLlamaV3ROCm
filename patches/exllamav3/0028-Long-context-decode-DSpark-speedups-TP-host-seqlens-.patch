@@ -1,7 +1,7 @@
-From f6d09ee0f6d6b1b103c9553fa7852d2bebc2539d Mon Sep 17 00:00:00 2001
+From 55edd5a36c676c3f936cddb3bb69565f67d05e27 Mon Sep 17 00:00:00 2001
 From: David Canar <davidcanar@gmail.com>
 Date: Sun, 6 Dec 2026 10:28:23 -0700
-Subject: [PATCH] Long-context decode & DSpark speedups: TP host seqlens,
+Subject: [PATCH 28/28] Long-context decode & DSpark speedups: TP host seqlens,
  RDNA3.5 BLOCK_ROWS=64/(32,4,2), WGP CU count, EXL3_DSPARK_WINDOW, and
  per-session drafter rings
 

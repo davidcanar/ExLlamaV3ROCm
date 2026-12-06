@@ -29,7 +29,7 @@ def main() -> int:
               file=sys.stderr, flush=True)
         return 2
     control_port = tp_engine.env_int("EXL3_TP_CONTROL_PORT", 29651)
-    master_addr = os.environ.get("EXLLAMA_MASTER_ADDR", "192.168.0.102")
+    master_addr = os.environ.get("EXLLAMA_MASTER_ADDR", "10.0.2.1")
 
     print(f"tp3: rank {rank} starting DS4.1 cached TP load (world size {world})", flush=True)
     backend = tp_engine.TPModelBackend.load(rank=rank, world_size=world, progress=False)

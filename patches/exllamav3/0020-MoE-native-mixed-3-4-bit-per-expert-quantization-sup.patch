@@ -1,0 +1,819 @@
+From 61cd0803e7db7989c145011d1af01355e50fd264 Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Sun, 6 Dec 2026 13:25:58 -0700
+Subject: [PATCH 20/28] MoE: native mixed 3/4-bit per-expert quantization
+ support (EXL3_MIXED_BITS_34 / EXL3_MIXED_BITS_ANY)
+
+---
+ .../libtorch/blocksparse_mlp.cpp              |  62 +++--
+ .../exllamav3_ext/libtorch/blocksparse_mlp.h  |   8 +-
+ .../libtorch/blocksparse_mlp_bc.h             |  10 +-
+ .../rocm/quant/exl3_gemv_multirow_rdna.cu     | 211 ++++++++++++++----
+ .../rocm/quant/exl3_gemv_multirow_rdna.cuh    |  12 +-
+ exllamav3/modules/block_sparse_mlp.py         |  56 ++++-
+ exllamav3/modules/moe_batch_recon.py          |   9 +-
+ exllamav3/modules/multilinear.py              |  15 +-
+ 8 files changed, 308 insertions(+), 75 deletions(-)
+
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
+index c3fa0505..47ed1232 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
+@@ -88,6 +88,7 @@ void BC_BlockSparseMLP::run_bszN
+ #if defined(USE_ROCM)
+     if (rdna_moe && run_bszN_rdna(y, selected_experts, routing_weights)) return;
+ #endif
++    TORCH_CHECK(!mixed_K, "BC_BlockSparseMLP::run_bszN: mixed per-expert bit widths require the ROCm RDNA decode path");
+ 
+     // Shared experts run through their own multi-row graph first (same stream); the kernel adds
+     // the result into the routed sum, through the sigmoid gate when there is one
+@@ -159,7 +160,8 @@ bool BC_BlockSparseMLP::run_bszN_rdna
+             rdna_K_gu, rdna_cb, rdna_K_d, act_limit, min_expert, max_expert,
+             sh_rdna_gu_t, sh_rdna_gu_s, sh_rdna_gu_v, sh_rdna_d_t, sh_rdna_d_s, sh_rdna_d_v,
+             sh_fold_yh, sh_fold_gu, sh_fold_a_had,
+-            sh_rdna_K_gu, sh_rdna_K_d, sh_rdna_act_limit, gw
++            sh_rdna_K_gu, sh_rdna_K_d, sh_rdna_act_limit, gw,
++            rdna_gu_K_list, rdna_d_K_list
+         );
+         dst.copy_(routed);
+         return true;
+@@ -171,7 +173,8 @@ bool BC_BlockSparseMLP::run_bszN_rdna
+         rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh,
+         down_ptrs_trellis, down_ptrs_suh, down_ptrs_svh,
+         yh2, interm_gu, interm_a2, out_d2,
+-        rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, act_limit, min_expert, max_expert
++        rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, act_limit, min_expert, max_expert,
++        rdna_gu_K_list, rdna_d_K_list
+     );
+ 
+     static const bool sh_fused = [] { const char* e = std::getenv("EXL3_ROCM_MOE_SH_FUSED"); return !(e && e[0] == '0'); }();
+@@ -284,7 +287,10 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
+     c10::optional<at::Tensor> _up_bias_ptrs,
+     c10::optional<at::Tensor> _down_bias_ptrs,
+     bool _act_relu2,
+-    bool _sh_coop
++    bool _sh_coop,
++    c10::optional<at::Tensor> _gate_K_list,
++    c10::optional<at::Tensor> _up_K_list,
++    c10::optional<at::Tensor> _down_K_list
+ ) :
+         yh2                 (std::move(_yh2)),
+         yh                  (std::move(_yh)),
+@@ -363,7 +369,9 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
+     max_experts_per_token = interm_g.size(0);
+     max_tokens_per_expert = max_experts_per_token;
+ 
+-    // Static part of the fused decode kernels' parameters, validated once
++    mixed_K = (up_K <= 0.0f || down_K <= 0.0f);
++    // Static part of the fused decode kernels' parameters, validated once (uniform-K only)
++    if (!mixed_K)
+     {
+         int act = act_silu_oai ? MOE_COOP_ACT_SILU_OAI :
+                   act_gelu ? MOE_COOP_ACT_GELU :
+@@ -390,17 +398,39 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
+ 
+ #if defined(USE_ROCM)
+     {
+-        // Bit width code of the RDNA GEMVs: integer K, or EXL3_HALF_BITS(k) for a k + 0.5 mul1 rate; 0 = none
+-        auto kcode = [&] (float K) -> int
++        const int E_loc = (int) down_ptrs_trellis.size(0);
++        // Bit width code of the RDNA GEMVs: integer K, EXL3_HALF_BITS(k) for k + 0.5 mul1,
++        // or EXL3_MIXED_BITS_34 / EXL3_MIXED_BITS_ANY for per-expert mixed K (mul1); 0 = none
++        auto kcode = [&] (float K, const c10::optional<at::Tensor>& kl) -> int
+         {
++            if (K <= 0.0f)
++            {
++                if (!up_mul1 || !kl.has_value() || kl->scalar_type() != at::kByte
++                    || !kl->is_contiguous() || kl->numel() != E_loc)
++                    return 0;
++                at::Tensor cpu_k = kl->cpu();
++                const uint8_t* kp = (const uint8_t*) cpu_k.data_ptr();
++                bool only34 = true;
++                for (int i = 0; i < E_loc; ++i)
++                {
++                    if (kp[i] < 2 || kp[i] > 6) return 0;
++                    if (kp[i] != 3 && kp[i] != 4) only34 = false;
++                }
++                return only34 ? EXL3_MIXED_BITS_34 : EXL3_MIXED_BITS_ANY;
++            }
+             const int k = (int) K;
+             if ((float) k == K) return k;
+             if (up_mul1 && K - (float) k == 0.5f && k >= 1 && k <= 3 && exl3_rocm_half_gemv_enabled())
+                 return EXL3_HALF_BITS(k);
+             return 0;
+         };
+-        rdna_K_gu = kcode(up_K);
+-        rdna_K_d = kcode(down_K);
++        rdna_K_gu = kcode(up_K, _up_K_list);
++        rdna_K_d = kcode(down_K, _down_K_list);
++        if (rdna_K_gu < 0) rdna_gu_K_list = _up_K_list;
++        if (rdna_K_d < 0) rdna_d_K_list = _down_K_list;
++        if (gated && rdna_K_gu < 0 && _gate_K_list.has_value())
++            TORCH_CHECK(at::equal(_gate_K_list.value(), _up_K_list.value()),
++                        "BC_BlockSparseMLP: mixed-K gate and up bit widths must match per expert");
+         rdna_cb = up_mul1 ? 2 : up_mcg ? 1 : 0;
+         // EXL3_ROCM_MOE_DECODE=0 keeps run_bszN on the kernels above. Expert-range shards (TP
+         // expert parallel) take it too: out-of-range picks contribute exact zeros in-kernel
+@@ -561,7 +591,13 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
+ 
+     TORCH_CHECK(max_expert <= MAX_EXPERTS, "BC_BlockSparseMLP: Too many experts");
+ 
+-    use_mgemm = gate_K == up_K;
++    if (mixed_K)
++    {
++        for (int i = 0; i < TEMP_ROWS_GRAPH; ++i)
++            graph_single[i].disabled = true;
++    }
++
++    use_mgemm = !mixed_K && (gate_K == up_K);
+ }
+ 
+ void BC_BlockSparseMLP::run_single_expert_gr
+@@ -716,9 +752,9 @@ void BC_BlockSparseMLP::run_single_expert_dq
+         had_r_128_dual(y, yh1, gates[expert_idx]->suh, c10::nullopt,
+                        y, yh2, ups[expert_idx]->suh, c10::nullopt, 1.0);
+ 
+-        reconstruct(dq_temp_up, gates[expert_idx]->trellis, gate_K, gate_mcg, gate_mul1);
++        reconstruct(dq_temp_up, gates[expert_idx]->trellis, gates[expert_idx]->K, gate_mcg, gate_mul1);
+         hgemm_recon(yh1, dq_temp_up, interm1);
+-        reconstruct(dq_temp_up, ups[expert_idx]->trellis, up_K, up_mcg, up_mul1);
++        reconstruct(dq_temp_up, ups[expert_idx]->trellis, ups[expert_idx]->K, up_mcg, up_mul1);
+         hgemm_recon(yh2, dq_temp_up, interm2);
+ 
+         had_r_128_dual(interm1, interm1, c10::nullopt, gates[expert_idx]->svh,
+@@ -727,7 +763,7 @@ void BC_BlockSparseMLP::run_single_expert_dq
+     else
+     {
+         had_r_128(y, yh2, ups[expert_idx]->suh, c10::nullopt, 1.0);
+-        reconstruct(dq_temp_up, ups[expert_idx]->trellis, up_K, up_mcg, up_mul1);
++        reconstruct(dq_temp_up, ups[expert_idx]->trellis, ups[expert_idx]->K, up_mcg, up_mul1);
+         hgemm_recon(yh2, dq_temp_up, interm2);
+         had_r_128(interm2, interm2, c10::nullopt, ups[expert_idx]->svh, 1.0);
+     }
+@@ -744,7 +780,7 @@ void BC_BlockSparseMLP::run_single_expert_dq
+         relu2_mul(interm1, interm2, interm_a, act_limit);
+ 
+     had_r_128(interm_a, interm_a, downs[expert_idx]->suh, c10::nullopt, 1.0);
+-    reconstruct(dq_temp_down, downs[expert_idx]->trellis, down_K, down_mcg, down_mul1);
++    reconstruct(dq_temp_down, downs[expert_idx]->trellis, downs[expert_idx]->K, down_mcg, down_mul1);
+     hgemm_recon(interm_a, dq_temp_down, out);
+     had_r_128(out, out, c10::nullopt, downs[expert_idx]->svh, 1.0);
+ }
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
+index 0dac8b6f..0c737b0d 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
+@@ -62,6 +62,7 @@ struct BC_BlockSparseMLP
+     bool act_silu_oai;
+     bool act_relu2;     // non-gated relu2 (NemotronH): no gate projections, act on up alone
+     bool gated;         // derived: false when the gates vector is empty
++    bool mixed_K = false;
+     std::shared_ptr<BC_GatedMLP> shared_experts;
+     std::shared_ptr<BC_LinearFP16> shared_gate;
+     float act_limit;
+@@ -101,6 +102,8 @@ struct BC_BlockSparseMLP
+     bool rdna_moe = false;
+     at::Tensor rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh;     // (2E) gate tables then up tables
+     int rdna_K_gu = 0, rdna_K_d = 0, rdna_cb = 0;
++    c10::optional<at::Tensor> rdna_gu_K_list;                 // (E) uint8 when rdna_K_gu < 0
++    c10::optional<at::Tensor> rdna_d_K_list;                  // (E) uint8 when rdna_K_d < 0
+     // EXL3_ROCM_MOE_SH_DEC: the shared expert through the same decode op (one expert, top_k 1, its own
+     // bit width and pointer tables; the routed scratch is reused) instead of its fused coop launch
+     bool sh_rdna = false;
+@@ -182,7 +185,10 @@ struct BC_BlockSparseMLP
+         c10::optional<at::Tensor> _up_bias_ptrs,
+         c10::optional<at::Tensor> _down_bias_ptrs,
+         bool _act_relu2 = false,
+-        bool _sh_coop = false
++        bool _sh_coop = false,
++        c10::optional<at::Tensor> _gate_K_list = c10::nullopt,
++        c10::optional<at::Tensor> _up_K_list = c10::nullopt,
++        c10::optional<at::Tensor> _down_K_list = c10::nullopt
+     );
+ 
+     void run_bszN
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h
+index 71d95410..d868405d 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h
+@@ -52,7 +52,10 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
+         c10::optional<at::Tensor>,
+         c10::optional<at::Tensor>,
+         bool,
+-        bool
++        bool,
++        c10::optional<at::Tensor>,
++        c10::optional<at::Tensor>,
++        c10::optional<at::Tensor>
+     >(),
+     py::arg("yh2"),
+     py::arg("yh"),
+@@ -105,7 +108,10 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
+     py::arg("up_bias_ptrs") = py::none(),
+     py::arg("down_bias_ptrs") = py::none(),
+     py::arg("act_relu2") = false,
+-    py::arg("sh_coop") = false
++    py::arg("sh_coop") = false,
++    py::arg("gate_K_list") = py::none(),
++    py::arg("up_K_list") = py::none(),
++    py::arg("down_K_list") = py::none()
+ )
+ .def_readonly("sh_coop", &BC_BlockSparseMLP::sh_coop)
+ .def("run_bszN", &BC_BlockSparseMLP::run_bszN)
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+index 162e1913..21d224dd 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+@@ -122,6 +122,13 @@ static inline bool exl3_gemv_mr_k_ok(int K, int cb)
+     return K >= EXL3_HALF_BITS(1) && K <= EXL3_HALF_BITS(3) && cb == 2;
+ }
+ 
++// Widths exl3_rocm_moe_decode / _fold additionally dispatch: per-expert mixed K (mul1, FUSE == 0)
++static inline bool exl3_moe_dec_k_ok(int K, int cb)
++{
++    if (exl3_gemv_mr_k_ok(K, cb)) return true;
++    return cb == 2 && (K == EXL3_MIXED_BITS_34 || K == EXL3_MIXED_BITS_ANY);
++}
++
+ // -----------------------------------------------------------------------------
+ // Per-device parameter block: the patchable pointers the dot kernels read
+ // (republished by the rotation kernels, which host the graph sites) and the
+@@ -1432,7 +1439,8 @@ void exl3_moe_dec_dot
+     const int max_e,
+     const uintptr_t* __restrict__ suh_list = nullptr,   // FUSE: input rotation scales
+     const int top_k = 1,                                // FUSE 1: slot -> token
+-    const float act_limit = 0.0f                        // FUSE 2
++    const float act_limit = 0.0f,                       // FUSE 2
++    const uint8_t* __restrict__ K_list = nullptr        // mixed-K: per-expert bit width [E]
+ )
+ {
+     const int warp_id = threadIdx.x / 32;
+@@ -1491,26 +1499,51 @@ void exl3_moe_dec_dot
+     }
+     constexpr bool A_LDS = FUSE != 0;
+ 
+-    if (weights)
++    #define CALL_MOE_DEC_BODY(B_VAL) do { \
++        if (weights) \
++        { \
++            const float w_scale = 0.088388347648f * __half2float(weights[j]); \
++            exl3_gemv_mr_body<B_VAL, c_fp32, cb, WARPS_PER_BLOCK, 1, A_LDS> \
++            ( \
++                A_j, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n, \
++                C, row_off, size_n, 1, (const half*) svh_list[mat], \
++                pb->seg_counters + j * n_segs, warp_id, lane, core, tpb, \
++                w_scale, pb->red_counters, S, size_n, num_tokens \
++            ); \
++        } \
++        else \
++        { \
++            exl3_gemv_mr_body<B_VAL, c_fp32, cb, WARPS_PER_BLOCK, 1, A_LDS> \
++            ( \
++                A_j, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n, \
++                C, row_off, size_n, 1, (const half*) svh_list[mat], \
++                pb->seg_counters + j * n_segs, warp_id, lane, core, tpb \
++            ); \
++        } \
++    } while (0)
++
++    if constexpr (bits == EXL3_MIXED_BITS_34)
+     {
+-        const float w_scale = 0.088388347648f * __half2float(weights[j]);
+-        exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 1, A_LDS>
+-        (
+-            A_j, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
+-            C, row_off, size_n, 1, (const half*) svh_list[mat],
+-            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb,
+-            w_scale, pb->red_counters, S, size_n, num_tokens
+-        );
++        const uint8_t k_e = K_list[loc];
++        if (k_e == 3) { CALL_MOE_DEC_BODY(3); }
++        else          { CALL_MOE_DEC_BODY(4); }
++    }
++    else if constexpr (bits == EXL3_MIXED_BITS_ANY)
++    {
++        switch (K_list[loc])
++        {
++            case 2: CALL_MOE_DEC_BODY(2); break;
++            case 3: CALL_MOE_DEC_BODY(3); break;
++            case 4: CALL_MOE_DEC_BODY(4); break;
++            case 5: CALL_MOE_DEC_BODY(5); break;
++            case 6: CALL_MOE_DEC_BODY(6); break;
++        }
+     }
+     else
+     {
+-        exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 1, A_LDS>
+-        (
+-            A_j, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
+-            C, row_off, size_n, 1, (const half*) svh_list[mat],
+-            pb->seg_counters + j * n_segs, warp_id, lane, core, tpb
+-        );
++        CALL_MOE_DEC_BODY(bits);
+     }
++    #undef CALL_MOE_DEC_BODY
+ }
+ 
+ // -----------------------------------------------------------------------------
+@@ -1658,7 +1691,8 @@ void exl3_moe_dec_dot_fold
+     const float sh_act_limit,
+     const half* __restrict__ y,            // (B, Hi), for the shared gate
+     const half* __restrict__ gate_w,       // (Hi) or nullptr
+-    const int Hi
++    const int Hi,
++    const uint8_t* __restrict__ K_list = nullptr
+ )
+ {
+     static_assert(FUSE == 0 || (FUSE == 1 && !c_fp32) || (FUSE == 2 && c_fp32),
+@@ -1730,26 +1764,51 @@ void exl3_moe_dec_dot_fold
+                 });
+             A_j = sh_a;
+         }
+-        if constexpr (IS_DOWN)
++        #define CALL_MOE_FOLD_BODY(B_VAL) do { \
++            if constexpr (IS_DOWN) \
++            { \
++                const float w_scale = 0.088388347648f * __half2float(weights[j]); \
++                exl3_gemv_mr_body<B_VAL, c_fp32, cb, WARPS_PER_BLOCK, 1, A_LDS> \
++                ( \
++                    A_j, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n, \
++                    C, row_off, size_n, 1, (const half*) svh_list[mat], \
++                    pb->seg_counters + j * n_segs, warp_id, lane, core, tpb, \
++                    w_scale, pb->red_counters, red_target, size_n, B, true \
++                ); \
++            } \
++            else \
++            { \
++                exl3_gemv_mr_body<B_VAL, c_fp32, cb, WARPS_PER_BLOCK, 1, A_LDS> \
++                ( \
++                    A_j, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n, \
++                    C, row_off, size_n, 1, (const half*) svh_list[mat], \
++                    pb->seg_counters + j * n_segs, warp_id, lane, core, tpb \
++                ); \
++            } \
++        } while (0)
++
++        if constexpr (bits == EXL3_MIXED_BITS_34)
+         {
+-            const float w_scale = 0.088388347648f * __half2float(weights[j]);
+-            exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 1, A_LDS>
+-            (
+-                A_j, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
+-                C, row_off, size_n, 1, (const half*) svh_list[mat],
+-                pb->seg_counters + j * n_segs, warp_id, lane, core, tpb,
+-                w_scale, pb->red_counters, red_target, size_n, B, true
+-            );
++            const uint8_t k_e = K_list[loc];
++            if (k_e == 3) { CALL_MOE_FOLD_BODY(3); }
++            else          { CALL_MOE_FOLD_BODY(4); }
++        }
++        else if constexpr (bits == EXL3_MIXED_BITS_ANY)
++        {
++            switch (K_list[loc])
++            {
++                case 2: CALL_MOE_FOLD_BODY(2); break;
++                case 3: CALL_MOE_FOLD_BODY(3); break;
++                case 4: CALL_MOE_FOLD_BODY(4); break;
++                case 5: CALL_MOE_FOLD_BODY(5); break;
++                case 6: CALL_MOE_FOLD_BODY(6); break;
++            }
+         }
+         else
+         {
+-            exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 1, A_LDS>
+-            (
+-                A_j, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n,
+-                C, row_off, size_n, 1, (const half*) svh_list[mat],
+-                pb->seg_counters + j * n_segs, warp_id, lane, core, tpb
+-            );
++            CALL_MOE_FOLD_BODY(bits);
+         }
++        #undef CALL_MOE_FOLD_BODY
+         return;
+     }
+ 
+@@ -1821,7 +1880,8 @@ static void exl3_moe_dec_launch_dot
+     const half* weights, const half* A_had, void* C, int size_k, int size_n, int S, int E,
+     int num_tokens, int slots, int top_k, int K, int cb, bool c_fp32, int device, cudaStream_t stream,
+     int min_e, int max_e,
+-    int fuse = 0, const uintptr_t* suh_list = nullptr, float act_limit = 0.0f
++    int fuse = 0, const uintptr_t* suh_list = nullptr, float act_limit = 0.0f,
++    const uint8_t* K_list = nullptr
+ )
+ {
+     const int n_tiles = size_n / 16;
+@@ -1836,7 +1896,7 @@ static void exl3_moe_dec_launch_dot
+     #define MOE_DEC_L4(bits_val, cfp, codebook, warps_val, fuse_val) \
+         hipLaunchKernelGGL((exl3_moe_dec_dot<bits_val, cfp, codebook, warps_val, fuse_val>), grid, block, smem, stream, \
+             pb, B_list, svh_list, sel, weights, A_had, C, size_k, size_n, S, E, num_tokens, core, tpb, min_e, max_e, \
+-            suh_list, top_k, act_limit);
++            suh_list, top_k, act_limit, K_list);
+     #define MOE_DEC_L3F(bits_val, cfp, codebook, warps_val) \
+         switch (fuse) { \
+             case 0: MOE_DEC_L4(bits_val, cfp, codebook, warps_val, 0) break; \
+@@ -1871,6 +1931,24 @@ static void exl3_moe_dec_launch_dot
+         case EXL3_HALF_BITS(1): MOE_DEC_L2(EXL3_HALF_BITS(1), 2) break;
+         case EXL3_HALF_BITS(2): MOE_DEC_L2(EXL3_HALF_BITS(2), 2) break;
+         case EXL3_HALF_BITS(3): MOE_DEC_L2(EXL3_HALF_BITS(3), 2) break;
++        case EXL3_MIXED_BITS_34:
++            if (cb == 2 && fuse == 0) {
++                switch (warps) {
++                    case 4:  if (c_fp32) { MOE_DEC_L4(EXL3_MIXED_BITS_34, true, 2, 4, 0) }  else { MOE_DEC_L4(EXL3_MIXED_BITS_34, false, 2, 4, 0) }  break;
++                    case 8:  if (c_fp32) { MOE_DEC_L4(EXL3_MIXED_BITS_34, true, 2, 8, 0) }  else { MOE_DEC_L4(EXL3_MIXED_BITS_34, false, 2, 8, 0) }  break;
++                    case 16: if (c_fp32) { MOE_DEC_L4(EXL3_MIXED_BITS_34, true, 2, 16, 0) } else { MOE_DEC_L4(EXL3_MIXED_BITS_34, false, 2, 16, 0) } break;
++                }
++            }
++            break;
++        case EXL3_MIXED_BITS_ANY:
++            if (cb == 2 && fuse == 0) {
++                switch (warps) {
++                    case 4:  if (c_fp32) { MOE_DEC_L4(EXL3_MIXED_BITS_ANY, true, 2, 4, 0) }  else { MOE_DEC_L4(EXL3_MIXED_BITS_ANY, false, 2, 4, 0) }  break;
++                    case 8:  if (c_fp32) { MOE_DEC_L4(EXL3_MIXED_BITS_ANY, true, 2, 8, 0) }  else { MOE_DEC_L4(EXL3_MIXED_BITS_ANY, false, 2, 8, 0) }  break;
++                    case 16: if (c_fp32) { MOE_DEC_L4(EXL3_MIXED_BITS_ANY, true, 2, 16, 0) } else { MOE_DEC_L4(EXL3_MIXED_BITS_ANY, false, 2, 16, 0) } break;
++                }
++            }
++            break;
+     }
+     #undef MOE_DEC_L1
+     #undef MOE_DEC_L2
+@@ -1907,7 +1985,8 @@ static void exl3_moe_dec_launch_fold
+     int min_e, int max_e, bool is_down, bool fuse_in, const uintptr_t* suh_list, float act_limit,
+     const uintptr_t* sh_B, const uintptr_t* sh_svh, const uintptr_t* sh_suh,
+     half* sh_gu, const half* sh_A_had,
+-    int I_sh, float sh_act_limit, const half* y, const half* gate_w, int Hi
++    int I_sh, float sh_act_limit, const half* y, const half* gate_w, int Hi,
++    const uint8_t* K_list = nullptr
+ )
+ {
+     const int n_max = !is_down ? MAX(size_n, I_sh) : size_n;
+@@ -1960,10 +2039,10 @@ static void exl3_moe_dec_launch_fold
+     #define MOE_FOLD_L5(bits_val, sh_bits_val, codebook, warps_val) \
+         if (!is_down) hipLaunchKernelGGL((exl3_moe_dec_dot_fold<bits_val, sh_bits_val, false, codebook, warps_val, 0>), grid, block, smem, stream, \
+             pb, B_list, svh_list, sel, weights, A_src, C, size_k, size_n, S, E, B, core, tpb, min_e, max_e, \
+-            suh_list, top_k, act_limit, sh_B, sh_svh, sh_suh, sh_gu, sh_A_had, I_sh, sh_act_limit, y, gate_w, Hi); \
++            suh_list, top_k, act_limit, sh_B, sh_svh, sh_suh, sh_gu, sh_A_had, I_sh, sh_act_limit, y, gate_w, Hi, K_list); \
+         else hipLaunchKernelGGL((exl3_moe_dec_dot_fold<bits_val, sh_bits_val, true, codebook, warps_val, 0>), grid, block, smem, stream, \
+             pb, B_list, svh_list, sel, weights, A_src, C, size_k, size_n, S, E, B, core, tpb, min_e, max_e, \
+-            suh_list, top_k, act_limit, sh_B, sh_svh, sh_suh, sh_gu, sh_A_had, I_sh, sh_act_limit, y, gate_w, Hi);
++            suh_list, top_k, act_limit, sh_B, sh_svh, sh_suh, sh_gu, sh_A_had, I_sh, sh_act_limit, y, gate_w, Hi, K_list);
+     #define MOE_FOLD_L4(bits_val, sh_bits_val, codebook) \
+         switch (warps) { \
+             case 4:  MOE_FOLD_L5(bits_val, sh_bits_val, codebook, 4)  break; \
+@@ -1997,6 +2076,8 @@ static void exl3_moe_dec_launch_fold
+         case 6: MOE_FOLD_L1(6) break;
+         case EXL3_HALF_BITS(2): MOE_FOLD_L2_MUL1(EXL3_HALF_BITS(2)) break;
+         case EXL3_HALF_BITS(3): MOE_FOLD_L2_MUL1(EXL3_HALF_BITS(3)) break;
++        case EXL3_MIXED_BITS_34: if (cb == 2) { MOE_FOLD_L2_MUL1(EXL3_MIXED_BITS_34) } break;
++        case EXL3_MIXED_BITS_ANY: if (cb == 2) { MOE_FOLD_L2_MUL1(EXL3_MIXED_BITS_ANY) } break;
+     }
+     #undef MOE_FOLD_L1
+     #undef MOE_FOLD_L2_LEG
+@@ -2011,7 +2092,8 @@ bool exl3_rocm_moe_decode_fold_fits(int S, int B, int Hi, int I, int Ho, int K_g
+ {
+     auto k_ok = [](int K, int c) {
+         if (K >= 2 && K <= 6) return true;
+-        return c == 2 && (K == EXL3_HALF_BITS(2) || K == EXL3_HALF_BITS(3));
++        return c == 2 && (K == EXL3_HALF_BITS(2) || K == EXL3_HALF_BITS(3)
++                          || K == EXL3_MIXED_BITS_34 || K == EXL3_MIXED_BITS_ANY);
+     };
+     auto k_sh_ok = [](int K, int c) {
+         if (c == 2) return K == 4 || K == 5 || K == 6 || K == 8;
+@@ -2040,7 +2122,9 @@ void exl3_rocm_moe_decode_fold
+     const at::Tensor& sh_d_trellis, const at::Tensor& sh_d_suh, const at::Tensor& sh_d_svh,      // (1)
+     at::Tensor& sh_yh, at::Tensor& sh_gu, at::Tensor& sh_a_had,
+     int64_t K_sh_gu, int64_t K_sh_d, double sh_act_limit,
+-    const c10::optional<at::Tensor>& gate_w
++    const c10::optional<at::Tensor>& gate_w,
++    const c10::optional<at::Tensor>& gu_K_list,
++    const c10::optional<at::Tensor>& d_K_list
+ )
+ {
+     const at::cuda::OptionalCUDAGuard device_guard(y.device());
+@@ -2065,6 +2149,22 @@ void exl3_rocm_moe_decode_fold
+     const int64_t* sel_p = (const int64_t*) sel.data_ptr();
+     const half* yp = (const half*) y.data_ptr();
+     const half* gw = gate_w ? (const half*) gate_w->data_ptr() : nullptr;
++    const uint8_t* gu_k_ptr = nullptr;
++    if (K_gu < 0)
++    {
++        TORCH_CHECK(gu_K_list.has_value() && gu_K_list->scalar_type() == at::kByte
++                    && gu_K_list->is_contiguous() && gu_K_list->numel() == E,
++                    "moe_decode_fold: mixed K_gu requires uint8[E] gu_K_list");
++        gu_k_ptr = (const uint8_t*) gu_K_list->data_ptr();
++    }
++    const uint8_t* d_k_ptr = nullptr;
++    if (K_d < 0)
++    {
++        TORCH_CHECK(d_K_list.has_value() && d_K_list->scalar_type() == at::kByte
++                    && d_K_list->is_contiguous() && d_K_list->numel() == E,
++                    "moe_decode_fold: mixed K_d requires uint8[E] d_K_list");
++        d_k_ptr = (const uint8_t*) d_K_list->data_ptr();
++    }
+ 
+     auto lds_k_ok = [](int K, int K_sh, int c) {
+         return c == 2 && K >= 2 && K <= 6 && (K_sh == 4 || K_sh == 6 || K_sh == 8);
+@@ -2106,7 +2206,7 @@ void exl3_rocm_moe_decode_fold
+         nullptr, 0.0f,
+         (const uintptr_t*) sh_gu_trellis.data_ptr(), (const uintptr_t*) sh_gu_svh.data_ptr(),
+         nullptr, (half*) sh_gu.data_ptr(), (const half*) sh_yh.data_ptr(),
+-        I_sh, (float) sh_act_limit, yp, gw, Hi);
++        I_sh, (float) sh_act_limit, yp, gw, Hi, gu_k_ptr);
+     // 3. silu(gate)*up + down input rotation (routed S + shared B slots, once per slot)
+     {
+         int total_warps = S * (I / 128) + bsz * (I_sh / 128);
+@@ -2123,7 +2223,7 @@ void exl3_rocm_moe_decode_fold
+         nullptr, (float) act_limit,
+         (const uintptr_t*) sh_d_trellis.data_ptr(), (const uintptr_t*) sh_d_svh.data_ptr(),
+         nullptr, (half*) sh_gu.data_ptr(), (const half*) sh_a_had.data_ptr(),
+-        I_sh, (float) sh_act_limit, yp, gw, Hi);
++        I_sh, (float) sh_act_limit, yp, gw, Hi, d_k_ptr);
+     cuda_check(cudaPeekAtLastError());
+ }
+ 
+@@ -2136,7 +2236,7 @@ bool exl3_rocm_moe_decode_fits(int S, int Hi, int I, int Ho, int K_gu, int cb_gu
+         && S * (Ho / 128) <= EXL3_MGEMV_SEG_COUNTERS
+         && I / 16 <= EXL3_GEMV_SPLITK_MAX_TILES && Ho / 16 <= EXL3_GEMV_SPLITK_MAX_TILES
+         && cb_gu >= 0 && cb_gu <= 2 && cb_d >= 0 && cb_d <= 2
+-        && exl3_gemv_mr_k_ok(K_gu, cb_gu) && exl3_gemv_mr_k_ok(K_d, cb_d);
++        && exl3_moe_dec_k_ok(K_gu, cb_gu) && exl3_moe_dec_k_ok(K_d, cb_d);
+ }
+ 
+ // cb: 0 = 3inst, 1 = mcg, 2 = mul1 (exl3_mgemm_gr's encoding). K: integer 1..8, or
+@@ -2163,7 +2263,9 @@ void exl3_rocm_moe_decode
+     int64_t cb_d,
+     double act_limit,
+     int64_t min_expert,
+-    int64_t max_expert
++    int64_t max_expert,
++    const c10::optional<at::Tensor>& gu_K_list,
++    const c10::optional<at::Tensor>& d_K_list
+ )
+ {
+     const at::cuda::OptionalCUDAGuard device_guard(y.device());
+@@ -2194,7 +2296,23 @@ void exl3_rocm_moe_decode
+                 && S * (Ho / 128) <= EXL3_MGEMV_SEG_COUNTERS, "moe_decode: shape exceeds the arrival counters");
+     TORCH_CHECK(I / 16 <= EXL3_GEMV_SPLITK_MAX_TILES && Ho / 16 <= EXL3_GEMV_SPLITK_MAX_TILES, "moe_decode: output too wide");
+     TORCH_CHECK(cb_gu >= 0 && cb_gu <= 2 && cb_d >= 0 && cb_d <= 2
+-                && exl3_gemv_mr_k_ok((int) K_gu, (int) cb_gu) && exl3_gemv_mr_k_ok((int) K_d, (int) cb_d), "moe_decode: K/cb");
++                && exl3_moe_dec_k_ok((int) K_gu, (int) cb_gu) && exl3_moe_dec_k_ok((int) K_d, (int) cb_d), "moe_decode: K/cb");
++    const uint8_t* gu_k_ptr = nullptr;
++    if (K_gu < 0)
++    {
++        TORCH_CHECK(gu_K_list.has_value() && gu_K_list->scalar_type() == at::kByte
++                    && gu_K_list->is_contiguous() && gu_K_list->numel() == E,
++                    "moe_decode: mixed K_gu requires uint8[E] gu_K_list");
++        gu_k_ptr = (const uint8_t*) gu_K_list->data_ptr();
++    }
++    const uint8_t* d_k_ptr = nullptr;
++    if (K_d < 0)
++    {
++        TORCH_CHECK(d_K_list.has_value() && d_K_list->scalar_type() == at::kByte
++                    && d_K_list->is_contiguous() && d_K_list->numel() == E,
++                    "moe_decode: mixed K_d requires uint8[E] d_K_list");
++        d_k_ptr = (const uint8_t*) d_K_list->data_ptr();
++    }
+ 
+     int device = y.get_device();
+     Exl3GemvMrParams* pb = exl3_gemv_mr_param_block(device, true);
+@@ -2209,6 +2327,7 @@ void exl3_rocm_moe_decode
+ 
+     // Two-launch form: the rotations run inside the dot kernels (LDS: Hi resp. I halves per block)
+     if (bsz <= exl3_moe_dec_fuse_in_max_bsz()
++        && K_gu > 0 && K_d > 0
+         && exl3_gemv_mr_smem_bytes(16, 1) + (size_t) MAX(Hi, I) * sizeof(half) <= 65536)
+     {
+         exl3_moe_dec_launch_dot(pb, (const uintptr_t*) gu_trellis.data_ptr(), (const uintptr_t*) gu_svh.data_ptr(),
+@@ -2233,7 +2352,7 @@ void exl3_rocm_moe_decode
+     // 2. gate|up GEMV, 2S slots
+     exl3_moe_dec_launch_dot(pb, (const uintptr_t*) gu_trellis.data_ptr(), (const uintptr_t*) gu_svh.data_ptr(),
+         sel_p, nullptr, (const half*) yh.data_ptr(), gu.data_ptr(), Hi, I, S, E, 1, 2 * S, top_k,
+-        (int) K_gu, (int) cb_gu, false, device, stream, min_e, max_e);
++        (int) K_gu, (int) cb_gu, false, device, stream, min_e, max_e, 0, nullptr, 0.0f, gu_k_ptr);
+     // 3. activation + down input rotation
+     {
+         int blocks = CEIL_DIVIDE(S * (I / 128) * 32, 256);
+@@ -2244,7 +2363,7 @@ void exl3_rocm_moe_decode
+     // 4. down GEMV, weighted, grouped per token
+     exl3_moe_dec_launch_dot(pb, (const uintptr_t*) d_trellis.data_ptr(), (const uintptr_t*) d_svh.data_ptr(),
+         sel_p, (const half*) weights.data_ptr(), (const half*) a_had.data_ptr(), out.data_ptr(), I, Ho, S, 0, bsz,
+-        S, top_k, (int) K_d, (int) cb_d, true, device, stream, min_e, max_e);
++        S, top_k, (int) K_d, (int) cb_d, true, device, stream, min_e, max_e, 0, nullptr, 0.0f, d_k_ptr);
+     cuda_check(cudaPeekAtLastError());
+ }
+ 
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
+index 4618a0c4..4b4e815e 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
+@@ -24,6 +24,10 @@ bool exl3_rocm_half_gemv_enabled();
+ #ifndef EXL3_HALF_BITS
+ #define EXL3_HALF_BITS(ka) (16 + (ka))   // pseudo width of a ka + 0.5 bpw tensor (exl3_gemv_tiles_rdna.cuh)
+ #endif
++#ifndef EXL3_MIXED_BITS_34
++#define EXL3_MIXED_BITS_34 (-34)         // per-expert K in {3, 4} (mul1), read from uint8 K_list[loc]
++#define EXL3_MIXED_BITS_ANY (-1)         // per-expert K in {2..6} (mul1), read from uint8 K_list[loc]
++#endif
+ 
+ // Allocates the per-device parameter block outside capture (hipMalloc would
+ // invalidate an active capture). Called from the m == 1 paths' non-graph
+@@ -108,7 +112,9 @@ void exl3_rocm_moe_decode
+     int64_t cb_d,
+     double act_limit,
+     int64_t min_expert = -1,   // expert-range shard [min_expert, max_expert); -1: all experts local
+-    int64_t max_expert = -1
++    int64_t max_expert = -1,
++    const c10::optional<at::Tensor>& gu_K_list = c10::nullopt,
++    const c10::optional<at::Tensor>& d_K_list = c10::nullopt
+ );
+ 
+ // exl3_rocm_moe_decode (fused rotations) with the shared expert's slice folded into the two launches
+@@ -127,7 +133,9 @@ void exl3_rocm_moe_decode_fold
+     const at::Tensor& sh_d_trellis, const at::Tensor& sh_d_suh, const at::Tensor& sh_d_svh,
+     at::Tensor& sh_yh, at::Tensor& sh_gu, at::Tensor& sh_a_had,
+     int64_t K_sh_gu, int64_t K_sh_d, double sh_act_limit,
+-    const c10::optional<at::Tensor>& gate_w
++    const c10::optional<at::Tensor>& gate_w,
++    const c10::optional<at::Tensor>& gu_K_list = c10::nullopt,
++    const c10::optional<at::Tensor>& d_K_list = c10::nullopt
+ );
+ 
+ // dst = routed + sigmoid(y . gate_w) * sh per token (gate_w absent: + sh); all float rows but y (half)
+diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
+index a4979f07..7723e6ec 100644
+--- a/exllamav3/modules/block_sparse_mlp.py
++++ b/exllamav3/modules/block_sparse_mlp.py
+@@ -456,6 +456,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                     raise ValueError(f"Unknown gateless activation function {activation_fn}")
+ 
+         self.is_quantized = False
++        self.mixed_K = False
+         self.support_fused = False
+         self.support_quant_paths = False
+         self.multi_gate = None
+@@ -568,19 +569,39 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         # Make fused modules (only used by the quantized fast paths). Gateless experts have no
+         # gate MultiLinear; the up module doubles as a placeholder wherever the fast paths want
+         # gate pointer tables (never dereferenced, the gate GEMMs are skipped)
++        self.mixed_K = False
+         if (self.support_quant_paths or self.support_bc_bszn) and not self.config.infer_params.no_reconstruct:
+-            self.multi_gate = MultiLinear(self.device, self.gates, allow_bias = True) if self.gated else None
+-            self.multi_up = MultiLinear(self.device, self.ups, allow_bias = True)
+-            self.multi_down = MultiLinear(self.device, self.downs, allow_bias = True)
++            self.multi_gate = MultiLinear(self.device, self.gates, allow_bias = True, allow_mixed_K = True) if self.gated else None
++            self.multi_up = MultiLinear(self.device, self.ups, allow_bias = True, allow_mixed_K = True)
++            self.multi_down = MultiLinear(self.device, self.downs, allow_bias = True, allow_mixed_K = True)
+ 
+-            # Enable fully fused kernel if possible (uniform mcg or mul1 codebook across gate/up/down,
+-            # and an activation the fused kernel implements)
++            self.mixed_K = any(
++                m is not None and m.mixed_K for m in (self.multi_gate, self.multi_up, self.multi_down)
++            )
++            if self.mixed_K:
++                # Per-expert mixed K: requires mul1 codebook, integer bitwidths in 2..6, and matching
++                # gate/up bitwidth per expert (supported by RDNA fused decode + grouped BatchReconLayer)
++                ok_mixed = (
++                    self.multi_up.mul1 and self.multi_down.mul1 and
++                    (not self.gated or (self.multi_gate.mul1 and self.multi_gate.Ks == self.multi_up.Ks)) and
++                    all(isinstance(k, int) and 2 <= k <= 6 for k in self.multi_up.Ks) and
++                    all(isinstance(k, int) and 2 <= k <= 6 for k in self.multi_down.Ks)
++                )
++                if not ok_mixed:
++                    self.support_quant_paths = False
++                    self.support_bc_bszn = False
++                    self.multi_gate = self.multi_up = self.multi_down = None
++
++        if (self.support_quant_paths or self.support_bc_bszn) and self.multi_up is not None and not self.config.infer_params.no_reconstruct:
++            # Enable fully fused kernel if possible (uniform K and uniform mcg or mul1 codebook across
++            # gate/up/down, and an activation the fused kernel implements)
+             cbs = (
+                 self.multi_gate.q_cb() if self.gated else self.multi_up.q_cb(),
+                 self.multi_up.q_cb(),
+                 self.multi_down.q_cb(),
+             )
+             self.support_fused = (
++                not self.mixed_K and
+                 cbs[0] == cbs[1] == cbs[2] and cbs[0] in ((True, False), (False, True)) and
+                 self.support_quant_paths
+             )
+@@ -757,6 +778,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 down_bias_ptrs,
+                 act_relu2 = self.activation_fn == "relu2",
+                 sh_coop = self.shared_coop_ok(),
++                gate_K_list = multi_gate.expert_K,
++                up_K_list = self.multi_up.expert_K,
++                down_K_list = self.multi_down.expert_K,
+             )
+ 
+             # Larger buffers for fused path, if supported. Wide row tiles (32 / 64 rows, separate
+@@ -1001,10 +1025,18 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 cmax = max(expert_count_list[e] for e in grp)
+                 out_slab = scratch[slot : slot + len(grp) * cmax]
+                 slot += len(grp) * cmax
++            k_kw = {}
++            if self.mixed_K:
++                e0 = grp[0]
++                k_kw = {
++                    "K_g": self.multi_gate.Ks[e0] if self.gated else None,
++                    "K_u": self.multi_up.Ks[e0],
++                    "K_d": self.multi_down.Ks[e0],
++                }
+             recon.run_group(
+                 y_ext, fhs_ext, tok_ext, w_ext,
+                 grp, [starts[e] for e in grp], [expert_count_list[e] for e in grp],
+-                out_slab = out_slab)
++                out_slab = out_slab, **k_kw)
+             handled.update(grp)
+         return handled
+ 
+@@ -1202,11 +1234,19 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                         fused_total = sum(c for c in expert_count_list[:num_ex] if 0 < c <= self.fused_rows)
+                     recon = self._batch_recon_layer(y)
+                     if recon is not None:
+-                        lim = max(min_rows, TEMP_ROWS_GRAPH)
++                        lim = max(min_rows, 8 if self.mixed_K else TEMP_ROWS_GRAPH)
+                         heavy = [e for e in range(num_ex) if lim < expert_count_list[e] <= recon.max_rows]
+                         if heavy:
+                             from .moe_batch_recon import plan_groups
+-                            groups = plan_groups(heavy, lambda e: expert_count_list[e], recon.cap)
++                            if self.mixed_K:
++                                buckets: dict[tuple[int, int], list[int]] = {}
++                                for e in heavy:
++                                    bk = (self.multi_up.Ks[e], self.multi_down.Ks[e])
++                                    buckets.setdefault(bk, []).append(e)
++                                for bk in sorted(buckets):
++                                    groups.extend(plan_groups(buckets[bk], lambda e: expert_count_list[e], recon.cap))
++                            else:
++                                groups = plan_groups(heavy, lambda e: expert_count_list[e], recon.cap)
+ 
+                 # Deterministic accumulation (FUSED_DET): every assignment of the fused and
+                 # batched tiers gets a slot in one fp32 scratch (fused experts: count rows each,
+diff --git a/exllamav3/modules/moe_batch_recon.py b/exllamav3/modules/moe_batch_recon.py
+index b9df54d5..2f7775ac 100644
+--- a/exllamav3/modules/moe_batch_recon.py
++++ b/exllamav3/modules/moe_batch_recon.py
+@@ -235,6 +235,9 @@ class BatchReconLayer:
+         out_slab: torch.Tensor | None = None,  # (B * cmax, ho) fp32 view of the layer's slot
+                                    # scratch: the down projection is written there unweighted and
+                                    # nothing is accumulated here (exl3_moe_gather sums the slots)
++        K_g: int | float | None = None,
++        K_u: int | float | None = None,
++        K_d: int | float | None = None,
+     ):
+         B = len(counts)
+         assert B <= self.cap
+@@ -243,6 +246,10 @@ class BatchReconLayer:
+         dev = y_ext.device
+         ku, nu, Ku = self.dims_u
+         kd, nd, Kd = self.dims_d
++        if K_u is not None:
++            Ku = K_u
++        if K_d is not None:
++            Kd = K_d
+ 
+         # One host->device copy per group: [ids | starts | counts | ptr_g | ptr_u | ptr_d]. The
+         # source is a fresh pageable tensor: CUDA stages those immediately without waiting on
+@@ -284,7 +291,7 @@ class BatchReconLayer:
+         u = self._linear(x, Wu, "u", ids_d, nu, out_dtype = idt)
+         del Wu
+         if self.gated:
+-            Kg = self.dims_g[2]
++            Kg = K_g if K_g is not None else self.dims_g[2]
+             Wg = scratch1[:B * kg * ng].view(B, kg, ng)
+             self._recon(Wg, ptr_g, "g", ids_d, Kg, self.cb_g)
+             g = self._linear(x, Wg, "g", ids_d, ng, out_dtype = idt)
+diff --git a/exllamav3/modules/multilinear.py b/exllamav3/modules/multilinear.py
+index c8678e7b..534d9a8d 100644
+--- a/exllamav3/modules/multilinear.py
++++ b/exllamav3/modules/multilinear.py
+@@ -8,6 +8,7 @@ class MultiLinear:
+         device: torch.Device,
+         linears: list[Linear],
+         allow_bias: bool = False,
++        allow_mixed_K: bool = False,
+     ):
+         self.device = device
+         self.linears = linears
+@@ -22,8 +23,18 @@ class MultiLinear:
+ 
+         self.in_features = linears[0].in_features
+         self.out_features = linears[0].out_features
+-        self.K = linears[0].inner.K
+-        assert all(l.inner.K == self.K for l in linears)
++        self.Ks = [l.inner.K for l in linears]
++        if all(k == self.Ks[0] for k in self.Ks):
++            self.K = self.Ks[0]
++            self.mixed_K = False
++            self.expert_K = None
++        else:
++            assert allow_mixed_K, f"MultiLinear: mixed bitwidths {sorted(set(self.Ks))} require allow_mixed_K=True"
++            assert all(isinstance(k, int) and 1 <= k <= 8 for k in self.Ks), \
++                f"MultiLinear: mixed bitwidths must be integer 1..8, got {sorted(set(self.Ks))}"
++            self.K = 0
++            self.mixed_K = True
++            self.expert_K = torch.tensor(self.Ks, dtype = torch.uint8, device = device)
+         assert all(l.in_features == self.in_features for l in linears)
+         assert all(l.out_features == self.out_features for l in linears)
+ 
+-- 
+2.56.0
+

@@ -1,7 +1,7 @@
-From 7a499c751a98db8d96a51302436f63afcf3b6cc3 Mon Sep 17 00:00:00 2001
+From f6583129da2ca71f7d2b44d555bf6a4f6bbc7227 Mon Sep 17 00:00:00 2001
 From: David Canar <davidcanar@gmail.com>
 Date: Sun, 6 Dec 2026 00:17:11 -0700
-Subject: [PATCH 24/24] TP: multi-chunk odl_ar3 latency path up to 256 KiB for
+Subject: [PATCH 25/28] TP: multi-chunk odl_ar3 latency path up to 256 KiB for
  D=8192 decode/verify
 
 Split 64 KiB < wire_bytes <= EXL3_TP_ODL_AR3_CHUNK_MAX (default 256 KiB)

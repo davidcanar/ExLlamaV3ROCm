@@ -17,9 +17,17 @@ export EXL3_TP_WORLD_SIZE=3
 export EXL3_TP_LOCAL_DEVICE=0
 export EXL3_TP_DISPATCH_TIMEOUT=1800
 export EXL3_TP_CONTROL_PORT=$CONTROL_PORT
-export EXLLAMA_MASTER_ADDR=${EXLLAMA_MASTER_ADDR:-192.168.0.102}
+# Rank 0's OdinLink (Thunderbolt) identity: the control channel, the torch TCPStore
+# rendezvous (init_method tcp://10.0.2.1:<port>) and RCCL's bootstrap all ride that rail.
+# Every box reaches 10.0.2.1 over its own USB4 cable (Box2 straight over its /32 route,
+# Box3 via 10.0.2.4 on its box1 cable), so no LAN or DHCP address is involved.
+export EXLLAMA_MASTER_ADDR=${EXLLAMA_MASTER_ADDR:-10.0.2.1}
 export EXLLAMA_MASTER_PORT=$MASTER_PORT
-export NCCL_SOCKET_IFNAME=${EXL3_IFACE:-eno1}
+# RCCL's socket transport rides the same rail: use the interface that actually holds
+# 10.0.2.1 (names follow NetworkManager's profile binding across reloads).
+iface_for_ip() { ip -o -4 addr show 2>/dev/null | awk -v ip="$1" '$4 ~ "^"ip"/" {print $2; exit}'; }
+DETECTED_IFACE=$(iface_for_ip 10.0.2.1 || true)
+export NCCL_SOCKET_IFNAME=${EXL3_IFACE:-${DETECTED_IFACE:-thunderbolt0}}
 export NCCL_IB_DISABLE=1
 export NCCL_NET=ODL_TB5
 # Cable map: tp3_start.sh probes it on every start (tools/ds41/odl_peer_probe.py) and passes
@@ -83,13 +91,21 @@ export EXL3_MOE_DEC_FUSE_IN=${EXL3_MOE_DEC_FUSE_IN:-0}
 # another checkpoint. Paths must mirror on every box: tp3_start.sh resolves the folder once
 # and forwards it to both workers, so the three ranks always load the same one.
 if [ -z "${EXL3_TP_MODEL_DIR:-}" ]; then
-    if [ -f "$ROOT/model-3.5bpw/config.json" ]; then
+    if [ -f "$ROOT/model-3.84bpw/config.json" ]; then
+        EXL3_TP_MODEL_DIR=$ROOT/model-3.84bpw
+    elif [ -f "$ROOT/model-3.5bpw/config.json" ]; then
         EXL3_TP_MODEL_DIR=$ROOT/model-3.5bpw
     else
         EXL3_TP_MODEL_DIR=$ROOT/model
     fi
 fi
 export EXL3_TP_MODEL_DIR
+# Weight overlay: default to the verified mrfakename 6-bit abliterated overlay for model-3.5bpw
+# when present; export EXL3_TP_OVERLAY=none to serve the unedited base weights.
+if [ -z "${EXL3_TP_OVERLAY:-}" ] && [ "$EXL3_TP_MODEL_DIR" = "$ROOT/model-3.5bpw" ] && [ -f "$ROOT/overlays/abliterated-mrfakename-k6.safetensors" ]; then
+    EXL3_TP_OVERLAY=$ROOT/overlays/abliterated-mrfakename-k6.safetensors
+fi
+export EXL3_TP_OVERLAY
 # 1M context (the model's own limit: max_position_embeddings 1048576, YaRN x16). The DSA KV
 # pools cost ~1.6 GiB per rank per 512K tokens; must match on every rank (pool geometry).
 export EXL3_TP_SAFE_CTX=${EXL3_TP_SAFE_CTX:-1048576}
@@ -97,11 +113,20 @@ export EXL3_TP_CACHE_TOKENS=${EXL3_TP_CACHE_TOKENS:-1048576}
 # DSpark (MTP speculative decoding) across all three ranks; opt out with
 # EXL3_TP_DSPARK=0. Validated after the pow2 split landed.
 export EXL3_TP_DSPARK=${EXL3_TP_DSPARK:-1}
+if [ -z "${EXL3_TP_DSPARK_MODEL_DIR:-}" ] && [ "$EXL3_TP_MODEL_DIR" = "$ROOT/model-3.84bpw" ] && [ -f "$ROOT/dspark-k6/config.json" ]; then
+    EXL3_TP_DSPARK_MODEL_DIR=$ROOT/dspark-k6
+fi
+export EXL3_TP_DSPARK_MODEL_DIR=${EXL3_TP_DSPARK_MODEL_DIR:-}
 export LD_LIBRARY_PATH="$ODL_BUILD/rccl:$ODL_BUILD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export LD_PRELOAD="$ROOT/.venv/lib/python3.12/site-packages/_rocm_sdk_devel/lib/libhsa-runtime64.so.1${LD_PRELOAD:+:$LD_PRELOAD}"
-export PYTHONPATH="$ROOT/src/exllamav3-dsv41f${PYTHONPATH:+:$PYTHONPATH}"
+SRC_DIR="${EXL3_SRC_DIR:-$ROOT/src/exllamav3-dsv41f}"
+export PYTHONPATH="$SRC_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
-cd "$ROOT/src/exllamav3-dsv41f"
+cd "$SRC_DIR"
+MODEL_ID_ARGS=()
+if [ -n "${EXL3_TP_MODEL_ID:-}" ]; then
+    MODEL_ID_ARGS=(--model-id "$EXL3_TP_MODEL_ID")
+fi
 exec "$ROOT/.venv/bin/python" "$ROOT/tools/ds41/tp3_serve.py" \
     --host 0.0.0.0 --port "$HTTP_PORT" --control-port "$CONTROL_PORT" \
-    --control-host "$EXLLAMA_MASTER_ADDR"
+    --control-host "$EXLLAMA_MASTER_ADDR" "${MODEL_ID_ARGS[@]}"
