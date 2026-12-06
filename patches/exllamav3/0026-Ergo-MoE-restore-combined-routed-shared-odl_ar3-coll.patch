@@ -1,0 +1,101 @@
+From 072c72ab211284ed1fbc8470968fa446464c878d Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Sun, 6 Dec 2026 05:56:49 -0700
+Subject: [PATCH] Ergo MoE: restore combined [routed, shared] odl_ar3
+ collective and RES_POST shared post-norm
+
+---
+ exllamav3/modules/block_sparse_mlp.py | 75 +++++++++++++++++----------
+ 1 file changed, 49 insertions(+), 26 deletions(-)
+
+diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
+index a47590a1..9c42c942 100644
+--- a/exllamav3/modules/block_sparse_mlp.py
++++ b/exllamav3/modules/block_sparse_mlp.py
+@@ -1724,34 +1724,57 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             self.routed_post_norm is not None or
+             (self.shared_experts is not None and self.shared_experts_post_norm is not None and not bc_sh_exp)
+         )
+-        if pre_norm_reduce:
+-            self.tp_collect(
+-                params["backend"],
+-                final_hidden_states,
+-                self.intermediate_size > 0 and self.num_local_experts > 0
+-            )
+-
+-        # Extra norm (Gemma4)
+-        if self.routed_post_norm:
+-            final_hidden_states = self.routed_post_norm.forward(final_hidden_states, params)
+-
+-        # Shared experts
+-        if self.shared_experts and not bc_sh_exp:
+-            y = shared_hidden_states
+-            if y is None:
+-                y = self.shared_experts.forward(x, params)
++        # Combined single-collective path when routed_post_norm is absent (Ergo): run shared_experts
++        # locally first, all-reduce [routed, shared] in ONE mesh collective (saving 63 barriers/step),
++        # and fuse shared_experts_post_norm + residual add into one RES_POST kernel.
++        if (
++            pre_norm_reduce
++            and self.routed_post_norm is None
++            and self.shared_experts is not None
++            and not bc_sh_exp
++            and not getattr(self.shared_experts, "tp_reduce", False)
++            and self.shared_gate is None
++        ):
++            y_sh = shared_hidden_states
++            if y_sh is None:
++                y_sh = self.shared_experts.forward(x, params)
++            packed = torch.stack((final_hidden_states, y_sh.to(final_hidden_states.dtype)), dim = 0)
++            self.tp_collect(params["backend"], packed, True)
++            final_hidden_states = packed[0]
++            y_sh_red = packed[1]
++            if self.shared_experts_post_norm is not None:
++                self.shared_experts_post_norm.forward(y_sh_red, params, residual = final_hidden_states)
++            else:
++                final_hidden_states += y_sh_red
++        else:
+             if pre_norm_reduce:
+-                self.tp_collect(params["backend"], y, True)
+-            if self.shared_experts_post_norm:
+-                y = self.shared_experts_post_norm.forward(y, params)
+-            if self.shared_gate:
+-                if bsz > 32:
+-                    z = self.shared_gate.forward(x, params)
+-                    ext.add_sigmoid_gate(y, z, final_hidden_states)
++                self.tp_collect(
++                    params["backend"],
++                    final_hidden_states,
++                    self.intermediate_size > 0 and self.num_local_experts > 0
++                )
++
++            # Extra norm (Gemma4)
++            if self.routed_post_norm:
++                final_hidden_states = self.routed_post_norm.forward(final_hidden_states, params)
++
++            # Shared experts
++            if self.shared_experts and not bc_sh_exp:
++                y = shared_hidden_states
++                if y is None:
++                    y = self.shared_experts.forward(x, params)
++                if pre_norm_reduce:
++                    self.tp_collect(params["backend"], y, True)
++                if self.shared_experts_post_norm:
++                    y = self.shared_experts_post_norm.forward(y, params)
++                if self.shared_gate:
++                    if bsz > 32:
++                        z = self.shared_gate.forward(x, params)
++                        ext.add_sigmoid_gate(y, z, final_hidden_states)
++                    else:
++                        ext.add_sigmoid_gate_proj(y, x, final_hidden_states, self.shared_gate.inner.weight)
+                 else:
+-                    ext.add_sigmoid_gate_proj(y, x, final_hidden_states, self.shared_gate.inner.weight)
+-            else:
+-                final_hidden_states += y
++                    final_hidden_states += y
+ 
+         # Output reduction
+         if self.tp_reduce and not pre_norm_reduce:
+-- 
+2.56.0
+

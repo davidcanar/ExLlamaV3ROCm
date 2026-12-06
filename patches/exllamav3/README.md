@@ -96,6 +96,8 @@ Commits (in order):
     active expert deduplication (`exl3_ergo_moe_dot_bkt`), and pipelined RDNA `exl3_moe`
     (`MOE_ACT_ERGO_RELU2` + `exl3_moe_gather_ergo`) + gateless `BatchReconLayer` prefill
     (rebuild the extension)
+26. `0026` Ergo MoE: restore combined `[routed, shared]` `odl_ar3` collective (191 -> 128
+    cross-box barriers/step) + fused `RES_POST` `shared_experts_post_norm` in `block_sparse_mlp.py`
 
 Apply with `git am` to preserve authorship and commit identity:
 

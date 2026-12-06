@@ -470,7 +470,7 @@ tools/ds41/            the OpenAI server, the TP engine and the launchers (+ CPU
   odl_peer_probe.py    per-boot OdinLink cable map, used by both controllers
   tp_sessions.py       shared-pool conversation slots and prefix auto-matching
   tp_disk.py           per-rank NVMe image store for spilled conversations
-patches/exllamav3/     25 ExLlamaV3 commits (git am) on PR #449
+patches/exllamav3/     26 ExLlamaV3 commits (git am) on PR #449
 patches/odinlink/      12 OdinLink-Five patches (git apply): driver fixes, multi-cable demux, RCCL plugin
 patches/linux/         thunderbolt core: source-XDomain protocol handlers (multi-cable fabric)
 odinlink-multilink/    builds and installs the patched core + driver for a kernel; RUNBOOK
