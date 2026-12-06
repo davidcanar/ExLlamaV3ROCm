@@ -52,6 +52,17 @@ from typing import Any, Callable
 
 from tp_engine import env_float, env_truthy
 
+def _drop_page_cache(fd: int, offset: int = 0, length: int = 0) -> None:
+    """Release spill/reload file pages from Linux page cache (no-op on platforms without posix_fadvise)."""
+    fn = getattr(os, "posix_fadvise", None)
+    flag = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fn is not None and flag is not None:
+        try:
+            fn(fd, int(offset), int(length), flag)
+        except OSError:
+            pass
+
+
 FORMAT = 2                     # image format version (2: streamed writes, trailer header;
                               # 1-image readers refuse 2 and vice versa -- one-shot images
                               # live only for the server's lifetime, so the bump is safe)
@@ -69,7 +80,7 @@ class DiskCorrupt(DiskError):
 
 def default_dir() -> str:
     """$EXL3_TP_DISK_CACHE_DIR or <repo>/diskcache where <repo> is this folder's grandparent
-    (the checkout that contains tools/ds41)."""
+    (the staging tree for this branch, the live tree for the deployment)."""
     root = os.environ.get("EXL3_TP_DISK_CACHE_DIR")
     if root:
         return root
@@ -197,6 +208,12 @@ class DiskTier:
                     data_sha.update(head + blob)
                     data_bytes += len(blob)
                     budget -= 4 + len(blob)
+                    if (i & 31) == 31:
+                        try:
+                            os.fdatasync(raw.fileno())
+                        except OSError:
+                            pass
+                        _drop_page_cache(raw.fileno(), 0, raw.tell())
                 stash_at = fp.tell()
                 sha_fp = _ShaWriter(fp)
                 pickle.dump(stash_payload, sha_fp)  # streamed, hashed while written
@@ -218,6 +235,7 @@ class DiskTier:
                 fp.write(len(blob_t).to_bytes(4, "little"))   # the length is the LAST 4
                 raw.flush()
                 os.fsync(raw.fileno())
+                _drop_page_cache(raw.fileno())
             os.chmod(tmp, 0o600)
             os.replace(tmp, self.path(image_id))
             try:                                            # persist the rename
@@ -297,6 +315,8 @@ class DiskTier:
                         raise DiskCorrupt(f"image {image_id} truncated in page {i}")
                     data_sha.update(n.to_bytes(4, "little") + blob)
                     blobs_into(i, blob)
+                    if (i & 31) == 31:
+                        _drop_page_cache(raw.fileno(), 0, raw.tell())
                 if data_sha.hexdigest() != head.get("data_sha256"):
                     raise DiskCorrupt(f"image {image_id} fails its data checksum")
                 stash_end = size - 4 - tlen
@@ -305,9 +325,13 @@ class DiskTier:
                 if len(pickled) != want_bytes or \
                         hashlib.sha256(pickled).hexdigest() != head.get("stash_sha256"):
                     raise DiskCorrupt(f"image {image_id} fails its stash checksum")
-                stash_into(pickle.loads(pickled))          # noqa: S301  (our own file: checksummed, 0o700 dir)
+                unpickled = pickle.loads(pickled)          # noqa: S301  (our own file: checksummed, 0o700 dir)
+                del pickled
+                stash_into(unpickled)
+                del unpickled
                 if raw.tell() != stash_end:
                     raise DiskCorrupt(f"image {image_id} has trailing garbage")
+                _drop_page_cache(raw.fileno())
         except DiskCorrupt:
             self.counters["corrupt"] += 1
             raise

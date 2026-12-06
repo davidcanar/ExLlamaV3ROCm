@@ -13,9 +13,9 @@ This repository packages the full working stack: a one-shot installer (`setup.sh
 | **Model** | DeepSeek-V4.1-Flash-1017 | DeepSeek-V4.1-Flash-1017 | `Amazon-FMR/Ergo` (1.1T total / 55B active MoE) |
 | **Hardware** | 2 × 128 GB Strix Halo, 1 USB4 cable | 3 × 128 GB Strix Halo, 3-cable triangle | 3 × 128 GB Strix Halo, 3-cable triangle |
 | **Quantization** | `2.9 bpw` EXL3 (`196 GiB`) + Engram (`189 GiB`) | `3.84 bpw` mixed 3/4-bit (`256 GiB`) or `3.5 bpw` (`240 GiB`) + Engram (`189 GiB`) | `ergo-k6`: `2/3`-bit routed MoE + 6-bit dense (`331 GiB` GTT + `8 GiB` NVMe-streamed embeddings) |
-| **Speculative Drafter** | DSpark MTP (built-in 4-bit) | TP-split DSpark MTP (`dspark-k6` 6-bit or built-in) | TP-split `ergo-dspark-k6` (6-bit, `2.42 GiB`, `8K` window) |
+| **Speculative Drafter** | DSpark MTP (built-in 4-bit) | TP-split DSpark MTP (`dspark-k6` 6-bit or built-in) | TP-split `ergo-dspark-k6` (6-bit, `2.42 GiB`, `4K` window) |
 | **Context Window** | **512K** tokens | **1M** tokens | **1M** tokens (`k2v2` quantized global KV, FP16 SWA) |
-| **Prefix Cache & Spill** | 4 sessions + per-rank NVMe spill | 4 sessions + per-rank NVMe spill | 4 sessions + per-rank NVMe spill + 4 isolated GPU drafter rings |
+| **Prefix Cache & Spill** | 4 sessions + per-rank NVMe spill | 4 sessions + per-rank NVMe spill | 8 sessions + per-rank NVMe spill + 8 isolated GPU drafter rings |
 | **Concurrency** | 1 active stream | Up to 4 interleaved streams | 1 active stream |
 | **Vision (Images)** | Supported (up to 16 images/req) | Supported (up to 100 images/req) | Text-only model |
 | **Reasoning & Tools** | `reasoning_content` + DSML tool calls | `reasoning_content` + DSML tool calls | `<ctrl1>/<ctrl2>` reasoning + `<ctrl3>/<ctrl4>` JSON tool calls |
@@ -65,7 +65,7 @@ All numbers below were measured end-to-end over HTTP (`:1234`, single stream) on
 | Cold prefill | 1.7K / **64.5K** | **118.7** / **134.9 tok/s** | 14.4 s / 477.8 s | Tail-only drafter priming |
 | Prefix-cached follow-up TTFT | 1.7K / **66.5K** | **2,560** / **64,019 eff. tok/s** | **0.69 s** / **1.15 s** | 98.7–99.95% cache hit |
 
-- **Cold boot & headroom:** Loads across all 3 boxes in **~60–81 s**, leaving **~1.8–4.3 GiB `MemAvailable`** per box even with three `65K+` sessions (~196K KV tokens) simultaneously resident and zero swap thrashing.
+- **Cold boot & headroom:** Loads across all 3 boxes in **~60–81 s**, leaving **~2.5–3.6 GiB `MemAvailable`** balanced across all 3 boxes (`3.58 / 3.00 / 2.51 GiB` on `box1`/`box2`/`box3` with `EXL3_TP_BUDGETS=109.8,111.7,112.3`) and zero swap thrashing under multi-agent or long-context workloads.
 - **6-bit dense quantization quality (`ergo-k6` vs. BF16 dense, 32,752 held-out tokens):** KL **0.01689**, Top-1 **97.49%**, PPL `3.9011 -> 3.9128` (`+0.30%`).
 
 ---
@@ -265,7 +265,7 @@ curl http://localhost:1234/v1/chat/completions \
 | `"chat_template_kwargs"` | DS4.1: `{"thinking": false}` (or `"reasoning_effort"`); Ergo-1.1T: `{"enable_thinking": false}` |
 
 - **Vision (DS4.1 TP=2 / TP=3):** Send standard OpenAI `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` parts; DSpark, prefix caching, and SSE streaming all compose with vision.
-- **Multi-session KV cache & NVMe spill:** Up to 4 independent conversations share the KV pool (`EXL3_TP_SESSIONS=4`) and are matched automatically by prompt prefix. When a 5th conversation arrives, the LRU session spills to per-rank NVMe images and reloads transparently on its next turn instead of re-prefilling. On Ergo-1.1T, each session also owns an isolated GPU drafter KV ring (`4 × 36` pages) so switching conversations never degrades speculative acceptance.
+- **Multi-session KV cache & NVMe spill:** Independent conversations share the KV pool (`EXL3_TP_SESSIONS=4` on DS4.1, `8` on Ergo-1.1T) and are matched automatically by prompt prefix. When more conversations arrive, the LRU session spills to per-rank NVMe images (with `POSIX_FADV_DONTNEED` page-cache release and `malloc_trim(0)`) and reloads transparently on its next turn instead of re-prefilling. On Ergo-1.1T, each of the 8 hot sessions owns an isolated GPU drafter KV ring (`8 × 20` pages = `300 MiB` at `4K` window) so multi-agent tool workflows avoid spill churn and keep speculative acceptance intact.
 
 ---
 
@@ -287,14 +287,14 @@ curl http://localhost:1234/v1/chat/completions \
 
 | Variable | DS4.1 TP=3 Default | Ergo-1.1T TP=3 Default | Purpose |
 | --- | --- | --- | --- |
-| `EXL3_TP_BUDGETS` | `101,101,98` | `111.4,111.5,110.9` | Per-rank weight budget (GiB) |
+| `EXL3_TP_BUDGETS` | `101,101,98` | `109.8,111.7,112.3` | Per-rank weight budget (GiB) |
 | `EXL3_TP_COMPUTE_WEIGHTS` | Uniform | `1.06,1.06,0.88` | Asymmetric head/channel split (`3/3/2` KV heads on Ergo to keep Box3 light) |
 | `EXL3_TP_CACHE_TOKENS` / `SAFE_CTX` | `1048576` | `1048576` | Shared KV pool & advertised max context |
 | `EXL3_TP_KV_BITS` | `fp16` (DSA) | `k2v2` | Quantized global KV cache (`3.75/3.75/2.50 GiB` on Ergo) |
 | `EXL3_TP_DSPARK` | `1` | `1` | Enable TP-split DSpark speculative decoding (`0` disables) |
 | `EXL3_DSPARK_CONF` | `0.5` | `0.58` | Drafter confidence cutoff threshold |
-| `EXL3_DSPARK_WINDOW` | Full | `8192` | Runtime drafter attention sliding window cap |
-| `EXL3_TP_SESSIONS` / `CONCURRENCY` | `4` / `4` | `4` / `1` | Cached conversation slots / interleaved concurrent requests |
+| `EXL3_DSPARK_WINDOW` | Full | `4096` | Runtime drafter attention sliding window cap |
+| `EXL3_TP_SESSIONS` / `CONCURRENCY` | `4` / `4` | `8` / `1` | Cached conversation slots / interleaved concurrent requests |
 | `EXL3_TP_DISK_CACHE` | `1` (`100 GiB`) | `1` (`100 GiB`) | Per-rank NVMe conversation spill tier |
 | `EXL3_TP_ODL_AR3` / `ODL_AR3_BIG` | `1` / `0` | `1` / `1` | 1-hop OdinLink mesh all-reduces (decode + big prefill path) |
 | `EXL3_TP_INPROC_WORKER` | `0` | `1` | Run TP worker in-process on each box (`+1.75 GiB` VRAM saved) |
@@ -312,7 +312,7 @@ Full knob reference: [tools/ds41/README.md](tools/ds41/README.md#knobs-and-defau
 - **Ergo-1.1T Architecture & Wave 1–4 Speedups (`0021`–`0028`):**
   - `ErgoModel` (3:1 local GPT-J RoPE / global NoPE, FP32 residual gates, per-expert RMSNorm, NVMe-streamed embeddings + GPU LRU cache, asymmetric `3/3/2` KV-head compute split, in-process cross-host workers).
   - Fused RDNA MoE decode (`exl3_rocm_ergo_moe_decode`), verify-time active expert deduplication (`exl3_ergo_moe_dot_bkt`), pipelined RDNA `exl3_moe` prefill (`MOE_ACT_ERGO_RELU2`), fused `ext.ergo_post_gate_norm`, and combined `[routed, shared]` MoE collectives (`191 -> 128` barriers/step).
-  - Long-context RDNA 3.5 decode (`0028`): host `cache_seqlens_cpu` in `BC_Attention::split_config`, `BLOCK_ROWS=64` single-pass verify/draft KV + `(32, 4, 2)` tile + WGP-to-CU split sizing (`2.7×` faster 64K `q2/2` global verify attention), `EXL3_DSPARK_WINDOW=8192`, isolated per-session drafter rings, and tail-only prefill drafter priming.
+  - Long-context RDNA 3.5 decode (`0028`): host `cache_seqlens_cpu` in `BC_Attention::split_config`, `BLOCK_ROWS=64` single-pass verify/draft KV + `(32, 4, 2)` tile + WGP-to-CU split sizing (`2.7×` faster 64K `q2/2` global verify attention), `EXL3_DSPARK_WINDOW=4096`, isolated per-session drafter rings, and tail-only prefill drafter priming.
 
 Details on every patch: [patches/exllamav3/README.md](patches/exllamav3/README.md). Benchmarks & architecture deep dives: [docs/PERFORMANCE.md](docs/PERFORMANCE.md), [docs/tp3-runtime.md](docs/tp3-runtime.md), [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 

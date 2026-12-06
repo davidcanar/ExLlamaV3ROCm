@@ -1376,6 +1376,16 @@ class TPModelBackend:
             torch.cuda.empty_cache()
         except Exception:                                                   # noqa: BLE001  (CPU tests, no GPU)
             pass
+        try:
+            import gc
+            gc.collect()
+        except Exception:                                                   # noqa: BLE001
+            pass
+        try:
+            import ctypes
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:                                                   # noqa: BLE001  (non-glibc hosts)
+            pass
 
     def prefill(self, ids: list[int], state, spec: bool = False, start: int = 0, embeddings=None,
                 alloc: "SessionAlloc | None" = None):
@@ -2214,6 +2224,12 @@ class Rank1Worker:
             del self.claimed[p]
         rec["pages"] = []
         del self.sess[sid]
+        clear_draft = getattr(self.backend, "clear_draft_ring", None)
+        if clear_draft is not None:
+            clear_draft(sid)
+        trim = getattr(self.backend, "trim_memory", None)
+        if trim is not None:
+            trim()
         self.log(f"tp: rank 1 spilled session {sid} into image {img} "
                  f"({size} bytes, {len(keys)} checkpoints)")
         self.channel.send({"op": "spill_ok", "session": sid, "bytes": size, "req": msg.get("req")})
@@ -2284,6 +2300,9 @@ class Rank1Worker:
                                "reason": f"{type(exc).__name__}: {exc}"})
             return
         self.tier.drop(image_sid)              # one-shot images (no restart persistence)
+        trim = getattr(self.backend, "trim_memory", None)
+        if trim is not None:
+            trim()
         self.log(f"tp: rank 1 reloaded session {sid} into pages {pages[:4]}"
                  f"{'...' if len(pages) > 4 else ''} ({len(rec['stashes'])} checkpoints)")
         self.channel.send({"op": "load_ok", "session": sid, "req": msg.get("req")})
@@ -3530,6 +3549,12 @@ class TPEngine:
         self.mgr.spill_bytes_note(cold, size, int(reply.get("bytes", 0)))
         for c in ckpts:                         # mirrors rank 1's spill-time drops
             self.backend.drop_stash(c.stash)
+        clear_draft = getattr(self.backend, "clear_draft_ring", None)
+        if clear_draft is not None:
+            clear_draft(victim.sid)
+        trim = getattr(self.backend, "trim_memory", None)
+        if trim is not None:
+            trim()
         return True
 
     def _disk_load(self, plan) -> bool:
@@ -3569,6 +3594,9 @@ class TPEngine:
 
             self.tier.read_image(cold.img, blobs_into=blobs_into, stash_into=stash_into,
                                  expect=self.tier.fingerprint)
+            trim = getattr(self.backend, "trim_memory", None)
+            if trim is not None:
+                trim()
             ckpts = self.mgr.reattach(session, cold)      # Checkpoints with stash=None until
         except Exception as exc:                                        # noqa: BLE001  (fall back)
             self.log(f"tp: reload of session {cold.sid} failed on rank 0 "
