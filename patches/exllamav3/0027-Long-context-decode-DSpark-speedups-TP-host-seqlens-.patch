@@ -1,0 +1,264 @@
+From f6d09ee0f6d6b1b103c9553fa7852d2bebc2539d Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Sun, 6 Dec 2026 10:28:23 -0700
+Subject: [PATCH] Long-context decode & DSpark speedups: TP host seqlens,
+ RDNA3.5 BLOCK_ROWS=64/(32,4,2), WGP CU count, EXL3_DSPARK_WINDOW, and
+ per-session drafter rings
+
+---
+ exllamav3/architecture/dspark_draft.py        |  6 ++++
+ exllamav3/model/model_tp_dspark.py            | 32 +++++++++++++++++--
+ exllamav3/model/model_tp_fn.py                |  8 ++---
+ exllamav3/modules/attention_fn/bc_attn.py     |  8 ++---
+ .../modules/attention_fn/triton_paged.py      | 10 +++---
+ exllamav3/modules/attn.py                     |  7 ++--
+ exllamav3/util/backend.py                     | 23 ++++++++++++-
+ 7 files changed, 73 insertions(+), 21 deletions(-)
+
+diff --git a/exllamav3/architecture/dspark_draft.py b/exllamav3/architecture/dspark_draft.py
+index eaaece1f..515dd4ed 100644
+--- a/exllamav3/architecture/dspark_draft.py
++++ b/exllamav3/architecture/dspark_draft.py
+@@ -40,6 +40,12 @@ class DSparkDraftConfig(DFlashConfig):
+         if env_causal is not None and env_causal != "":
+             self.is_causal = env_causal != "0"
+ 
++        env_win = os.environ.get("EXL3_DSPARK_WINDOW")
++        if env_win is not None and env_win.strip() != "":
++            w_cap = int(env_win)
++            if w_cap > 0 and getattr(self, "sliding_window", 0) > w_cap:
++                self.sliding_window = w_cap
++
+         self.markov_rank = self.read_cfg(int, ["dflash_config->markov_rank", "markov_rank"], 256)
+         self.markov_head_type = self.read_cfg(str, ["dflash_config->markov_head_type", "markov_head_type"], "vanilla")
+         self.enable_confidence_head = self.read_cfg(
+diff --git a/exllamav3/model/model_tp_dspark.py b/exllamav3/model/model_tp_dspark.py
+index 7aaf57c4..7b28ad51 100644
+--- a/exllamav3/model/model_tp_dspark.py
++++ b/exllamav3/model/model_tp_dspark.py
+@@ -255,6 +255,7 @@ def mp_dspark_tp_load(
+     n_rings: int,
+     vocab_size: int,
+     conf_threshold: float | None = None,
++    window_override: int | None = None,
+ ) -> dict:
+     """Load THIS rank's TP-sharded DSpark drafter directly inside the TP worker `local_context`."""
+     from ..model.config import Config
+@@ -280,6 +281,9 @@ def mp_dspark_tp_load(
+     v_len = max(0, v_end - int(head_a))
+ 
+     config = Config.from_directory(model_dir)
++    if window_override is not None and int(window_override) > 0:
++        if getattr(config, "sliding_window", 0) > int(window_override):
++            config.sliding_window = int(window_override)
+     is_dflash_dspark = (config.architecture == "DSparkDraftModel")
+     shell = Model.from_config(config) if is_dflash_dspark else Model.from_config(config, component = "mtp")
+     draft_plan_full = build_dspark_tp_plan(shell, active_devices)
+@@ -498,6 +502,7 @@ def mp_dspark_tp_load(
+         "confidence": confidence,
+         "draft_cache": draft_cache,
+         "draft_bts": draft_bts,
++        "ring": int(ring),
+         "block_size": block_size,
+         "hc_mult": hc_mult,
+         "conf_threshold": float(conf_threshold),
+@@ -576,7 +581,7 @@ def mp_dspark_tp_draft(
+     backend = local_context["backend"]
+     rank = st["rank"]
+     is_out_rank = (rank == st["output_rank"])
+-    bt = st["draft_bts"][slot if slot < len(st["draft_bts"]) else 0]
++    bt = st["draft_bts"][int(slot) % len(st["draft_bts"])]
+ 
+     pos_cpu = st["pos_buf"]
+     pos_cpu[0] = int(position)
+@@ -734,6 +739,7 @@ def mp_dspark_tp_update_kv(
+     position: int,
+     slot: int = 0,
+     accepted: int | None = None,
++    ring_slot: int | None = None,
+ ) -> None:
+     """Update THIS rank's local draft_cache from `local_context['last_export_states'][slot]`.
+     Zero collectives, zero IPC copies of tap tensors.
+@@ -757,7 +763,8 @@ def mp_dspark_tp_update_kv(
+         write_pos = int(position)
+ 
+     dev = st["device"]
+-    bt = st["draft_bts"][slot if slot < len(st["draft_bts"]) else 0]
++    rs = int(slot) if ring_slot is None else int(ring_slot)
++    bt = st["draft_bts"][rs % len(st["draft_bts"])]
+     if st.get("is_dflash_dspark", False):
+         # Chunk to <=16 rows so EXL3 fc (40960x8192) stays on GEMM instead of allocating a 671 MiB FP16 reconstruct
+         bsz = int(taps[0].shape[0])
+@@ -830,6 +837,27 @@ def mp_dspark_tp_update_kv(
+     return None
+ 
+ 
++def mp_dspark_tp_clear_ring(
++    local_context: dict,
++    ring_slot: int = 0,
++) -> None:
++    """Zero a single session's drafter KV ring on eviction so reassigned session slots never read stale KV."""
++    st = local_context.get("dspark_tp")
++    if st is None or not st.get("draft_bts"):
++        return None
++    n_rings = len(st["draft_bts"])
++    rs = int(ring_slot) % n_rings
++    ring_rows = int(st["ring"]) * PAGE_SIZE
++    lo, hi = rs * ring_rows, (rs + 1) * ring_rows
++    for cl in st["draft_cache"].layers.values():
++        if hasattr(cl, "k") and cl.k is not None:
++            cl.k.view(-1, *cl.k.shape[2:])[lo:hi].zero_()
++            cl.v.view(-1, *cl.v.shape[2:])[lo:hi].zero_()
++        elif hasattr(cl, "kv") and cl.kv is not None:
++            cl.kv.view(-1, cl.width)[lo:hi].zero_()
++    return None
++
++
+ def _window_rows(bt_cpu: torch.Tensor, position: int, window_rows: int) -> torch.Tensor | None:
+     lo = max(0, int(position) - int(window_rows))
+     if int(position) <= lo:
+diff --git a/exllamav3/model/model_tp_fn.py b/exllamav3/model/model_tp_fn.py
+index 91577fc4..07aeb222 100644
+--- a/exllamav3/model/model_tp_fn.py
++++ b/exllamav3/model/model_tp_fn.py
+@@ -305,10 +305,10 @@ def mp_model_forward(
+     ]:
+         p = params.get(tensor_param)
+         if p is not None:
+-            if tensor_param == "input_ids":
+-                # Host copy for CPU-side consumers (Engram hashing): reading the device copy back
+-                # would be a device sync in the middle of the module walk
+-                params["input_ids_cpu"] = consumer.recv(p, cuda = False)
++            if tensor_param in ("input_ids", "cache_seqlens"):
++                # Host copy for CPU-side consumers (Engram hashing, BC_Attention::split_config):
++                # reading the device copy back would be a device sync in the middle of the module walk
++                params[f"{tensor_param}_cpu"] = consumer.recv(p, cuda = False)
+             params[tensor_param] = consumer.recv(p, cuda = True)
+ 
+     p = params.get("indexed_embeddings")
+diff --git a/exllamav3/modules/attention_fn/bc_attn.py b/exllamav3/modules/attention_fn/bc_attn.py
+index b18f2ddd..ab1a0aab 100644
+--- a/exllamav3/modules/attention_fn/bc_attn.py
++++ b/exllamav3/modules/attention_fn/bc_attn.py
+@@ -1,7 +1,7 @@
+ import os
+ 
+ import torch
+-from ...util.backend import ROCM, ATTN_SPLIT_WARPS_STAGES, attn_decode_config
++from ...util.backend import ROCM, ATTN_SPLIT_WARPS_STAGES, attn_decode_config, attn_cu_count
+ 
+ from ...ext import exllamav3_ext as ext
+ from ...constants import PAGE_SIZE
+@@ -121,11 +121,7 @@ def _compile_kernel(device: torch.device, fn, signature: dict, constexprs: dict,
+ 
+ 
+ def _get_sm_count(device: torch.device | int) -> int:
+-    # TP shards store their device as a plain index
+-    idx = device.index if hasattr(device, "index") else device
+-    if idx not in _sm_count:
+-        _sm_count[idx] = torch.cuda.get_device_properties(idx).multi_processor_count
+-    return _sm_count[idx]
++    return attn_cu_count(device)
+ 
+ 
+ class BCAttn:
+diff --git a/exllamav3/modules/attention_fn/triton_paged.py b/exllamav3/modules/attention_fn/triton_paged.py
+index 17e2da1f..6ac937ec 100644
+--- a/exllamav3/modules/attention_fn/triton_paged.py
++++ b/exllamav3/modules/attention_fn/triton_paged.py
+@@ -8,7 +8,7 @@ import triton.language as tl
+ 
+ from .common import AttnArgs, get_non_causal_span_arglist
+ from .smem import pick_config, shared_bytes, tile_ladder, halving_ladder
+-from ...util.backend import ROCM, gfx_arch, attn_decode_config
++from ...util.backend import ROCM, gfx_arch, attn_decode_config, attn_cu_count
+ 
+ 
+ def _is_power_of_2(x: int) -> bool:
+@@ -1146,7 +1146,8 @@ def decode_row_layout(q_len: int, group_size: int, hd_pad: int) -> tuple[int, in
+     32 rows pays off at every head_dim up to 256 on Ampere, Blackwell and RDNA3 alike, the fp32
+     accumulator notwithstanding, since the tile loads dominate; at least 16 rows, the dots' minimum."""
+     rows = q_len * group_size
+-    block_rows = max(16, min(32, triton.next_power_of_2(rows)))
++    max_rows = 64 if (ROCM and hd_pad <= 128) else 32
++    block_rows = max(16, min(max_rows, triton.next_power_of_2(rows)))
+     return block_rows, triton.cdiv(rows, block_rows)
+ 
+ 
+@@ -1266,10 +1267,7 @@ def paged_attn_triton_decode(
+         max_k_len = min(max_k_len, max_kv_len + kv_append_len)
+ 
+     programs = bsz * n_kv_heads * h_blocks
+-    dev = q.device.index
+-    if dev not in _decode_sm_count:
+-        _decode_sm_count[dev] = torch.cuda.get_device_properties(q.device).multi_processor_count
+-    target = 2 * _decode_sm_count[dev]
++    target = 2 * attn_cu_count(q.device)
+ 
+     def prepare(block_n):
+         """Split count, partial buffers and the split kernel's argument list for one kv tile."""
+diff --git a/exllamav3/modules/attn.py b/exllamav3/modules/attn.py
+index 9ac2a722..d02eb2a8 100644
+--- a/exllamav3/modules/attn.py
++++ b/exllamav3/modules/attn.py
+@@ -1126,7 +1126,8 @@ class Attention(Module):
+         if self.qsa_indexer is not None:
+             from ..cache import CacheLayer as _CL
+             qsa_layer = cache if isinstance(cache, _CL) else cache.layers[self.layer_idx, params.get("layer_instance") or 0]
+-            qsa_seqlens_cpu = get_for_device(params, "cache_seqlens", "cpu")
++            _qcs = params.get("cache_seqlens_cpu")
++            qsa_seqlens_cpu = _qcs if (isinstance(_qcs, torch.Tensor) and _qcs.device.type == "cpu") else get_for_device(params, "cache_seqlens", "cpu")
+             qsa_sparse = int(qsa_seqlens_cpu.max().item()) + seqlen > self.qsa_indexer.sparse_threshold()
+ 
+         # Graph-captured C++ path for the whole decode attention block (causality is baked
+@@ -1137,7 +1138,9 @@ class Attention(Module):
+         ):
+             cs_host = qsa_seqlens_cpu
+             if cs_host is None:
+-                _cs = params.get("cache_seqlens")
++                _cs = params.get("cache_seqlens_cpu")
++                if _cs is None:
++                    _cs = params.get("cache_seqlens")
+                 if isinstance(_cs, torch.Tensor) and _cs.device.type == "cpu":
+                     cs_host = _cs
+             o = self.bc_attn_step(x, cache, params, block_table, cache_seqlens,
+diff --git a/exllamav3/util/backend.py b/exllamav3/util/backend.py
+index 77493212..e5e5b4e5 100644
+--- a/exllamav3/util/backend.py
++++ b/exllamav3/util/backend.py
+@@ -63,10 +63,31 @@ HC_FOLD = _env("EXL3_HC_FOLD", 0, 1) != "0"
+ ATTN_SPLIT_WARPS_STAGES = (8, 1) if ROCM else (4, 2)
+ 
+ 
++_cu_count_cache = {}
++
++
++def attn_cu_count(device) -> int:
++    """Compute-unit count for sizing split-decode grids: HIP reports RDNA WGPs (2 CUs each) in
++    multi_processor_count on gfx11xx/gfx12xx, whereas CDNA and CUDA report individual CUs/SMs."""
++    idx = device.index if isinstance(device, torch.device) else device
++    if idx is None:
++        idx = torch.cuda.current_device()
++    n = _cu_count_cache.get(idx)
++    if n is None:
++        n = torch.cuda.get_device_properties(idx).multi_processor_count
++        if gfx_arch(idx).startswith(("gfx11", "gfx12")):
++            n *= 2
++        _cu_count_cache[idx] = n
++    return n
++
++
+ def attn_decode_config(device, hd_pad: int) -> tuple[int, int, int]:
+     """(block_n, num_warps, num_stages) for the paged decode attention split kernel; block_n is the
+     kv tile, the top of the shared-memory ladder on devices that cannot hold it"""
+-    if hd_pad <= 128 and gfx_arch(device) == "gfx1100":
++    arch = gfx_arch(device)
++    if hd_pad <= 128 and arch.startswith("gfx115"):
++        return 32, 4, 2
++    if hd_pad <= 128 and arch == "gfx1100":
+         return 32, 2, 2
+     return max(16, 8192 // hd_pad), *ATTN_SPLIT_WARPS_STAGES
+ 
+-- 
+2.56.0
+

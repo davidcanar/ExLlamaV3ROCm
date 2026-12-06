@@ -813,6 +813,7 @@ class TPModelBackend:
         self.architecture = architecture
         self.model_family = "ergo" if architecture == "ErgoForCausalLM" else "ds41"
         self._bound_slot = 0
+        self._bound_ring: int | None = None
         self.draft_model = draft_model            # rank 0 only when dspark_tp=False
         self.draft_cache = draft_cache
         # one drafter ring per live trunk slot (EXL3_TP_CONCURRENCY): bind(state) points
@@ -1023,7 +1024,8 @@ class TPModelBackend:
             elif ring * PAGE_SIZE < span + window:
                 raise ValueError(f"EXL3_TP_DRAFT_RING={ring} pages cannot hold a {span}-row prefill "
                                  f"chunk plus the drafter's {window}-row window")
-            n_rings = slots if ring < cache_pages else 1
+            sessions_cfg = max(1, env_int("EXL3_TP_SESSIONS", 1))
+            n_rings = max(slots, sessions_cfg) if ring < cache_pages else 1
             if n_rings < slots:
                 raise ValueError(f"EXL3_TP_CONCURRENCY={slots} needs EXL3_TP_DRAFT_RING > 0")
             conf_thr = float(os.environ.get("EXL3_DSPARK_CONF", "0.5"))
@@ -1031,11 +1033,11 @@ class TPModelBackend:
             info = model.tp_worker_dispatch_wait_multi(
                 model.tp_localize_devices(model.active_devices),
                 mp_dspark_tp_load,
-                (dspark_model_dir, cache_pages, ring, n_rings, _tok_v, conf_thr),
+                (dspark_model_dir, cache_pages, ring, n_rings, _tok_v, conf_thr, int(window)),
             )[0]
             log(f"tp: rank {rank} TP-split DSpark drafter loaded in {info['load_s']:.1f} s "
                 f"(attn_groups={info['attn_groups']}, ffn_ch={info['ffn_channels']}, "
-                f"head={info['head_slice']}, ring={info['ring_mib']:.1f} MiB, "
+                f"head={info['head_slice']}, rings={n_rings}x{ring}pg/{window}tok ({info['ring_mib']:.1f} MiB), "
                 f"VRAM free {info['vram_free_gib']:.1f}/{info['vram_total_gib']:.1f} GiB{dspark_src_note})")
             check_memory_floor("after the TP-split DSpark drafter load", rank=rank, floor_gib=floor_gib, log=log)
         elif dspark and rank == 0:
@@ -1062,7 +1064,8 @@ class TPModelBackend:
             draft_model = Model.from_config(draft_config, component="mtp")
             # one ring per live trunk slot (interleaved requests must not overwrite each
             # other's drafter rows); a full-context main-kv stays single (concurrency 1 only)
-            n_rings = slots if ring < cache_pages else 1
+            sessions_cfg = max(1, env_int("EXL3_TP_SESSIONS", 1))
+            n_rings = max(slots, sessions_cfg) if ring < cache_pages else 1
             if n_rings < slots:
                 raise ValueError(f"EXL3_TP_CONCURRENCY={slots} needs the drafter's main-kv ring "
                                  f"(EXL3_TP_DRAFT_RING > 0); a full-context drafter cache is "
@@ -1131,6 +1134,30 @@ class TPModelBackend:
         with torch.inference_mode():
             return self.cache.get_new_state()
 
+    def bind_session(self, sid: int | None) -> None:
+        """Bind per-session drafter ring index (`0..n_rings-1`) in multi-session mode."""
+        self._bound_ring = None if sid is None else int(sid)
+        if self._bound_ring is not None and self.draft_bts:
+            self.draft_bt = self.draft_bts[self._bound_ring % len(self.draft_bts)]
+
+    def clear_draft_ring(self, ring_slot: int) -> None:
+        """Zero a session's drafter ring when the session slot is evicted."""
+        if self.dspark_tp:
+            from exllamav3.model.model_tp_dspark import mp_dspark_tp_clear_ring
+            self.model.tp_worker_dispatch_wait_multi(
+                self.model.tp_localize_devices(self.model.active_devices),
+                mp_dspark_tp_clear_ring,
+                (int(ring_slot),),
+            )
+            return
+        if self.draft_cache is not None and self.draft_bts:
+            rs = int(ring_slot) % len(self.draft_bts)
+            ring_rows = self.draft_cache.max_num_tokens // len(self.draft_bts)
+            lo, hi = rs * ring_rows, (rs + 1) * ring_rows
+            for cl in self.draft_cache.layers.values():
+                if getattr(cl, "kv", None) is not None:
+                    cl.kv.view(-1, cl.width)[lo:hi].zero_()
+
     def bind(self, state) -> None:
         """Select what is per request but not passed per call: the drafter ring of the slot
         `state` occupies (rank 0, DSpark). Trunk calls carry their state and page mapping
@@ -1140,7 +1167,8 @@ class TPModelBackend:
             self._bound_slot = int(getattr(state, "slot", 0))
         if state is None or not self.draft_bts or len(self.draft_bts) < 2:
             return
-        self.draft_bt = self.draft_bts[int(state.slot)]
+        rs = self._bound_ring if self._bound_ring is not None else int(state.slot)
+        self.draft_bt = self.draft_bts[rs % len(self.draft_bts)]
 
     def _check_alloc(self, alloc: "SessionAlloc", position: int, rows: int, state=None) -> None:
         """Engine-side pre-dispatch guards for block_table calls (multi-session): every
@@ -1390,9 +1418,21 @@ class TPModelBackend:
             raise ValueError("prefill needs at least 2 token ids (all but the last are fed here)")
         if not 0 <= int(start) <= n:
             raise ValueError(f"prefill start {start} outside 0..{n}")
+        # Only prime drafter KV on chunks overlapping the final `draft_window_rows` before `n`:
+        # earlier chunks lie outside the drafter's sliding window at decode start AND would be
+        # overwritten modulo `ring` before prefill completes anyway.
+        prime_from = 0
+        if spec and self.draft_window_rows > 0 and (self.dspark_tp or self.draft_model is not None):
+            prime_from = max(0, n - int(self.draft_window_rows))
+        ring_slot = int(alloc.sid) if alloc is not None else (
+            self._bound_ring if self._bound_ring is not None else int(getattr(state, "slot", 0))
+        )
+        if alloc is not None and self.draft_bts:
+            self.draft_bt = self.draft_bts[ring_slot % len(self.draft_bts)]
         last_params: dict | None = None
         for a in range(int(start), n, self.span):
             b = min(a + self.span, n)
+            prime_chunk = bool(spec and b > prime_from)
             params = {
                 "attn_mode": "flash_attn",
                 "cache": self.cache,
@@ -1409,18 +1449,18 @@ class TPModelBackend:
                 self._check_alloc(alloc, a, b - a, state)
             if embeddings is not None:
                 params["indexed_embeddings"] = list(embeddings)
-            if spec:
+            if prime_chunk:
                 params["export_state_layers"] = self.export_layers
             self.model.prefill(torch.tensor(ids[a:b], dtype=torch.long).view(1, -1), params)
             last_params = params
-            if spec:
+            if prime_chunk:
                 taps = params.get("export_states")
                 if self.dspark_tp:
                     from exllamav3.model.model_tp_dspark import mp_dspark_tp_update_kv
                     self.model.tp_worker_dispatch_wait_multi(
                         self.model.tp_localize_devices(self.model.active_devices),
                         mp_dspark_tp_update_kv,
-                        (int(a), int(state.slot), None),
+                        (int(a), int(state.slot), None, int(ring_slot)),
                     )
                     params.pop("export_states", None)
                 elif self.draft_model is not None:
@@ -1484,10 +1524,11 @@ class TPModelBackend:
         if self.dspark_tp:
             from exllamav3.model.model_tp_dspark import mp_dspark_tp_draft
             sl = self._bound_slot if slot is None else int(slot)
+            rs = self._bound_ring if self._bound_ring is not None else sl
             return self.model.tp_worker_dispatch_wait_multi(
                 self.model.tp_localize_devices(self.model.active_devices),
                 mp_dspark_tp_draft,
-                (int(anchor), int(position), int(k_cap), sl),
+                (int(anchor), int(position), int(k_cap), rs),
             )[0]
         import torch
         dparams = {
@@ -1536,10 +1577,11 @@ class TPModelBackend:
         if self.dspark_tp:
             from exllamav3.model.model_tp_dspark import mp_dspark_tp_get_window
             sl = self._bound_slot if slot is None else int(slot)
+            rs = self._bound_ring if self._bound_ring is not None else sl
             return self.model.tp_worker_dispatch_wait_multi(
                 self.model.tp_localize_devices(self.model.active_devices),
                 mp_dspark_tp_get_window,
-                (int(position), sl, int(self.draft_window_rows)),
+                (int(position), rs, int(self.draft_window_rows)),
             )[0]
         import torch
         rows = self._draft_window_rows(position)
@@ -1552,10 +1594,11 @@ class TPModelBackend:
         if self.dspark_tp:
             from exllamav3.model.model_tp_dspark import mp_dspark_tp_set_window
             sl = self._bound_slot if slot is None else int(slot)
+            rs = self._bound_ring if self._bound_ring is not None else sl
             self.model.tp_worker_dispatch_wait_multi(
                 self.model.tp_localize_devices(self.model.active_devices),
                 mp_dspark_tp_set_window,
-                (saved, int(position), sl, int(self.draft_window_rows), int(n_rows)),
+                (saved, int(position), rs, int(self.draft_window_rows), int(n_rows)),
             )
             return
         import torch
@@ -1571,10 +1614,11 @@ class TPModelBackend:
         if self.dspark_tp:
             from exllamav3.model.model_tp_dspark import mp_dspark_tp_update_kv
             sl = self._bound_slot if slot is None else int(slot)
+            rs = self._bound_ring if self._bound_ring is not None else sl
             self.model.tp_worker_dispatch_wait_multi(
                 self.model.tp_localize_devices(self.model.active_devices),
                 mp_dspark_tp_update_kv,
-                (int(position), sl, int(accepted)),
+                (int(position), sl, int(accepted), rs),
             )
             return
         import torch
@@ -2062,6 +2106,9 @@ class Rank1Worker:
                     raise ProtocolError(f"rank 1: page {p} claim mismatch while evicting session {sid}")
                 del self.claimed[p]
             del self.sess[sid]
+            clear_draft = getattr(self.backend, "clear_draft_ring", None)
+            if clear_draft is not None:
+                clear_draft(sid)
 
     def _running_in(self, sid: int):
         """Proto 6: the running request that owns session `sid`, or None."""
@@ -2362,6 +2409,9 @@ class Rank1Worker:
         self.spec = spec
         self.sid = sid
         self.alloc = alloc
+        bind_sess = getattr(self.backend, "bind_session", None)
+        if bind_sess is not None:
+            bind_sess(sid if self.proto >= PROTO_SESSIONS else None)
         self.request_id = msg.get("req")
         self.prompt_len = len(ids) - start
         # the same order as rank 0: restore (or a fresh state), drops, prefill, save
@@ -2386,9 +2436,12 @@ class Rank1Worker:
         job = self.jobs.get(msg.get("req"))
         if job is None:
             raise ProtocolError(f"rank 1: {op} for request {msg.get('req')!r}, which is not running")
+        bind_sess = getattr(self.backend, "bind_session", None)
+        if bind_sess is not None:
+            bind_sess(job["sid"] if self.proto >= PROTO_SESSIONS else None)
         bind = getattr(self.backend, "bind", None)
         if bind is not None:
-            bind(job["state"])             # (a no-op on the real worker: no drafter here)
+            bind(job["state"])
         return job
 
     def _begin6(self, msg: dict) -> None:
@@ -2408,6 +2461,9 @@ class Rank1Worker:
         # the armed image shipment belongs to this request now (it travels in the record)
         self.embeddings = None
         self.embeddings_req = None
+        bind_sess = getattr(self.backend, "bind_session", None)
+        if bind_sess is not None:
+            bind_sess(b["sid"] if self.proto >= PROTO_SESSIONS else None)
         state = self.backend.restore(b["entry"][1], start) if b["restore"] is not None \
             else self.backend.new_state()
         if msg.get("draft_win") and getattr(self.backend, "dspark_tp", False):
@@ -3635,6 +3691,10 @@ class TPEngine:
         begin-frame order (drops, evict frees, restore); the legacy single-session path keeps
         its historical restore-then-drops sequence byte for byte."""
         if self.mgr is not None:
+            clear_draft = getattr(self.backend, "clear_draft_ring", None)
+            if clear_draft is not None and self._req is not None:
+                for ev_sid, _ in self._req.evicted:
+                    clear_draft(ev_sid)
             for c in evicted:
                 self.backend.drop_stash(c.stash)
             state = self.backend.restore(ck.stash, start) if ck is not None else self.backend.new_state()
@@ -3721,6 +3781,9 @@ class TPEngine:
                 for c in freed:
                     self.backend.drop_stash(c.stash)
                     keys.append(c.key)
+                clear_draft = getattr(self.backend, "clear_draft_ring", None)
+                if clear_draft is not None:
+                    clear_draft(ctx.session.sid)
                 frame["evict"] = [ctx.session.sid]
             else:
                 # a failed request leaves the header position where the record says it was:
@@ -4404,6 +4467,10 @@ class TPEngine:
         return box.get("result")
 
     def _bind_state(self, state) -> None:
+        bind_sess = getattr(self.backend, "bind_session", None)
+        if bind_sess is not None:
+            sid = self._req.session.sid if (self.mgr is not None and self._req is not None) else None
+            bind_sess(sid)
         bind = getattr(self.backend, "bind", None)
         if bind is not None and state is not None:
             bind(state)

@@ -98,6 +98,10 @@ Commits (in order):
     (rebuild the extension)
 26. `0026` Ergo MoE: restore combined `[routed, shared]` `odl_ar3` collective (191 -> 128
     cross-box barriers/step) + fused `RES_POST` `shared_experts_post_norm` in `block_sparse_mlp.py`
+27. `0027` Long-context decode & DSpark speedups: preserve host `cache_seqlens_cpu` in `model_tp_fn.py`
+    for `BC_Attention::split_config`, RDNA 3.5 (`gfx115x`) `(32, 4, 2)` paged-decode tile + `BLOCK_ROWS=64`
+    single-pass KV verify/draft + WGP-to-CU split sizing (`attn_cu_count`), `EXL3_DSPARK_WINDOW` runtime
+    drafter sliding-window cap, and per-session drafter KV rings (`mp_dspark_tp_clear_ring`)
 
 Apply with `git am` to preserve authorship and commit identity:
 
