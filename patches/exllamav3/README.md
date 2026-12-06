@@ -1,6 +1,6 @@
 # patches/exllamav3 — the `multi-node-rocm` branch of ExLlamaV3
 
-Nineteen commits on top of the PR #449 (`dsv41f`) base of ExLlamaV3 that add the
+Twenty-four commits on top of the PR #449 (`dsv41f`) base of ExLlamaV3 that add the
 cross-host tensor-parallel runtime this deployment runs on and its decode
 performance work. Generated with:
 
@@ -70,6 +70,24 @@ Commits (in order):
     layers, guarding gate-less `compress_rate=1` layer 20), and `BC_DSV4Attention` C++ AOT
     fastpath (`EXL3_BC_DSA=1`, `EXL3_GRAPHS=0`) for `q_head_norm=False` + shared KV/indexer
     layers (36/40 dense, 32/40 top-k via `shared_indices`; rebuild the extension)
+
+20. `0020` Add Ergo-1.1T architecture (`ErgoConfig`/`ErgoModel`, `RopeStyle.GPTJ` 3:1
+    sliding/global attention, FP32 residual stream + `ErgoResidualGate`, `fp32_weight`
+    RMSNorm `eps=1e-12`, per-expert output RMSNorm with FP16 `relu2` overflow scaling,
+    NVMe `pread` `tok_embeddings` streaming, expert-range TP `85/85/86`, TP-split shared
+    experts)
+21. `0021` Prevent TP load VRAM fragmentation and unified-memory glibc RSS bloat
+22. `0022` ROCm: fused 5-launch RDNA Ergo MoE decode kernel (`exl3_rocm_ergo_moe_decode`,
+    `bsz <= 8` directly and `bsz <= 64` in 8-row chunks; `EXL3_ROCM_ERGO_MOE=0` opts out;
+    rebuild the extension) and cross-host expert-slice TP load (`-6.7 GiB` transient RAM/box,
+    cutting 3-box Ergo cold boot from ~222 s to ~71 s)
+23. `0023` DSpark: standalone `DSparkDraftModel` (`Amazon-FMR/Ergo-dspark`) TP-split drafter
+    with FP16 32K draft ring, chunked `update_kv` (`<=16` rows), automatic in-place
+    `suh`/`svh` rescaling + FP32 residual/RMSNorm for large-weight BF16-trained drafters,
+    and `BCAttn` `window_right` fix
+24. `0024` TP: multi-chunk `odl_ar3` latency path up to `EXL3_TP_ODL_AR3_CHUNK_MAX`
+    (default `256 KiB`) so `D=8192` DSpark draft (`128 KiB`) and verify (`bsz=5..8`)
+    all-reduces stay on the 1-hop OdinLink mesh instead of falling back to host-synced RCCL
 
 Apply with `git am` to preserve authorship and commit identity:
 

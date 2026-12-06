@@ -1,0 +1,70 @@
+From 7a499c751a98db8d96a51302436f63afcf3b6cc3 Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Sun, 6 Dec 2026 00:17:11 -0700
+Subject: [PATCH 24/24] TP: multi-chunk odl_ar3 latency path up to 256 KiB for
+ D=8192 decode/verify
+
+Split 64 KiB < wire_bytes <= EXL3_TP_ODL_AR3_CHUNK_MAX (default 256 KiB)
+all-reduces into 2..4 back-to-back stream-ordered odl3_enqueue calls on
+the same GPU stream instead of falling back to host-synced RCCL. Keeps
+all DSpark draft (8x8192 = 128 KiB) and Ergo verify (bsz=5..8) all-reduces
+on the 1-hop OdinLink mesh (~2x faster bsz=6 verify, ~6x faster warmup);
+leaves <=64 KiB (DS4.1 D=5120) on the unchanged single-call path.
+---
+ exllamav3/model/model_tp_odl.py | 26 ++++++++++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/exllamav3/model/model_tp_odl.py b/exllamav3/model/model_tp_odl.py
+index 5ec6de6f..6c31c319 100644
+--- a/exllamav3/model/model_tp_odl.py
++++ b/exllamav3/model/model_tp_odl.py
+@@ -109,6 +109,7 @@ class OdlAllReduceMesh:
+         self.world = world
+         self.fp32_wire = fp32_wire
+         self.max_wire = min(int(lib.odl3_max_bytes()), int(os.environ.get("EXL3_TP_ODL_AR3_MAX", str(64 * 1024))))
++        self.chunk_max_wire = max(self.max_wire, int(os.environ.get("EXL3_TP_ODL_AR3_CHUNK_MAX", str(256 * 1024))))
+         # big path (EXL3_TP_ODL_AR3_BIG=1): prefill-sized fp32 all-reduces as a mesh reduce-scatter +
+         # all-gather over every cable at once, stream-ordered; fp32 tensors only (bf16 wire)
+         self.big = bool(big) and not fp32_wire
+@@ -187,7 +188,7 @@ class OdlAllReduceMesh:
+                           for i in range(lib.odl3_num_devs()) if lib.odl3_peer_rank_of_dev(i) >= 0)
+         self = cls(lib, rank, world, fp32_wire, big = big)
+         print(f" -- odl_ar3: rank {rank} decode all-reduces over the OdinLink mesh ({peers}; "
+-              f"<= {self.max_wire} wire bytes)"
++              f"<= {self.max_wire} wire bytes, chunked <= {self.chunk_max_wire})"
+               + (f"; prefill all-reduces as mesh reduce-scatter + all-gather (<= {self.big_max} fp32 elements)"
+                  if self.big else ""), flush = True)
+         return self
+@@ -209,7 +210,28 @@ class OdlAllReduceMesh:
+         code, wire_elt = self._dtype(t)
+         if code is None:
+             return False
+-        if t.numel() * wire_elt > self.max_wire:
++        wire_bytes = t.numel() * wire_elt
++        if wire_bytes > self.max_wire:
++            if wire_bytes <= self.chunk_max_wire:
++                if self.lib.odl3_last_error():
++                    raise RuntimeError("odl_ar3: transport error latched by a previous all-reduce "
++                                       "(peer gone or link down); restart all ranks")
++                stream = torch.cuda.current_stream(t.device).cuda_stream
++                base_ptr = t.data_ptr()
++                elt_bytes = t.element_size()
++                chunk_elems = self.max_wire // wire_elt
++                total_elems = t.numel()
++                off = 0
++                while off < total_elems:
++                    n = min(chunk_elems, total_elems - off)
++                    ptr = base_ptr + off * elt_bytes
++                    rc = self.lib.odl3_enqueue(ctypes.c_void_p(stream), ctypes.c_void_p(ptr),
++                                               ctypes.c_void_p(ptr), n * elt_bytes, code)
++                    if rc != 0:
++                        raise RuntimeError(f"odl_ar3: chunked enqueue failed ({rc})")
++                    self.ops += 1
++                    off += n
++                return True
+             if not (self.big and code == _DT_FP32_BF16WIRE and t.numel() <= self.big_max):
+                 return False
+             if self.lib.odl3_last_error():
+-- 
+2.56.0
+

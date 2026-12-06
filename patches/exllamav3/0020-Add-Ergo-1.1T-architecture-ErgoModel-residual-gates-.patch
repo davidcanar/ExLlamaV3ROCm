@@ -1,0 +1,975 @@
+From d00fab8af1e08c11241ba214cfaefb68018ea3b9 Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Sat, 5 Dec 2026 19:18:16 -0700
+Subject: [PATCH 20/24] Add Ergo-1.1T architecture (ErgoModel, residual gates,
+ per-expert norm, RDNA MoE decode)
+
+---
+ exllamav3/architecture/architectures.py |   2 +
+ exllamav3/architecture/ergo.py          | 332 ++++++++++++++++++++++++
+ exllamav3/modules/block_sparse_mlp.py   | 133 +++++++++-
+ exllamav3/modules/embedding.py          |   4 +-
+ exllamav3/modules/linear.py             |  18 ++
+ exllamav3/modules/mlp.py                |  14 +-
+ exllamav3/modules/rmsnorm.py            |  18 +-
+ exllamav3/modules/transformer.py        |  70 ++++-
+ 8 files changed, 571 insertions(+), 20 deletions(-)
+ create mode 100644 exllamav3/architecture/ergo.py
+
+diff --git a/exllamav3/architecture/architectures.py b/exllamav3/architecture/architectures.py
+index e60d0537..babaf172 100644
+--- a/exllamav3/architecture/architectures.py
++++ b/exllamav3/architecture/architectures.py
+@@ -11,6 +11,7 @@ from .dflash import DFlashModel
+ from .dflash2 import DFlash2Model
+ from .dflash_laguna import DFlashLagunaModel
+ from .dots1 import Dots1Model
++from .ergo import ErgoModel
+ from .ernie4_5 import Ernie4_5Model
+ from .ernie4_5_moe import Ernie4_5MoEModel
+ from .exaone4 import Exaone4Model
+@@ -83,6 +84,7 @@ ARCHITECTURES = {
+         DFlash2Model,
+         DFlashLagunaModel,
+         Dots1Model,
++        ErgoModel,
+         Ernie4_5Model,
+         Ernie4_5MoEModel,
+         Exaone4Model,
+diff --git a/exllamav3/architecture/ergo.py b/exllamav3/architecture/ergo.py
+new file mode 100644
+index 00000000..8707be54
+--- /dev/null
++++ b/exllamav3/architecture/ergo.py
+@@ -0,0 +1,332 @@
++from __future__ import annotations
++from typing_extensions import override
++import torch
++from ..model.config import Config, no_default
++from ..model.model import Model
++from ..util.rope import RopeStyle
++from ..modules import (
++    RMSNorm, Embedding, TransformerBlock, Attention, SlidingAttention, SWAState,
++    MLP, BlockSparseMLP, Linear,
++)
++from ..modules.attn import prepare_for_attn
++from ..cache.recurrent_util import prepare_for_recurrence
++
++
++class ErgoConfig(Config):
++    arch_string = "ErgoForCausalLM"
++
++    def __init__(
++        self,
++        directory: str,
++        **kwargs,
++    ):
++        super().__init__(
++            directory,
++            {"text": ErgoModel},
++            **kwargs
++        )
++
++        self.hidden_size = self.read_cfg(int, "hidden_size", no_default)
++        self.num_hidden_layers = self.read_cfg(int, "num_hidden_layers", no_default)
++        self.tie_word_embeddings = self.read_cfg(bool, "tie_word_embeddings", False)
++
++        # Attention geometry: 3:1 sliding-window RoPE (GPTJ/interleaved) to global NoPE
++        self.num_q_heads = self.read_cfg(int, "num_attention_heads", no_default)
++        self.num_kv_heads = self.read_cfg(int, "num_key_value_heads", self.num_q_heads)
++        self.head_dim = self.read_cfg(int, "head_dim", None) or (self.hidden_size // self.num_q_heads)
++
++        self.global_attention_every_n_layers = self.read_cfg(int, "global_attention_every_n_layers", 4)
++        self.global_attention_scale = self.read_cfg(float, "global_attention_scale", None)
++        self.sliding_window = self.read_cfg(int, ["local_attention_window", "sliding_window"], 512)
++
++        self.layer_types = self.read_cfg(list, "layer_types", None)
++        if self.layer_types is None:
++            self.layer_types = [
++                "sliding_attention" if (i + 1) % self.global_attention_every_n_layers else "full_attention"
++                for i in range(self.num_hidden_layers)
++            ]
++        assert len(self.layer_types) == self.num_hidden_layers
++
++        # MLP / MoE geometry
++        self.num_dense_blocks = self.read_cfg(int, "num_dense_blocks", 1)
++        self.first_dense_intermediate_size = self.read_cfg(int, "first_dense_intermediate_size", 32768)
++        self.moe_intermediate_size = self.read_cfg(int, ["moe_intermediate_size", "intermediate_size"], 4096)
++        self.shared_intermediate_size = self.read_cfg(int, "shared_intermediate_size", 8192)
++        self.num_experts = self.read_cfg(int, "num_experts", 256)
++        self.num_experts_per_tok = self.read_cfg(int, "num_experts_per_tok", 8)
++        self.moe_routed_scaling_factor = self.read_cfg(float, "moe_routed_scaling_factor", 8.0 ** 0.5)
++
++        self.mlp_layer_types = self.read_cfg(list, "mlp_layer_types", None)
++        if self.mlp_layer_types is None:
++            self.mlp_layer_types = [
++                "dense" if i < self.num_dense_blocks else "sparse"
++                for i in range(self.num_hidden_layers)
++            ]
++        assert len(self.mlp_layer_types) == self.num_hidden_layers
++
++        # Norms (Ergo uses rms_norm_eps = 1e-12 in fp32)
++        self.rms_norm_eps = self.read_cfg(float, "rms_norm_eps", 1e-12)
++
++        # RoPE: interleaved pairs (GPTJ style), applied only on sliding-window layers; global layers are NoPE
++        self.rope_settings = self.read_rope_settings_default(
++            RopeStyle.GPTJ,
++            default_rope_theta = 1_000_000.0,
++        )
++
++        # Optional layer skips
++        self.skip_attention = set(self.read_cfg(list, "skip_attention", {}))
++        self.skip_mlp = set(self.read_cfg(list, "skip_mlp", {}))
++
++
++class ErgoModel(Model):
++    config_class = ErgoConfig
++
++    def __init__(
++        self,
++        config: ErgoConfig,
++        swa_full: bool = False,
++        **kwargs
++    ):
++        super().__init__(config, **kwargs)
++        self.swa_full = swa_full
++
++        stc = config.stc
++        # Detect Mia-AiLab / native Ergo layout (tok_embeddings, layers.*, output)
++        has_mia_layout = (
++            stc.has_tensor("tok_embeddings.weight")
++            or stc.has_tensor("tok_embeddings.trellis")
++            or stc.has_tensor("layers.0.attention_norm.weight")
++        )
++        assert has_mia_layout, "ErgoModel currently expects Ergo/Mia-AiLab key layout (tok_embeddings, layers.*, output)"
++
++        self.modules += [
++            Embedding(
++                config = config,
++                key = "tok_embeddings",
++                vocab_size = config.vocab_size,
++                hidden_size = config.hidden_size,
++                out_dtype = torch.float,
++            )
++        ]
++
++        self.first_block_idx = len(self.modules)
++
++        for idx in range(config.num_hidden_layers):
++            swa = (config.layer_types[idx] == "sliding_attention")
++            is_dense = (config.mlp_layer_types[idx] == "dense")
++            lp = f"layers.{idx}"
++
++            # Attention (q_norm / k_norm stay fp16 weights so ext.rope fuses cleanly on SWA layers)
++            if idx in config.skip_attention:
++                attn = None
++            else:
++                sm_scale = None
++                if not swa and config.global_attention_scale is not None:
++                    sm_scale = (config.head_dim ** -0.5) * config.global_attention_scale
++
++                attn_kwargs = dict(
++                    config = config,
++                    key = f"{lp}.attention",
++                    layer_idx = idx,
++                    hidden_size = config.hidden_size,
++                    head_dim = config.head_dim,
++                    num_q_heads = config.num_q_heads,
++                    num_kv_heads = config.num_kv_heads,
++                    rope_settings = config.rope_settings if swa else None,
++                    sm_scale = sm_scale,
++                    key_q = "q_proj",
++                    key_k = "k_proj",
++                    key_v = "v_proj",
++                    key_o = "wo",
++                    q_norm = RMSNorm(
++                        config = config,
++                        key = f"{lp}.attention.q_norm",
++                        rms_norm_eps = config.rms_norm_eps,
++                        fp32_weight = False,
++                    ),
++                    k_norm = RMSNorm(
++                        config = config,
++                        key = f"{lp}.attention.k_norm",
++                        rms_norm_eps = config.rms_norm_eps,
++                        fp32_weight = False,
++                    ),
++                    qmap = "block.attn",
++                    out_dtype = torch.float,
++                    select_hq_bits = 2,
++                )
++                # HF create_sliding_window_causal_mask keeps sliding_window keys incl. query;
++                # ExLlamaV3 SlidingAttention keeps window + 1 keys incl. query -> pass sliding_window - 1
++                if swa and not swa_full:
++                    attn = SlidingAttention(
++                        sliding_window = config.sliding_window - 1,
++                        **attn_kwargs,
++                    )
++                else:
++                    attn = Attention(
++                        sliding_window = config.sliding_window - 1 if swa else -1,
++                        **attn_kwargs,
++                    )
++
++            # MLP / MoE
++            if idx in config.skip_mlp:
++                mlp = None
++            elif is_dense:
++                mlp = MLP(
++                    config = config,
++                    key = f"{lp}.feed_forward",
++                    hidden_size = config.hidden_size,
++                    intermediate_size = config.first_dense_intermediate_size,
++                    key_up = "up",
++                    key_down = "down",
++                    activation_fn = "relu2",
++                    interm_dtype = torch.half,
++                    out_dtype = torch.float,
++                    qmap = "block.mlp",
++                    select_hq_bits = 1,
++                )
++            else:
++                exp_prefix = (
++                    f"model.{lp}.mlp"
++                    if stc.has_tensor(f"model.{lp}.mlp.experts.0.up_proj.trellis")
++                    else f"{lp}.feed_forward"
++                )
++                shared_experts = MLP(
++                    config = config,
++                    key = f"{lp}.feed_forward.shared",
++                    key_weights_prefix = f"{lp}.feed_forward",
++                    hidden_size = config.hidden_size,
++                    intermediate_size = config.shared_intermediate_size,
++                    key_up = "shared_up_proj",
++                    key_down = "shared_down_proj",
++                    activation_fn = "relu2",
++                    interm_dtype = torch.half,
++                    out_dtype = torch.float,
++                    qmap = "block.mlp.shared",
++                    select_hq_bits = 1,
++                )
++                shared_post_norm = RMSNorm(
++                    config = config,
++                    key = f"{lp}.feed_forward.shared_expert_output_norm.scale",
++                    tensor_weight_suffix = False,
++                    rms_norm_eps = config.rms_norm_eps,
++                    fp32_weight = True,
++                    out_dtype = torch.float,
++                )
++                mlp = BlockSparseMLP(
++                    config = config,
++                    key = f"{lp}.feed_forward",
++                    key_experts_prefix = exp_prefix,
++                    hidden_size = config.hidden_size,
++                    intermediate_size = config.moe_intermediate_size,
++                    num_experts = config.num_experts,
++                    num_experts_per_tok = config.num_experts_per_tok,
++                    key_up = "experts.{expert_idx}.up_proj",
++                    key_gate = None,
++                    key_down = "experts.{expert_idx}.down_proj",
++                    key_routing_gate = "gate_kernel",
++                    routing_gate_transposed_load = False,
++                    key_e_score_bias = "router_bias",
++                    key_expert_output_norm = "expert_output_norm.scale",
++                    expert_output_norm_eps = config.rms_norm_eps,
++                    activation_fn = "relu2",
++                    interm_dtype = torch.half,
++                    out_dtype = torch.float,
++                    router_type = "dots",
++                    routed_scaling_factor = config.moe_routed_scaling_factor,
++                    shared_experts = shared_experts,
++                    shared_experts_post_norm = shared_post_norm,
++                    qmap = "block.mlp",
++                )
++
++            self.modules += [
++                TransformerBlock(
++                    config = config,
++                    key = lp,
++                    layer_idx = idx,
++                    attn_norm = RMSNorm(
++                        config = config,
++                        key = f"{lp}.attention_norm",
++                        rms_norm_eps = config.rms_norm_eps,
++                        fp32_weight = True,
++                    ) if attn else None,
++                    attn = attn,
++                    attn_post_norm = RMSNorm(
++                        config = config,
++                        key = f"{lp}.post_attention_norm",
++                        rms_norm_eps = config.rms_norm_eps,
++                        fp32_weight = True,
++                        out_dtype = torch.float,
++                    ) if attn else None,
++                    key_attn_resid_gate = "post_attention_residual.scale" if attn else None,
++                    mlp_norm = RMSNorm(
++                        config = config,
++                        key = f"{lp}.ffn_norm",
++                        rms_norm_eps = config.rms_norm_eps,
++                        fp32_weight = True,
++                    ) if mlp else None,
++                    mlp = mlp,
++                    mlp_post_norm = RMSNorm(
++                        config = config,
++                        key = f"{lp}.post_ffn_norm",
++                        rms_norm_eps = config.rms_norm_eps,
++                        fp32_weight = True,
++                        out_dtype = torch.float,
++                    ) if mlp else None,
++                    key_mlp_resid_gate = "post_ffn_residual.scale" if mlp else None,
++                    out_dtype = torch.float,
++                )
++            ]
++
++        self.last_kv_module_idx = len(self.modules) - 1
++
++        self.modules += [
++            RMSNorm(
++                config = config,
++                key = "norm",
++                rms_norm_eps = config.rms_norm_eps,
++                fp32_weight = True,
++                out_dtype = torch.half,
++            ),
++            Linear(
++                config = config,
++                key = "output",
++                qbits_key = "head_bits",
++                in_features = config.hidden_size,
++                out_features = config.vocab_size,
++                qmap = "block",
++                caps = {"logits_output": True},
++            ),
++        ]
++
++        self.logit_layer_idx = len(self.modules) - 1
++        self.calibration_all_experts = True
++
++        self.caps.update({
++            "supports_tp": True,
++        })
++
++        self.recurrent_state_cls = None
++        if not self.swa_full:
++            self.caps.update({
++                "recurrent_states": True,
++                "default_recurrent_checkpoint_interval": 2048,
++            })
++            self.recurrent_state_cls = SWAState
++
++
++    @override
++    def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
++        if not self.swa_full:
++            prepare_for_recurrence(input_ids, params, self)
++        input_ids = prepare_for_attn(input_ids, params)
++        return input_ids
++
++
++    @override
++    def default_chat_prompt(self, prompt: str, system_prompt: str = None) -> str:
++        p = ""
++        if system_prompt:
++            p += f"System<ctrl0>{system_prompt}<ctrl100>\n"
++        p += f"User<ctrl0>{prompt}<ctrl100>\n"
++        p += "Assistant<ctrl0>"
++        return p
+diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
+index 7723e6ec..504f67d7 100644
+--- a/exllamav3/modules/block_sparse_mlp.py
++++ b/exllamav3/modules/block_sparse_mlp.py
+@@ -179,6 +179,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         key_e_score_bias_vl: str | None = None,
+         key_tid2eid: str | None = None,
+         key_per_expert_scale: str | None = None,
++        key_experts_prefix: str | None = None,
++        key_expert_output_norm: str | None = None,
++        expert_output_norm_eps: float = 1e-12,
++        routing_gate_transposed_load: bool = True,
+         qmap: str | None = None,
+         out_dtype: torch.dtype = None,
+         activation_fn: str = "silu",
+@@ -265,6 +269,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 qmap = None,
+                 out_dtype = torch.half,
+                 pad_to = 1,
++                transposed_load = routing_gate_transposed_load,
+             )
+             self.register_submodule(self.routing_gate)
+         else:
+@@ -359,9 +364,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                     None
+                 )
+ 
++                exp_prefix = key_experts_prefix or key
+                 gate = None if not self.gated else Linear(
+                     config = config,
+-                    key = f"{key}.{key_gate}".replace("{expert_idx}", str(idx)),
++                    key = f"{exp_prefix}.{key_gate}".replace("{expert_idx}", str(idx)),
+                     fkey = fkey_gate,
+                     fidx = idx,
+                     frange = (0, intermediate_size) if key_gate_up_split else None,
+@@ -379,7 +385,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 )
+                 up = Linear(
+                     config = config,
+-                    key = f"{key}.{key_up}".replace("{expert_idx}", str(idx)),
++                    key = f"{exp_prefix}.{key_up}".replace("{expert_idx}", str(idx)),
+                     fkey = fkey_up,
+                     fidx = idx,
+                     frange = (intermediate_size, intermediate_size * 2) if key_gate_up_split else None,
+@@ -398,7 +404,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 )
+                 down = Linear(
+                     config = config,
+-                    key = f"{key}.{key_down}".replace("{expert_idx}", str(idx)),
++                    key = f"{exp_prefix}.{key_down}".replace("{expert_idx}", str(idx)),
+                     fkey = fkey_down,
+                     fidx = idx,
+                     in_features = intermediate_size,
+@@ -478,6 +484,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         self.tid2eid_key = key_tid2eid
+         self.per_expert_scale = None
+         self.per_expert_scale_key = key_per_expert_scale
++        self.expert_output_norm = None
++        self.expert_output_norm_key = key_expert_output_norm
++        self.expert_output_norm_eps = expert_output_norm_eps
+ 
+         self.shared_experts = shared_experts
+         if shared_experts is not None:
+@@ -787,7 +796,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             # N = 128 kernel instances) exist for the mul1 codebook; with them the fused tier's
+             # row capacity rises to FUSED_ROWS_WIDE. Dims that are multiples of 256 keep the
+             # N = 256 instance for the <= 16-row launch only (it is the faster 16-row tiling)
+-            if self.support_fused:
++            if self.support_fused and self.expert_output_norm is None:
+                 self.mtile_ok = MTILE and bool(self.multi_up.mul1)
+                 self.fused_rows = FUSED_ROWS_WIDE if self.mtile_ok else TEMP_ROWS_FUSED
+                 R = self.fused_rows
+@@ -890,6 +899,15 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 optional = True,
+                 allow_bf16 = True,
+             )
++        if self.expert_output_norm_key:
++            eon = self.config.stc.get_tensor(
++                f"{self.key}.{self.expert_output_norm_key}",
++                self.device,
++                float2half = False,
++                allow_bf16 = True,
++                no_defer = True,
++            )
++            self.expert_output_norm = eon.float().contiguous()
+         if device is not None and torch.device(device).type == "cuda":
+             self.cpu_post_load()
+             self.load_local(**kwargs)
+@@ -904,6 +922,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             return None
+         if self.batch_recon is None:
+             ok = (
++                self.expert_output_norm is None and
+                 BATCH_RECON and self.bc is not None and self.support_quant_paths and
+                 self.interm_dtype in (torch.half, None, torch.float) and self.multi_up is not None and
+                 self.multi_up.in_features == y.shape[1] and
+@@ -1061,6 +1080,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         self.e_score_bias_vl = None
+         self.tid2eid = None
+         self.per_expert_scale = None
++        self.expert_output_norm = None
+         self.bcast_sel_bsz1 = None
+         self.bcast_weights_bsz1 = None
+         super().unload()
+@@ -1091,7 +1111,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         # f_threshold-1 instead of MAX_BSZN). Expert-range shards (CPU split, TP) are masked
+         # inside the kernel (out-of-range picks contribute exact zeros). Shared experts run
+         # through BC_GatedMLP's own multi-row graph ahead of the kernel (see mlp.py)
+-        bszn_eligible = self.bc is not None and bsz <= MAX_BSZN
++        bszn_eligible = self.bc is not None and bsz <= MAX_BSZN and self.expert_output_norm is None
+ 
+         # Routing
+         if self.router_pre_norm:
+@@ -1165,6 +1185,78 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         elif self.intermediate_size == 0 or self.num_local_experts == 0:
+             final_hidden_states = torch.zeros(eshape, dtype = torch.float, device = y.device)
+ 
++        # Fast decode path for gateless relu2 experts with per-expert output RMSNorm (Ergo):
++        # uses native RDNA multi-matrix GEMV (unreduced per-slot outputs, negative-index skip)
++        elif (
++            self.expert_output_norm is not None
++            and bsz <= MAX_BSZN
++            and self.bc is not None
++            and self.is_quantized
++            and self.support_quant_paths
++            and not self.gated
++            and self.activation_fn == "relu2"
++        ):
++            top_k = self.num_experts_per_tok
++            S = bsz * top_k
++            H = self.expert_size
++            Hi = self.ups[0].in_features
++            Ho = self.downs[0].out_features
++            r_first = self.routing_first or 0
++            local_e = selected_experts - r_first
++            active_flat = ((local_e >= 0) & (local_e < self.num_local_experts)).reshape(S)
++            masked_idx = torch.where(active_flat, local_e.reshape(S), -1).view(1, S)
++
++            y_in = y if H == Hi else F.pad(y, (0, Hi - H))
++            A_up = y_in.view(1, 1, Hi) if bsz == 1 else y_in.repeat_interleave(top_k, dim = 0).view(S, 1, Hi)
++            up_out = self.experts_cfg.interm_u[:S]
++            ext.exl3_mgemm(
++                A_up,
++                self.multi_up.ptrs_trellis,
++                up_out,
++                self.multi_up.ptrs_suh,
++                self.experts_cfg.yh[:S],
++                self.multi_up.ptrs_svh,
++                masked_idx,
++                None,
++                self.multi_up.K,
++                -1,
++                self.multi_up.mcg,
++                self.multi_up.mul1,
++                -1,
++                -1,
++                0,
++                1,
++            )
++            up_clean = torch.where(active_flat.view(S, 1, 1), up_out, 0.0)
++            act32 = F.relu(up_clean).float().square()
++            row_scale = (act32.amax(dim = -1, keepdim = True) / 4096.0).clamp(min = 1.0)
++            act = (act32 / row_scale).to(torch.half)
++            dn_out = self.experts_cfg.out_d[:S]
++            ext.exl3_mgemm(
++                act,
++                self.multi_down.ptrs_trellis,
++                dn_out,
++                self.multi_down.ptrs_suh,
++                self.experts_cfg.interm_g[:S],
++                self.multi_down.ptrs_svh,
++                masked_idx,
++                None,
++                self.multi_down.K,
++                -1,
++                self.multi_down.mcg,
++                self.multi_down.mul1,
++                -1,
++                -1,
++                0,
++                1,
++            )
++            dn_flat = dn_out.view(S, Ho)[:, :H] * row_scale.view(S, 1)
++            dn_clean = torch.where(active_flat.unsqueeze(1), dn_flat, 0.0)
++            local_e_clamped = local_e.reshape(S).clamp(0, self.num_local_experts - 1)
++            normed = F.rms_norm(dn_clean, (H,), eps = self.expert_output_norm_eps) * self.expert_output_norm[local_e_clamped]
++            w_flat = torch.where(active_flat, routing_weights.reshape(S).float(), 0.0).unsqueeze(1)
++            final_hidden_states = (normed.to(torch.half).float() * w_flat).view(bsz, top_k, H).sum(dim = 1).reshape(eshape)
++
+         # Torch/C++/fused path
+         elif (
+             (bsz >= self.f_threshold and not bszn_eligible) or not self.is_quantized or
+@@ -1379,7 +1471,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+ 
+                     current_state = y.index_select(0, top_x)
+ 
+-                    if self.bc is not None and self.support_quant_paths:
++                    if self.expert_output_norm is not None:
++                        u = self.ups[expert_idx].forward(current_state, params)
++                        a32 = F.relu(u).float().square()
++                        row_scale = (a32.amax(dim = -1, keepdim = True) / 4096.0).clamp(min = 1.0)
++                        a16 = (a32 / row_scale).to(torch.half)
++                        current_state = self.downs[expert_idx].forward(a16, params).float() * row_scale
++                    elif self.bc is not None and self.support_quant_paths:
+                         # Graph path
+                         if count <= TEMP_ROWS_GRAPH:
+                             self.bc.run_single_expert(current_state, expert_idx)
+@@ -1436,6 +1534,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+ 
+                         current_state = mlp(expert_idx, current_state)
+ 
++                    if self.expert_output_norm is not None:
++                        current_state = (
++                            F.rms_norm(current_state.float(), (self.expert_size,), eps = self.expert_output_norm_eps)
++                            * self.expert_output_norm[expert_idx]
++                        ).to(torch.half).float()
+                     current_state.mul_(w)
+                     final_hidden_states.index_add_(0, top_x, current_state)
+                     start = end
+@@ -1534,6 +1637,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             t[f"{self.key}.{self.tid2eid_key}"] = self.tid2eid.contiguous()
+         if self.per_expert_scale is not None:
+             t[f"{self.key}.{self.per_expert_scale_key}"] = self.per_expert_scale.contiguous()
++        if self.expert_output_norm is not None:
++            t[f"{self.key}.{self.expert_output_norm_key}"] = self.expert_output_norm.contiguous()
+         return t
+ 
+ 
+@@ -1592,6 +1697,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         for g in self.gates: storage += g.storage_size()
+         for u in self.ups: storage += u.storage_size()
+         for d in self.downs: storage += d.storage_size()
++        if self.expert_output_norm_key is not None:
++            storage += self.num_experts * self.expert_size * 4
+         # The latent projections are replicated on every rank, and so is the routing gate (with
+         # its transposed and int8 copies, see block_sparse_mlp_routing._gate_t)
+         storage_d = 3 * self.routing_gate.storage_size()
+@@ -1604,7 +1711,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             self.ups[0].recons_size(),
+             self.downs[0].recons_size()
+         )
+-        use_tp_split = options.get("moe_tensor_split", False)
++        use_tp_split = False if self.expert_output_norm_key is not None else options.get("moe_tensor_split", False)
+         tpa = MoETPAllocation(
+             module = self,
+             tensor_split = use_tp_split,
+@@ -1660,6 +1767,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 "alt_residual_channel": self.alt_residual_channel,
+                 "key_tid2eid": self.tid2eid_key,
+                 "key_e_score_bias_vl": self.e_score_bias_vl_key,
++                "key_expert_output_norm": self.expert_output_norm_key,
++                "expert_output_norm_eps": self.expert_output_norm_eps,
+             },
+             # Hash-MoE bootstrap layers (DeepSeek-V4): frozen token->experts table, needed
+             # wherever routing runs (the output device, like the routing gate)
+@@ -1671,6 +1780,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             "e_score_correction_bias": producer.send(self.e_score_correction_bias),
+             "e_score_bias_vl": producer.send(self.e_score_bias_vl) if self.e_score_bias_vl is not None else None,
+             "per_expert_scale": producer.send(self.per_expert_scale),
++            "expert_output_norm": producer.send(self.expert_output_norm) if self.expert_output_norm is not None else None,
+             "gates": [_export(self.gates[i]) for i in range(self.num_experts)] if self.gated else None,
+             "ups": [_export(self.ups[i]) for i in range(self.num_experts)],
+             "downs": [_export(self.downs[i]) for i in range(self.num_experts)],
+@@ -1780,6 +1890,15 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         if exported.get("e_score_bias_vl") is not None:
+             module.e_score_bias_vl = consumer.recv(exported["e_score_bias_vl"], cuda = True)
+         module.per_expert_scale = consumer.recv(exported["per_expert_scale"], cuda = True)
++        if exported.get("expert_output_norm") is not None:
++            assert unit == "experts", "BlockSparseMLP: expert_output_norm requires expert-range TP split"
++            module.expert_output_norm = consumer.recv(
++                exported["expert_output_norm"],
++                cuda = True,
++                slice_dim = 0,
++                first = first,
++                last = last,
++            )
+         if exported.get("tid2eid") is not None and (replicate or device == output_device):
+             module.tid2eid = consumer.recv(exported["tid2eid"], cuda = True)
+         if unit == "channels" or num_local_experts > 0:
+diff --git a/exllamav3/modules/embedding.py b/exllamav3/modules/embedding.py
+index c753e675..6a530a66 100644
+--- a/exllamav3/modules/embedding.py
++++ b/exllamav3/modules/embedding.py
+@@ -46,7 +46,7 @@ class TableEmbedding:
+ 
+     def decode(self, rows: torch.Tensor, pin, U: int) -> torch.Tensor:
+         if self.signs is None:
+-            return rows if rows.dtype == torch.bfloat16 else rows.half()
++            return rows if rows.dtype in (torch.bfloat16, torch.float32) else rows.half()
+         rings = rows.view(U * self.groups, -1)
+         if rows.is_cuda:
+             out = torch.empty((U * self.groups, GROUP_DIM), dtype = torch.half, device = rows.device)
+@@ -123,7 +123,7 @@ class Embedding(Module):
+         if table is not None:
+             self.embedding = TableEmbedding(table, self.hidden_size, device, signs)
+             return
+-        weight = stc.get_tensor(self.key + ".weight", self.device, float2half = True, allow_bf16 = True)
++        weight = stc.get_tensor(self.key + ".weight", self.device, float2half = (self.out_dtype != torch.float), allow_bf16 = True)
+         self._numel = weight.numel()
+         # Built around the loaded weight: constructing on the meta device and swapping the weight in
+         # runs the default initializer there, and the first meta-device op in a process imports
+diff --git a/exllamav3/modules/linear.py b/exllamav3/modules/linear.py
+index 77ec49de..a9a18a2d 100644
+--- a/exllamav3/modules/linear.py
++++ b/exllamav3/modules/linear.py
+@@ -195,6 +195,24 @@ class Linear(Module):
+ 
+     def load_fp16(self, key: str | list[str]) -> bool:
+ 
++        if isinstance(key, str) and not self.transposed_load and not self.config.stc.has_tensor_group(key, ["weight"]) and self.config.stc.has_tensor(key):
++            dev = "cpu" if self.is_sliced else self.device
++            pad2 = (self.in_features, self.out_features) if not self.is_sliced else None
++            weight = self.config.stc.get_tensor(key, dev, float2half = True, transpose = False, pad_to = pad2)
++            if self.weight_scale != 1.0:
++                weight = (weight.float() * self.weight_scale).to(weight.dtype)
++            self.inner = LinearFP16(
++                self.in_features, self.out_features, weight, None,
++                self.full_in_features, self.full_out_features,
++                self.first_in_feature, self.first_out_feature,
++                self.out_dtype, key = self.key
++            )
++            if self.is_sliced:
++                self.inner.swap_device = self.device
++                self.inner.unswap_cpu()
++            self.quant_type = "fp16"
++            return True
++
+         if self.config.stc.has_tensor_group(key, ["weight"]):
+ 
+             self.used_alt_key = key == self.alt_key
+diff --git a/exllamav3/modules/mlp.py b/exllamav3/modules/mlp.py
+index 867f3a55..81b5b612 100644
+--- a/exllamav3/modules/mlp.py
++++ b/exllamav3/modules/mlp.py
+@@ -144,6 +144,7 @@ class MLP(Module):
+         out_size: int | None = None,
+         key_up: str | None = None,
+         key_down: str | None = None,
++        key_weights_prefix: str | None = None,
+         key_alpha_p: str | None = None,
+         key_alpha_n: str | None = None,
+         alpha_p: float | None = None,
+@@ -197,14 +198,15 @@ class MLP(Module):
+             for idx, sp in enumerate(interm_split):
+                 b = a + sp
+ 
++                w_prefix = key_weights_prefix or key
+                 if self.num_slices > 1:
+-                    s_key_u = f"{key}.{key_up}.slice.{idx}"
+-                    s_key_d = f"{key}.{key_down}.slice.{idx}"
+-                    a_key_u = f"{key}.{key_up}"
+-                    a_key_d = f"{key}.{key_down}"
++                    s_key_u = f"{w_prefix}.{key_up}.slice.{idx}"
++                    s_key_d = f"{w_prefix}.{key_down}.slice.{idx}"
++                    a_key_u = f"{w_prefix}.{key_up}"
++                    a_key_d = f"{w_prefix}.{key_down}"
+                 else:
+-                    s_key_u = f"{key}.{key_up}"
+-                    s_key_d = f"{key}.{key_down}"
++                    s_key_u = f"{w_prefix}.{key_up}"
++                    s_key_d = f"{w_prefix}.{key_down}"
+                     a_key_u = None
+                     a_key_d = None
+ 
+diff --git a/exllamav3/modules/rmsnorm.py b/exllamav3/modules/rmsnorm.py
+index e867bc47..9f29f16c 100644
+--- a/exllamav3/modules/rmsnorm.py
++++ b/exllamav3/modules/rmsnorm.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ from typing_extensions import override
+ import torch
++import torch.nn.functional as F
+ from torch import nn
+ from ..model.config import Config
+ from . import Module
+@@ -21,7 +22,8 @@ class RMSNorm(Module):
+         constant_scale: float = 1.0,
+         span_heads: bool = False,
+         unweighted: bool = False,
+-        groups: int = 1
++        groups: int = 1,
++        fp32_weight: bool = False,
+     ):
+         super().__init__(config, key, None)
+         assert qmap is None, "No quant scheme for RMSNorm"
+@@ -39,6 +41,7 @@ class RMSNorm(Module):
+         # (numel / groups) channels, selected per input row by (row % groups); the rms itself is
+         # per row as always. Input (..., groups, dim) flattens to rows cycling the groups
+         self.groups = groups
++        self.fp32_weight = fp32_weight
+         assert groups == 1 or not span_heads
+ 
+         self.tensor_key = f"{self.key}.weight" if tensor_weight_suffix else f"{self.key}"
+@@ -51,7 +54,9 @@ class RMSNorm(Module):
+     def load(self, device: torch.device, **kwargs):
+         self.device = device
+         if not self.unweighted:
+-            weight = self.config.stc.get_tensor(self.tensor_key, self.device, float2half = True, allow_bf16 = True)
++            weight = self.config.stc.get_tensor(self.tensor_key, self.device, float2half = not self.fp32_weight, allow_bf16 = True)
++            if self.fp32_weight:
++                weight = weight.float()
+             self._numel = weight.numel()
+             self.weight = nn.Parameter(weight, requires_grad = False)
+         else:
+@@ -95,6 +100,7 @@ class RMSNorm(Module):
+         (fused x += y; norm(x))
+         """
+         return (
++            not self.fp32_weight and
+             not self.span_heads and self.groups == 1 and
+             x.dtype in (torch.half, torch.float) and
+             y.dtype in (torch.half, torch.float) and
+@@ -113,6 +119,13 @@ class RMSNorm(Module):
+     ) -> torch.Tensor:
+         dtype = out_dtype or self.out_dtype
+ 
++        if self.fp32_weight:
++            assert residual is None and residual_in is None, 'fp32_weight RMSNorm does not support fused residual'
++            y = F.rms_norm(x.float(), self.weight.shape, self.weight.float(), self.rms_norm_eps)
++            if dtype is not None and y.dtype != dtype:
++                y = y.to(dtype)
++            return y
++
+         # Fused pre-norm residual: residual_in += x (in place), y = norm(residual_in)
+         if residual_in is not None:
+             x_2d = x.view(-1, x.shape[-1])
+@@ -200,6 +213,7 @@ class RMSNorm(Module):
+                 "constant_scale": self.constant_scale,
+                 "unweighted": self.unweighted,
+                 "groups": self.groups,
++                "fp32_weight": self.fp32_weight,
+             },
+             "weight": producer.send(self.weight),
+             "device": self.device,
+diff --git a/exllamav3/modules/transformer.py b/exllamav3/modules/transformer.py
+index 5fc2917b..ce620c98 100644
+--- a/exllamav3/modules/transformer.py
++++ b/exllamav3/modules/transformer.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ from typing_extensions import override
+ import torch
++import torch.nn.functional as F
+ from ..util.tensor import to2
+ from ..model.config import Config
+ from . import Module, RMSNorm, LayerNorm, Attention, GatedDeltaNet, GatedMLP, MLP, BlockSparseMLP, Linear
+@@ -26,6 +27,8 @@ class TransformerBlock(Module):
+         key_layer_scalar: str | None = None,
+         key_attn_resid_scalar: str | None = None,
+         key_mlp_resid_scalar: str | None = None,
++        key_attn_resid_gate: str | None = None,
++        key_mlp_resid_gate: str | None = None,
+         qmap: str | None = None,
+         qbits_key: str = "bits",
+         out_dtype: torch.dtype = None
+@@ -47,10 +50,16 @@ class TransformerBlock(Module):
+         self.key_layer_scalar = key_layer_scalar
+         self.key_attn_resid_scalar = key_attn_resid_scalar
+         self.key_mlp_resid_scalar = key_mlp_resid_scalar
++        self.key_attn_resid_gate = key_attn_resid_gate
++        self.key_mlp_resid_gate = key_mlp_resid_gate
+         self.layer_scalar_t = None
+         self.layer_scalar_f = None
+         self.attn_resid_scalar = None
+         self.mlp_resid_scalar = None
++        self.attn_resid_gate_a = None
++        self.attn_resid_gate_b = None
++        self.mlp_resid_gate_a = None
++        self.mlp_resid_gate_b = None
+ 
+         # Hyperconnection sites (mHC): the block's residual is (bsz, seq, hc_mult, hidden)
+         # fp32 streams, mixed at each sublayer site instead of the plain residual add
+@@ -60,6 +69,7 @@ class TransformerBlock(Module):
+             assert all(v is None for v in (
+                 attn_post_norm, mlp_post_norm,
+                 key_layer_scalar, key_attn_resid_scalar, key_mlp_resid_scalar,
++                key_attn_resid_gate, key_mlp_resid_gate,
+             )), \
+                 "hyperconnections cannot combine with residual scalars/post-norms"
+ 
+@@ -109,12 +119,40 @@ class TransformerBlock(Module):
+                 allow_bf16 = True,
+                 no_defer = True,
+             )
++        if self.key_attn_resid_gate:
++            w = self.config.stc.get_tensor(
++                self.key + "." + self.key_attn_resid_gate,
++                device,
++                float2half = False,
++                allow_bf16 = True,
++                no_defer = True,
++            ).float()
++            a = w.sigmoid()
++            b = torch.sqrt(1.0 + a) * torch.exp(-0.5 * F.softplus(w))
++            self.attn_resid_gate_a = a.contiguous()
++            self.attn_resid_gate_b = b.contiguous()
++        if self.key_mlp_resid_gate:
++            w = self.config.stc.get_tensor(
++                self.key + "." + self.key_mlp_resid_gate,
++                device,
++                float2half = False,
++                allow_bf16 = True,
++                no_defer = True,
++            ).float()
++            a = w.sigmoid()
++            b = torch.sqrt(1.0 + a) * torch.exp(-0.5 * F.softplus(w))
++            self.mlp_resid_gate_a = a.contiguous()
++            self.mlp_resid_gate_b = b.contiguous()
+ 
+     def unload(self):
+         super().unload()
+         self.layer_scalar_t = None
+         self.attn_resid_scalar = None
+         self.mlp_resid_scalar = None
++        self.attn_resid_gate_a = None
++        self.attn_resid_gate_b = None
++        self.mlp_resid_gate_a = None
++        self.mlp_resid_gate_b = None
+ 
+     def get_tensors(self):
+         t = {}
+@@ -131,7 +169,9 @@ class TransformerBlock(Module):
+             super().weights_numel() +
+             (1 if self.key_layer_scalar is not None else 0) +
+             (self.attn_resid_scalar.numel() if self.attn_resid_scalar is not None else 0) +
+-            (self.mlp_resid_scalar.numel() if self.mlp_resid_scalar is not None else 0)
++            (self.mlp_resid_scalar.numel() if self.mlp_resid_scalar is not None else 0) +
++            (self.attn_resid_gate_a.numel() if self.attn_resid_gate_a is not None else 0) +
++            (self.mlp_resid_gate_a.numel() if self.mlp_resid_gate_a is not None else 0)
+         )
+ 
+     @override
+@@ -180,7 +220,13 @@ class TransformerBlock(Module):
+             _t = _pr.start("attn_hc_out") if _pr else None
+             if self.attn_resid_scalar is not None:
+                 y *= self.attn_resid_scalar
+-            if self.attn_hc:
++            if self.attn_resid_gate_a is not None:
++                if self.attn_post_norm:
++                    y = self.attn_post_norm.forward(y.float(), params, out_dtype = torch.float)
++                else:
++                    y = y.float()
++                x = self.attn_resid_gate_a * y + self.attn_resid_gate_b * x.float()
++            elif self.attn_hc:
+                 x = self.attn_hc.apply_(x, y, hc_post, hc_comb, params)
+             elif self.attn_post_norm:
+                 self.attn_post_norm.forward(y, params, residual = x)
+@@ -217,7 +263,13 @@ class TransformerBlock(Module):
+             _t = _pr.start("mlp_hc_out") if _pr else None
+             if self.mlp_resid_scalar is not None:
+                 y *= self.mlp_resid_scalar
+-            if self.mlp_hc:
++            if self.mlp_resid_gate_a is not None:
++                if self.mlp_post_norm:
++                    y = self.mlp_post_norm.forward(y.float(), params, out_dtype = torch.float)
++                else:
++                    y = y.float()
++                x = self.mlp_resid_gate_a * y + self.mlp_resid_gate_b * x.float()
++            elif self.mlp_hc:
+                 x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params)
+             elif self.mlp_post_norm:
+                 self.mlp_post_norm.forward(y, params, residual = x)
+@@ -271,6 +323,8 @@ class TransformerBlock(Module):
+                 "key_layer_scalar": self.key_layer_scalar,
+                 "key_attn_resid_scalar": self.key_attn_resid_scalar,
+                 "key_mlp_resid_scalar": self.key_mlp_resid_scalar,
++                "key_attn_resid_gate": self.key_attn_resid_gate,
++                "key_mlp_resid_gate": self.key_mlp_resid_gate,
+             },
+             **{name: _export(getattr(self, name, None)) for name in (
+                 "attn_hc",
+@@ -286,6 +340,10 @@ class TransformerBlock(Module):
+             "layer_scalar_f": self.layer_scalar_f,
+             "attn_resid_scalar": producer.send(self.attn_resid_scalar),
+             "mlp_resid_scalar": producer.send(self.mlp_resid_scalar),
++            "attn_resid_gate_a": producer.send(self.attn_resid_gate_a),
++            "attn_resid_gate_b": producer.send(self.attn_resid_gate_b),
++            "mlp_resid_gate_a": producer.send(self.mlp_resid_gate_a),
++            "mlp_resid_gate_b": producer.send(self.mlp_resid_gate_b),
+             "device": self.device,
+         }
+ 
+@@ -316,6 +374,12 @@ class TransformerBlock(Module):
+         module.layer_scalar_f = exported.get("layer_scalar_f")
+         module.attn_resid_scalar = consumer.recv(exported.get("attn_resid_scalar"), cuda = True)
+         module.mlp_resid_scalar = consumer.recv(exported.get("mlp_resid_scalar"), cuda = True)
++        if exported.get("attn_resid_gate_a") is not None:
++            module.attn_resid_gate_a = consumer.recv(exported["attn_resid_gate_a"], cuda = True)
++            module.attn_resid_gate_b = consumer.recv(exported["attn_resid_gate_b"], cuda = True)
++        if exported.get("mlp_resid_gate_a") is not None:
++            module.mlp_resid_gate_a = consumer.recv(exported["mlp_resid_gate_a"], cuda = True)
++            module.mlp_resid_gate_b = consumer.recv(exported["mlp_resid_gate_b"], cuda = True)
+         module.device = device
+         return module
+ 
+-- 
+2.56.0
+

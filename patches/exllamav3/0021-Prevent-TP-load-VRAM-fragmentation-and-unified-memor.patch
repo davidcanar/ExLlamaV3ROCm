@@ -1,0 +1,48 @@
+From 78078a2ad0a9de4c8e58aa0dfc4bc132338aa98f Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Sat, 5 Dec 2026 21:51:11 -0700
+Subject: [PATCH 21/24] Prevent TP load VRAM fragmentation and unified-memory
+ glibc RSS bloat
+
+---
+ exllamav3/model/model_tp.py    | 9 ++++++++-
+ exllamav3/model/model_tp_fn.py | 2 ++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/exllamav3/model/model_tp.py b/exllamav3/model/model_tp.py
+index 6551deaf..26968ee4 100644
+--- a/exllamav3/model/model_tp.py
++++ b/exllamav3/model/model_tp.py
+@@ -655,8 +655,15 @@ class Model_TPMixin:
+                 self.tp_worker_dispatch_wait_multi(self.active_devices, mp_model_append, (exported,))
+                 producer.clear()
+ 
+-                # Release loaded module
++                # Release loaded module and return freed CPU pages to OS on unified-memory APUs
+                 module.unload()
++                if (idx + 1) % 4 == 0:
++                    import gc as _gc, ctypes as _ct
++                    _gc.collect()
++                    try:
++                        _ct.CDLL("libc.so.6").malloc_trim(0)
++                    except Exception:
++                        pass
+ 
+                 # Progress and callbacks per fully loaded module
+                 progress.update(idx + 1)
+diff --git a/exllamav3/model/model_tp_fn.py b/exllamav3/model/model_tp_fn.py
+index 796ab0f1..9ef02ac7 100644
+--- a/exllamav3/model/model_tp_fn.py
++++ b/exllamav3/model/model_tp_fn.py
+@@ -190,6 +190,8 @@ def mp_model_append(local_context: dict, exported: dict):
+ 
+     plan_key = local_context["rank"] if local_context.get("cross_host") else device
+     module = cls.tp_import(local_context, exported, plan[plan_key])
++    if torch.cuda.is_available():
++        torch.cuda.empty_cache()
+     modules.append(module)
+     # Gated-residual sites hand a weighted stream copy to their successor; rewire on each append
+     from ..modules.hyperconnections import GatedResidual
+-- 
+2.56.0
+

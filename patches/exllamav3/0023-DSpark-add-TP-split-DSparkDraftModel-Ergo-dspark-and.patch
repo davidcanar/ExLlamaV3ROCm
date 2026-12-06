@@ -1,0 +1,653 @@
+From 282cfdf165283e455d56007453c785aa2a5ea028 Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Sun, 6 Dec 2026 00:17:11 -0700
+Subject: [PATCH 23/24] DSpark: add TP-split DSparkDraftModel (Ergo-dspark) and
+ fix BCAttn window_right
+
+- Add DSparkDraftConfig/DSparkDraftModel (DFlash GQA backbone + low-rank
+  Markov head + confidence head) and extend model_tp_dspark.py with FP16
+  draft KV ring, KV-head/MLP TP splitting, NVMe-safe anchor lookup,
+  post-norm confidence head, chunked update_kv (<=16 rows to avoid 671 MiB
+  fc reconstruct), and automatic in-place suh/svh rescaling + FP32
+  residual/RMSNorm promotion for large-weight BF16-trained drafters
+  (Amazon-FMR/Ergo-dspark).
+- Fix BCAttn.__init__ dropping module.window_right when sliding_window >= 0.
+---
+ exllamav3/architecture/architectures.py   |   2 +
+ exllamav3/architecture/dspark_draft.py    |  99 +++++++
+ exllamav3/model/model_tp_dspark.py        | 310 +++++++++++++++++-----
+ exllamav3/modules/attention_fn/bc_attn.py |   3 +-
+ 4 files changed, 346 insertions(+), 68 deletions(-)
+ create mode 100644 exllamav3/architecture/dspark_draft.py
+
+diff --git a/exllamav3/architecture/architectures.py b/exllamav3/architecture/architectures.py
+index babaf172..433d0461 100644
+--- a/exllamav3/architecture/architectures.py
++++ b/exllamav3/architecture/architectures.py
+@@ -10,6 +10,7 @@ from .deepseek_v41 import DeepseekV41Model
+ from .dflash import DFlashModel
+ from .dflash2 import DFlash2Model
+ from .dflash_laguna import DFlashLagunaModel
++from .dspark_draft import DSparkDraftModel
+ from .dots1 import Dots1Model
+ from .ergo import ErgoModel
+ from .ernie4_5 import Ernie4_5Model
+@@ -83,6 +84,7 @@ ARCHITECTURES = {
+         DFlashModel,
+         DFlash2Model,
+         DFlashLagunaModel,
++        DSparkDraftModel,
+         Dots1Model,
+         ErgoModel,
+         Ernie4_5Model,
+diff --git a/exllamav3/architecture/dspark_draft.py b/exllamav3/architecture/dspark_draft.py
+new file mode 100644
+index 00000000..eaaece1f
+--- /dev/null
++++ b/exllamav3/architecture/dspark_draft.py
+@@ -0,0 +1,99 @@
++from __future__ import annotations
++import os
++from typing_extensions import override
++import torch
++import torch.nn.functional as F
++
++from .dflash import DFlashConfig, DFlashModel
++from ..modules import Embedding, Linear
++
++
++class DSparkDraftConfig(DFlashConfig):
++    """Standalone DSpark draft model (DFlash GQA backbone + low-rank Markov head + confidence head),
++    used e.g. by Amazon-FMR/Ergo-dspark."""
++
++    arch_string = "DSparkDraftModel"
++
++    # Default tap_shift=0 (target_layer_ids denote trunk layer indices directly; override via
++    # config tap_shift or EXL3_DSPARK_TAP_SHIFT).
++    tap_shift = 0
++
++    def __init__(
++        self,
++        directory: str,
++        model_classes: dict | None = None,
++        **kwargs,
++    ):
++        env_shift = os.environ.get("EXL3_DSPARK_TAP_SHIFT")
++        if env_shift is not None and env_shift != "":
++            self.tap_shift = int(env_shift)
++
++        super().__init__(
++            directory,
++            model_classes or {"text": DSparkDraftModel},
++            **kwargs,
++        )
++
++        # Match vLLM qwen3_dflash._dflash_layer_causal / DFlashConfig.block_window:
++        # causal on sliding_attention layers unless checkpoint or EXL3_DSPARK_CAUSAL overrides it.
++        env_causal = os.environ.get("EXL3_DSPARK_CAUSAL")
++        if env_causal is not None and env_causal != "":
++            self.is_causal = env_causal != "0"
++
++        self.markov_rank = self.read_cfg(int, ["dflash_config->markov_rank", "markov_rank"], 256)
++        self.markov_head_type = self.read_cfg(str, ["dflash_config->markov_head_type", "markov_head_type"], "vanilla")
++        self.enable_confidence_head = self.read_cfg(
++            bool, ["dflash_config->enable_confidence_head", "enable_confidence_head"], True
++        )
++        self.confidence_head_with_markov = self.read_cfg(
++            bool, ["dflash_config->confidence_head_with_markov", "confidence_head_with_markov"], True
++        )
++
++
++class DSparkDraftModel(DFlashModel):
++    config_class = DSparkDraftConfig
++
++    def __init__(
++        self,
++        config: DSparkDraftConfig,
++        swa_full: bool = True,
++        **kwargs,
++    ):
++        # Use paged Attention (swa_full=True) so TP sharding over KV heads works cleanly and
++        # the full 32K sliding window fits in ~240 MiB/rank.
++        super().__init__(config, swa_full = swa_full, **kwargs)
++
++        self.fwd_end_idx = len(self.modules)
++
++        h = config.hidden_size
++        r = config.markov_rank
++        self.markov_w1 = Embedding(
++            config = config,
++            key = "markov_head.markov_w1",
++            vocab_size = config.vocab_size,
++            hidden_size = r,
++            out_dtype = torch.half,
++        )
++        self.markov_w2 = Linear(
++            config = config,
++            key = "markov_head.markov_w2",
++            in_features = r,
++            out_features = config.vocab_size,
++            qmap = None,
++            pad_to = 1,
++        )
++        conf_in = h + (r if config.confidence_head_with_markov else 0)
++        self.confidence = Linear(
++            config = config,
++            key = "confidence_head.proj",
++            in_features = conf_in,
++            out_features = 1,
++            qmap = None,
++            pad_to = 1,
++        ) if config.enable_confidence_head else None
++
++        self.modules += [self.markov_w1, self.markov_w2]
++        if self.confidence is not None:
++            self.modules += [self.confidence]
++
++        self.draft_conf_threshold = float(os.environ.get("EXL3_DSPARK_CONF", "0.5"))
+diff --git a/exllamav3/model/model_tp_dspark.py b/exllamav3/model/model_tp_dspark.py
+index ea479767..008c40bb 100644
+--- a/exllamav3/model/model_tp_dspark.py
++++ b/exllamav3/model/model_tp_dspark.py
+@@ -104,6 +104,41 @@ class _DraftCache:
+         return sum(l.kv.numel() * l.kv.element_size() for l in self.layers.values() if l.kv is not None)
+ 
+ 
++class _FP16DraftCache:
++    """Minimal paged FP16 KV cache for TP-sharded GQA DSpark drafters (e.g. Ergo-dspark)."""
++
++    def __init__(self, attn_modules: list, max_num_tokens: int, device: torch.device):
++        from ..cache.fp16 import CacheLayer_fp16
++        self.max_num_tokens = int(max_num_tokens)
++        self.layers = {}
++        for attn in attn_modules:
++            cl = CacheLayer_fp16(None, attn, 0, max_num_tokens)
++            cl.alloc(device)
++            self.layers[(attn.layer_idx, 0)] = cl
++
++    def update_layer_direct(self, idx: int, cache_seqlens, block_table, k, v, length: int, instance = 0):
++        return self.layers[(idx, instance or 0)].update_kv_direct(cache_seqlens, block_table, k, v, length)
++
++    def storage_size(self) -> int:
++        return sum(
++            (l.k.numel() * l.k.element_size() + l.v.numel() * l.v.element_size())
++            for l in self.layers.values()
++            if l.k is not None and l.v is not None
++        )
++
++
++def _split_kv_heads(num_kv_heads: int, world_size: int) -> list[tuple[int, int]]:
++    base = num_kv_heads // world_size
++    rem = num_kv_heads % world_size
++    out = []
++    pos = 0
++    for i in range(world_size):
++        sz = base + (1 if i < rem else 0)
++        out.append((pos, pos + sz))
++        pos += sz
++    return out
++
++
+ def _split_channels(total: int, world_size: int, align: int = 16) -> list[tuple[int, int]]:
+     """Split `total` channels evenly across `world_size` ranks, aligned to `align`."""
+     units = total // align
+@@ -165,14 +200,20 @@ def build_dspark_tp_plan(shell, active_devices: list[int]) -> dict[int, dict]:
+     sh_split_ok = os.environ.get("EXL3_ROCM_MOE_SH_FOLD", "0") != "0"
+     plan = {d: {} for d in devs}
+     for m in shell.modules:
+-        if getattr(m, "attn", None) is not None and isinstance(m.attn, DSparkAttention):
+-            og = m.attn.o_groups
+-            splits = _split_ogroups_pow2(og, ws, m.attn.layer_idx)
+-            for d, (a, b) in zip(devs, splits):
+-                plan[d][m.attn.key] = (a, b, "heads")
++        if getattr(m, "attn", None) is not None:
++            if isinstance(m.attn, DSparkAttention):
++                og = m.attn.o_groups
++                splits = _split_ogroups_pow2(og, ws, m.attn.layer_idx)
++                for d, (a, b) in zip(devs, splits):
++                    plan[d][m.attn.key] = (a, b, "heads")
++            elif hasattr(m.attn, "num_kv_heads"):
++                splits = _split_kv_heads(m.attn.num_kv_heads, ws)
++                for d, (a, b) in zip(devs, splits):
++                    plan[d][m.attn.key] = (a, b, "heads")
+         if getattr(m, "mlp", None) is not None:
+             mlp = m.mlp
+-            splits = _split_channels(mlp.intermediate_size, ws, align = 16)
++            align = 128 if getattr(mlp, "shared_experts", None) is None and not hasattr(mlp, "num_experts") else 16
++            splits = _split_channels(mlp.intermediate_size, ws, align = align)
+             for d, (a, b) in zip(devs, splits):
+                 plan[d][mlp.key] = (a, b, "channels")
+             if getattr(mlp, "shared_experts", None) is not None:
+@@ -221,7 +262,8 @@ def mp_dspark_tp_load(
+     v_len = max(0, v_end - int(head_a))
+ 
+     config = Config.from_directory(model_dir)
+-    shell = Model.from_config(config, component = "mtp")
++    is_dflash_dspark = (config.architecture == "DSparkDraftModel")
++    shell = Model.from_config(config) if is_dflash_dspark else Model.from_config(config, component = "mtp")
+     draft_plan_full = build_dspark_tp_plan(shell, active_devices)
+     draft_plan_local = draft_plan_full[plan_key]
+ 
+@@ -238,12 +280,40 @@ def mp_dspark_tp_load(
+         "world_size": world_size,
+     }
+ 
+-    # 1. Input layer (main_proj + main_norm on GPU; borrows trunk_embed on CPU)
++    # 1. Input layer (main_proj/fc + norm on GPU; borrows trunk_embed)
+     input_layer = shell.input_layer
+     input_layer.load(device)
+-    input_layer.own_embed = trunk_embed
+-
+-    # 2. TransformerBlocks (mtp.0..2): load one layer at a time on CPU, slice THIS rank onto GPU, free immediately
++    if not is_dflash_dspark:
++        input_layer.own_embed = trunk_embed
++
++    # Helper to rescale large BF16-trained EXL3 weights (e.g. Amazon-FMR/Ergo-dspark, where
++    # raw weights have rms ~ 3..24 and activations reach 1e7..3e9 in BF16, overflowing FP16).
++    # Splitting factors between suh and svh in place keeps GPU pointers live for BC_LinearEXL3
++    # and MultiLinear while avoiding both Hadamard overflow and FP16 subnormal underflow.
++    def _needs_fp16_rescale(lin) -> bool:
++        inner = getattr(lin, "inner", None)
++        suh = getattr(inner, "suh", None)
++        return suh is not None and float(suh.abs().max().item()) > 1.0
++
++    def _rescale_exl3_inplace(lin, a: float, b: float) -> float:
++        inner = getattr(lin, "inner", None)
++        if inner is not None and getattr(inner, "suh", None) is not None and getattr(inner, "svh", None) is not None:
++            inner.suh.div_(a)
++            inner.svh.div_(b)
++            return a * b
++        return 1.0
++
++    def _promote_rmsnorm_fp32(norm) -> None:
++        if norm is not None and getattr(norm, "weight", None) is not None:
++            norm.fp32_weight = True
++            norm.weight.data = norm.weight.data.float()
++
++    if is_dflash_dspark:
++        if _needs_fp16_rescale(getattr(input_layer, "proj", None)):
++            _rescale_exl3_inplace(input_layer.proj, 8.0, 8.0)
++        _promote_rmsnorm_fp32(getattr(input_layer, "norm", None))
++
++    # 2. TransformerBlocks: load one layer at a time on CPU, slice THIS rank onto GPU, free immediately
+     fwd_modules = [input_layer]
+     attn_modules = []
+     for idx in range(1, shell.fwd_end_idx):
+@@ -259,6 +329,26 @@ def mp_dspark_tp_load(
+             imp = exported["cls"].tp_import(tmp_ctx, exported, draft_plan_local)
+             mod.unload()
+             del exported
++            if is_dflash_dspark:
++                _promote_rmsnorm_fp32(getattr(imp, "attn_norm", None))
++                _promote_rmsnorm_fp32(getattr(imp, "mlp_norm", None))
++                a_mod = getattr(imp, "attn", None)
++                if a_mod is not None:
++                    if _needs_fp16_rescale(getattr(a_mod, "q_proj", None)):
++                        _rescale_exl3_inplace(a_mod.q_proj, 8.0, 8.0)
++                    if _needs_fp16_rescale(getattr(a_mod, "k_proj", None)):
++                        _rescale_exl3_inplace(a_mod.k_proj, 8.0, 8.0)
++                    if _needs_fp16_rescale(getattr(a_mod, "v_proj", None)) or _needs_fp16_rescale(getattr(a_mod, "o_proj", None)):
++                        sv = _rescale_exl3_inplace(a_mod.v_proj, 16.0, 16.0)
++                        so = _rescale_exl3_inplace(a_mod.o_proj, 16.0, 16.0)
++                        imp.attn_resid_scalar = torch.tensor(float(sv * so), dtype = torch.float32, device = device)
++                m_mod = getattr(imp, "mlp", None)
++                if m_mod is not None and getattr(m_mod, "ups", None) and getattr(m_mod, "downs", None):
++                    u0, d0 = m_mod.ups[0], m_mod.downs[0]
++                    if _needs_fp16_rescale(u0) or _needs_fp16_rescale(d0):
++                        su = _rescale_exl3_inplace(u0, 16.0, 16.0)
++                        sd = _rescale_exl3_inplace(d0, 32.0, 32.0)
++                        imp.mlp_resid_scalar = torch.tensor(float(su * sd), dtype = torch.float32, device = device)
+             fwd_modules.append(imp)
+             tmp_ctx["modules"].append(imp)
+             if getattr(imp, "attn", None) is not None:
+@@ -266,12 +356,15 @@ def mp_dspark_tp_load(
+         else:
+             # HyperHead / final RMSNorm: tiny, load straight to GPU (replicated)
+             mod.load(device)
++            if is_dflash_dspark:
++                _promote_rmsnorm_fp32(mod)
+             fwd_modules.append(mod)
+             tmp_ctx["modules"].append(mod)
+ 
+     # 3. Markov head (w1 replicated on GPU, w2 sliced to match trunk_head [head_a : v_end]) + confidence head
+     shell.markov_w1.load(torch.device("cpu"))
+-    markov_w1_dev = shell.markov_w1.embedding.weight.data.to(device).contiguous()
++    w1_raw = shell.markov_w1.embedding.weight.data
++    markov_w1_dev = w1_raw.to(device = device, dtype = torch.half if is_dflash_dspark else w1_raw.dtype).contiguous()
+     shell.markov_w1.unload()
+ 
+     shell.markov_w2.load(torch.device("cpu"))
+@@ -283,7 +376,8 @@ def mp_dspark_tp_load(
+         markov_w2_shard = None
+     shell.markov_w2.unload()
+ 
+-    shell.confidence.load(device)
++    if shell.confidence is not None:
++        shell.confidence.load(device)
+     confidence = shell.confidence
+ 
+     # Release shell references & safetensors handles, trim glibc heap, prefault resident RAM tables
+@@ -293,53 +387,72 @@ def mp_dspark_tp_load(
+     _malloc_trim()
+     prefault_mib = _prefault_ram_tables(local_context)
+ 
+-    # 4. Paged main-KV ring cache + per-slot block tables
+-    draft_cache = _DraftCache(attn_modules, n_rings * ring * PAGE_SIZE, device)
++    # 4. Paged KV cache + per-slot block tables
++    if is_dflash_dspark:
++        draft_cache = _FP16DraftCache(attn_modules, n_rings * ring * PAGE_SIZE, device)
++    else:
++        draft_cache = _DraftCache(attn_modules, n_rings * ring * PAGE_SIZE, device)
+     draft_bts = [
+         (torch.arange(cache_pages, dtype = torch.int32) % ring + s * ring).view(1, -1).to(device)
+         for s in range(n_rings)
+     ]
+ 
+-    block_size = int(input_layer.block_size)
+-    hc_mult = int(input_layer.hc_mult)
++    block_size = int(config.block_size) if is_dflash_dspark else int(input_layer.block_size)
++    hc_mult = 1 if is_dflash_dspark else int(input_layer.hc_mult)
+     if conf_threshold is None:
+         conf_threshold = float(os.environ.get("EXL3_DSPARK_CONF", "0.5"))
+ 
+-    # Fast GPU-side input expansion buffers: avoids CPU .float().repeat(1,1,4,1) OpenMP barrier
+-    # contention against odl_ar3's spinning progress threads (4.2 ms -> 0.03 ms!) and cuts H2D 8x.
++    # Fast GPU-side input expansion buffers
+     emb_weight = None
+     emb_pin = None
+     emb_dev = None
+-    emb_mod = getattr(trunk_embed, "embedding", None)
+-    if (
+-        emb_mod is not None
+-        and hasattr(emb_mod, "weight")
+-        and getattr(trunk_embed, "multiplier", 1.0) == 1.0
+-        and not getattr(trunk_embed, "normalize", False)
+-        and getattr(trunk_embed, "out_dtype", torch.float32) in (None, torch.float32)
+-    ):
+-        emb_weight = emb_mod.weight.data
+-        hdim = emb_weight.shape[1]
+-        emb_pin = torch.empty((1, block_size, hdim), dtype = emb_weight.dtype, pin_memory = True)
+-        noise_row = emb_weight[int(input_layer.noise_token_id)]
+-        for j in range(1, block_size):
+-            emb_pin[0, j].copy_(noise_row)
+-        emb_dev = torch.empty((1, block_size, hdim), dtype = emb_weight.dtype, device = device)
++    x_buf = None
++    if is_dflash_dspark:
++        mask_id = int(config.mask_token_id)
++        mask_emb = trunk_embed.forward(torch.tensor([[mask_id]], dtype = torch.long), {})
++        x_buf = torch.empty((1, block_size, int(config.hidden_size)), dtype = torch.float32, device = device)
++        x_buf[:, 1:, :].copy_(mask_emb.to(device = device, dtype = torch.float32))
++    else:
++        emb_mod = getattr(trunk_embed, "embedding", None)
++        if (
++            emb_mod is not None
++            and hasattr(emb_mod, "weight")
++            and getattr(trunk_embed, "multiplier", 1.0) == 1.0
++            and not getattr(trunk_embed, "normalize", False)
++            and getattr(trunk_embed, "out_dtype", torch.float32) in (None, torch.float32)
++        ):
++            emb_weight = emb_mod.weight.data
++            hdim = emb_weight.shape[1]
++            emb_pin = torch.empty((1, block_size, hdim), dtype = emb_weight.dtype, pin_memory = True)
++            noise_row = emb_weight[int(input_layer.noise_token_id)]
++            for j in range(1, block_size):
++                emb_pin[0, j].copy_(noise_row)
++            emb_dev = torch.empty((1, block_size, hdim), dtype = emb_weight.dtype, device = device)
+ 
+     # Reusable GPU/CPU scratch for zero-alloc drafting
+     ar_buf = torch.zeros((world_size * 2,), dtype = torch.float32, device = device)
+     out_buf = torch.empty((1, block_size + 1), dtype = torch.long, device = device)
+     pos_buf = torch.zeros((1,), dtype = torch.int32, pin_memory = True)
+     pos_dev = torch.zeros((1,), dtype = torch.int32, device = device)
++    upd_pos_dev = torch.zeros((1,), dtype = torch.int32, device = device)
+ 
+     state = {
+         "device": device,
+         "rank": rank,
+         "output_rank": output_rank,
+         "world_size": world_size,
++        "is_dflash_dspark": is_dflash_dspark,
++        "is_causal": (
++            (config.is_causal is True)
++            or (config.is_causal is None and all(lt == "sliding_attention" for lt in config.layer_types))
++        ) if is_dflash_dspark else False,
++        "slice_first": int(os.environ.get("EXL3_DSPARK_SLICE_FIRST", "0")) if is_dflash_dspark else 0,
++        "conf_postnorm": int(os.environ.get("EXL3_DSPARK_CONF_POSTNORM", "1")) if is_dflash_dspark else 0,
++        "conf_with_markov": bool(getattr(config, "confidence_head_with_markov", True)),
+         "input_layer": input_layer,
+         "fwd_modules": fwd_modules,
+         "attn_modules": attn_modules,
++        "trunk_embed": trunk_embed,
+         "trunk_head": trunk_head,
+         "head_a": int(head_a),
+         "head_b": int(head_b),
+@@ -356,19 +469,29 @@ def mp_dspark_tp_load(
+         "emb_weight": emb_weight,
+         "emb_pin": emb_pin,
+         "emb_dev": emb_dev,
++        "x_buf": x_buf,
+         "ar_buf": ar_buf,
+         "out_buf": out_buf,
+         "pos_buf": pos_buf,
+         "pos_dev": pos_dev,
++        "upd_pos_dev": upd_pos_dev,
++        "conf_log_n": 0,
+     }
+     local_context["dspark_tp"] = state
+ 
+     free_b, total_b = torch.cuda.mem_get_info(device)
+-    attn_groups = [a.o_groups for a in attn_modules]
+-    ffn_ch = [
+-        (draft_plan_local[f"mtp.{i}.ffn"][1] - draft_plan_local[f"mtp.{i}.ffn"][0])
+-        for i in range(len(attn_modules))
+-    ]
++    if is_dflash_dspark:
++        attn_groups = [a.num_kv_heads for a in attn_modules]
++        ffn_ch = [
++            (draft_plan_local[f"layers.{i}.mlp"][1] - draft_plan_local[f"layers.{i}.mlp"][0])
++            for i in range(len(attn_modules))
++        ]
++    else:
++        attn_groups = [a.o_groups for a in attn_modules]
++        ffn_ch = [
++            (draft_plan_local[f"mtp.{i}.ffn"][1] - draft_plan_local[f"mtp.{i}.ffn"][0])
++            for i in range(len(attn_modules))
++        ]
+     return {
+         "rank": rank,
+         "load_s": round(time.time() - t0, 2),
+@@ -420,6 +543,7 @@ def mp_dspark_tp_draft(
+     pos_cpu = st["pos_buf"]
+     pos_cpu[0] = int(position)
+ 
++    is_dflash = st.get("is_dflash_dspark", False)
+     dparams = {
+         "attn_mode": "flash_attn",
+         "backend": backend,
+@@ -428,22 +552,31 @@ def mp_dspark_tp_draft(
+         "cache_seqlens": pos_cpu,
+         "hc_pre": None,
+     }
++    if is_dflash:
++        dparams["causal"] = st["is_causal"]
++        dparams["positions"] = pos_cpu
++        dparams["position_ids"] = None
+ 
+     fwd = st["fwd_modules"]
+     n_fwd = len(fwd)
+     prenorm = None
+ 
+-    # Module 0 (DSparkInputLayer): single 10 KB pinned row copy + GPU float/repeat expansion
++    # Module 0: embed anchor + static mask/noise rows
+     _tok0 = _pr.start("d_input") if _pr else None
+-    emb_w = st["emb_weight"]
+-    if emb_w is not None:
+-        emb_pin = st["emb_pin"]
+-        emb_pin[0, 0].copy_(emb_w[int(anchor)])
+-        emb_dev = st["emb_dev"]
+-        emb_dev.copy_(emb_pin, non_blocking = True)
+-        x = emb_dev.float().unsqueeze(2).repeat(1, 1, st["hc_mult"], 1)
++    if is_dflash:
++        emb_a = st["trunk_embed"].forward(torch.tensor([[int(anchor)]], dtype = torch.long), {})
++        x = st["x_buf"].clone()
++        x[0:1, 0:1, :].copy_(emb_a.to(device = st["device"], dtype = torch.float32))
+     else:
+-        x = fwd[0].forward(torch.tensor([[int(anchor)]], dtype = torch.long), dparams)
++        emb_w = st["emb_weight"]
++        if emb_w is not None:
++            emb_pin = st["emb_pin"]
++            emb_pin[0, 0].copy_(emb_w[int(anchor)])
++            emb_dev = st["emb_dev"]
++            emb_dev.copy_(emb_pin, non_blocking = True)
++            x = emb_dev.float().unsqueeze(2).repeat(1, 1, st["hc_mult"], 1)
++        else:
++            x = fwd[0].forward(torch.tensor([[int(anchor)]], dtype = torch.long), dparams)
+     if _pr:
+         _pr.stop(_tok0)
+ 
+@@ -461,7 +594,9 @@ def mp_dspark_tp_draft(
+         if _pr:
+             _pr.stop(_tok)
+ 
+-    # Sharded lm_head over all `block_size` positions at once (reusing trunk's sharded head)
++    sf = st.get("slice_first", 0)
++    x_pred = x[:, sf:, :] if sf else x
++    # Sharded lm_head over draft positions at once (reusing trunk's sharded head)
+     if _pr:
+         _pr.stage = "d_head"
+         _tok = _pr.start("d_head")
+@@ -469,15 +604,15 @@ def mp_dspark_tp_draft(
+     v_len = st["v_len"]
+     head_a = st["head_a"]
+     if v_len > 0:
+-        logits_local = lm.forward(lm.prepare_for_device(x, dparams), dparams)
++        logits_local = lm.forward(lm.prepare_for_device(x_pred, dparams), dparams)
+         logits_local = logits_local[:, :, :v_len].float()
+     else:
+         logits_local = None
+     if _pr:
+         _pr.stop(_tok)
+ 
+-    # 5-step sequential greedy Markov loop with exact 24-byte FP32 odl_ar3 argmax
+-    s = st["block_size"]
++    # Sequential greedy Markov loop with exact 24-byte FP32 odl_ar3 argmax
++    s = int(x_pred.shape[1])
+     w1 = st["markov_w1_dev"]
+     w2 = st["markov_w2_shard"]
+     ar_buf = st["ar_buf"]
+@@ -520,12 +655,27 @@ def mp_dspark_tp_draft(
+ 
+     # Confidence head (output rank only)
+     _tc = _pr.start("d_conf") if _pr else None
+-    me = torch.stack(embs, dim = 1)                      # (1, s, 256)
+-    conf = st["confidence"].forward(torch.cat((prenorm.half(), me), dim = -1), dparams)
+-    cs = torch.sigmoid(conf.float().squeeze(-1))         # (1, s)
+-    keep = cs >= st["conf_threshold"]
+-    conf_len = int(torch.cumprod(keep.to(torch.int32), dim = 1).sum(dim = 1).max().item())
+-
++    if st["confidence"] is not None:
++        me = torch.stack(embs, dim = 1)                      # (1, s, 256)
++        ch_base = (x_pred if st.get("conf_postnorm", 0) else (prenorm[:, sf:, :] if sf else prenorm)).half()
++        c_in = torch.cat((ch_base, me), dim = -1) if st.get("conf_with_markov", True) else ch_base
++        conf = st["confidence"].forward(c_in, dparams)
++        cs = torch.sigmoid(conf.float().squeeze(-1))         # (1, s)
++        if os.environ.get("EXL3_DSPARK_LOG_CONF") and st.get("conf_log_n", 0) < 8:
++            st["conf_log_n"] = st.get("conf_log_n", 0) + 1
++            print(f"dspark_conf[{st['conf_log_n']}] pos={position} cs={[round(v, 3) for v in cs[0].tolist()]}", flush = True)
++        keep = cs >= st["conf_threshold"]
++        conf_len = int(torch.cumprod(keep.to(torch.int32), dim = 1).sum(dim = 1).max().item())
++    else:
++        conf_len = s
++
++    if os.environ.get("EXL3_DSPARK_DIAG") and st.get("diag_n", 0) < 4:
++        st["diag_n"] = st.get("diag_n", 0) + 1
++        print(
++            f"dspark_diag[{st['diag_n']}] pos={position} anchor={anchor} sf={sf} "
++            f"conf_len={conf_len} raw_ids={out[0, 1:1+s].tolist()}",
++            flush = True,
++        )
+     k = max(0, min(s, conf_len, int(k_cap)))
+     drafts = out[0, 1 : 1 + k].tolist() if k > 0 else []
+     if _pr:
+@@ -564,15 +714,37 @@ def mp_dspark_tp_update_kv(
+ 
+     dev = st["device"]
+     bt = st["draft_bts"][slot if slot < len(st["draft_bts"]) else 0]
+-    th = torch.cat([to_dev(t, dev) for t in taps], dim = -1)
+-    main_x = st["input_layer"].project_taps(th, {})
+-    params = {
+-        "cache": st["draft_cache"],
+-        "block_table": bt,
+-        "cache_seqlens": torch.tensor([write_pos], dtype = torch.int32),
+-    }
+-    for attn in st["attn_modules"]:
+-        attn.update_kv_rows(main_x, params)
++    if st.get("is_dflash_dspark", False):
++        # Chunk to <=16 rows so EXL3 fc (40960x8192) stays on GEMM instead of allocating a 671 MiB FP16 reconstruct
++        bsz = int(taps[0].shape[0])
++        total_rows = int(taps[0].shape[1])
++        cs_dev = st["upd_pos_dev"]
++        chunk = 16
++        for c0 in range(0, total_rows, chunk):
++            c1 = min(c0 + chunk, total_rows)
++            n_rows = c1 - c0
++            th = torch.cat([to_dev(t[:, c0:c1], dev).half() for t in taps], dim = -1)
++            main_x = st["input_layer"].proj.forward(th, {}, out_dtype = torch.half)
++            main_x = st["input_layer"].norm.forward(main_x, {}, out_dtype = torch.half)
++            cs_dev.fill_(int(write_pos + c0))
++            for attn in st["attn_modules"]:
++                k = attn.k_proj.forward(main_x, {}).view(bsz, n_rows, attn.num_kv_heads, attn.head_dim)
++                v = attn.v_proj.forward(main_x, {}).view(bsz, n_rows, attn.num_kv_heads, attn.head_dim)
++                k, _ = attn.rope.apply(
++                    k, None, 0, cs_dev, None, True,
++                    attn.k_norm_tensor, None, attn.norm_eps, attn.norm_constant_bias, None,
++                )
++                st["draft_cache"].update_layer_direct(attn.layer_idx, cs_dev, bt, k, v, n_rows, 0)
++    else:
++        th = torch.cat([to_dev(t, dev) for t in taps], dim = -1)
++        main_x = st["input_layer"].project_taps(th, {})
++        params = {
++            "cache": st["draft_cache"],
++            "block_table": bt,
++            "cache_seqlens": torch.tensor([write_pos], dtype = torch.int32),
++        }
++        for attn in st["attn_modules"]:
++            attn.update_kv_rows(main_x, params)
+     if _pr:
+         _pr.end_pass()
+     return None
+@@ -595,6 +767,8 @@ def mp_dspark_tp_get_window(
+ ):
+     """Host copy of the trailing drafter main-KV window for prefix cache checkpointing (rank 0)."""
+     st = local_context["dspark_tp"]
++    if st.get("is_dflash_dspark", False):
++        return None
+     bt = st["draft_bts"][slot if slot < len(st["draft_bts"]) else 0].cpu()
+     rows = _window_rows(bt, position, window_rows)
+     if rows is None:
+@@ -614,6 +788,8 @@ def mp_dspark_tp_set_window(
+ ) -> None:
+     """Broadcast rank 0's prefix-cached drafter main-KV window to all ranks and restore it."""
+     st = local_context["dspark_tp"]
++    if st.get("is_dflash_dspark", False):
++        return None
+     backend = local_context["backend"]
+     dev = st["device"]
+     bt = st["draft_bts"][slot if slot < len(st["draft_bts"]) else 0].cpu()
+diff --git a/exllamav3/modules/attention_fn/bc_attn.py b/exllamav3/modules/attention_fn/bc_attn.py
+index f38c077d..684c444a 100644
+--- a/exllamav3/modules/attention_fn/bc_attn.py
++++ b/exllamav3/modules/attention_fn/bc_attn.py
+@@ -158,7 +158,8 @@ class BCAttn:
+         self.num_kv_heads = module.num_kv_heads
+         self.hidden_size = module.hidden_size
+         self.sm_scale = module.sm_scale
+-        self.window_size = module.sliding_window
++        _sw = module.sliding_window
++        self.window_size = (_sw, getattr(module, 'window_right', 0)) if (_sw is not None and _sw >= 0) else _sw
+         self.softcap = module.logit_softcapping
+ 
+         self.quant = k_bits > 0
+-- 
+2.56.0
+
