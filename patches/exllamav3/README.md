@@ -88,6 +88,14 @@ Commits (in order):
 24. `0024` TP: multi-chunk `odl_ar3` latency path up to `EXL3_TP_ODL_AR3_CHUNK_MAX`
     (default `256 KiB`) so `D=8192` DSpark draft (`128 KiB`) and verify (`bsz=5..8`)
     all-reduces stay on the 1-hop OdinLink mesh instead of falling back to host-synced RCCL
+25. `0025` Ergo-1.1T Wave 1-3 decode & prefill speedups: in-process cross-host TP workers +
+    compute-weighted TP split (`1.06,1.06,0.88`), C++ `BC_Attention` `ROPESTYLE_NONE` norm-only
+    fastpath + 1M `split_config` fix, fused 10-matrix DSpark `update_kv` + `tok_embeddings` GPU
+    LRU cache, native `fp32` `ext.rms_norm` + register-resident `ext.ergo_post_gate_norm` +
+    `BC_MLP::run_bszN` + combined `[routed, shared]` `odl_ar3` MoE collective, verify-time
+    active expert deduplication (`exl3_ergo_moe_dot_bkt`), and pipelined RDNA `exl3_moe`
+    (`MOE_ACT_ERGO_RELU2` + `exl3_moe_gather_ergo`) + gateless `BatchReconLayer` prefill
+    (rebuild the extension)
 
 Apply with `git am` to preserve authorship and commit identity:
 

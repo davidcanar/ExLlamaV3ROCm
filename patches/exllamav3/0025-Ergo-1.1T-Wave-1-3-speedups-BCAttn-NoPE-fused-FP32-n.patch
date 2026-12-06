@@ -1,0 +1,2749 @@
+From 03ba586a25cfbd9916bb82f64d4f584ac9ee1337 Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Sun, 6 Dec 2026 02:17:43 -0700
+Subject: [PATCH] Ergo-1.1T Wave 1-3 speedups: BCAttn NoPE, fused FP32
+ norm/gates, verify MoE dedup, and RDNA exl3_moe prefill
+
+- Wave 1 (#1, #4, #5): in-process cross-host TP workers (PseudoParentConn, +1.75 GiB GTT / +2.3-3.7 GiB RAM on workers), compute-weighted TP split (EXL3_TP_COMPUTE_WEIGHTS=1.06,1.06,0.88 -> 3/3/2 KV heads, 2944/2816/2432 shared_experts), ROPESTYLE_NONE norm-only C++ BC_Attention on 16 global NoPE layers + 1M block_table split_config fix, k_cap-trimmed DSpark Markov loop, fused 10-matrix MultiLinear update_kv, and GPU LRU row cache for NVMe-streamed tok_embeddings.
+- Wave 2 (#2, #3): native kFloat weight support in ext.rms_norm, register-resident fused ext.ergo_post_gate_norm (post_norm + ErgoResidualGate + pre_norm), BC_MLP::run_bszN (1..16 rows), combined [routed, shared] single odl_ar3 MoE all_reduce (<=512 KiB chunked), and 1-warp verify-time active expert deduplication (exl3_ergo_moe_bucket + exl3_ergo_moe_dot_bkt, bit-exact 0.0 diff).
+- Wave 3 (#6): overflow-safe FP32 relu2 + unweighted scratch mode (MOE_ACT_ERGO_RELU2) in pipelined RDNA WMMA exl3_moe + exl3_moe_gather_ergo (2.2-2.3x faster bsz=512 MoE prefill, rel_rms=5.2e-5) and gateless single-slab BatchReconLayer spillover.
+---
+ exllamav3/exllamav3_ext/bindings.cpp          |   2 +
+ .../exllamav3_ext/libtorch/attention.cpp      |  14 +-
+ exllamav3/exllamav3_ext/libtorch/mlp.cpp      |  97 +++-
+ exllamav3/exllamav3_ext/libtorch/mlp.h        |  19 +-
+ exllamav3/exllamav3_ext/libtorch/mlp_bc.h     |   3 +-
+ exllamav3/exllamav3_ext/norm.cu               | 257 ++++++++-
+ exllamav3/exllamav3_ext/norm.cuh              |  13 +
+ exllamav3/exllamav3_ext/quant/exl3_moe.cu     | 169 ++++++
+ exllamav3/exllamav3_ext/quant/exl3_moe.cuh    |  13 +
+ .../exllamav3_ext/quant/exl3_moe_common.cuh   |   1 +
+ .../exllamav3_ext/quant/exl3_moe_kernel.cuh   | 137 ++++-
+ .../rocm/quant/exl3_gemv_multirow_rdna.cu     | 496 ++++++++++++++++++
+ exllamav3/exllamav3_ext/rope.cu               |  80 ++-
+ exllamav3/exllamav3_ext/rope.cuh              |   4 +-
+ exllamav3/model/model_tp.py                   |  80 +--
+ exllamav3/model/model_tp_alloc.py             |  21 +-
+ exllamav3/model/model_tp_dspark.py            | 120 ++++-
+ exllamav3/model/model_tp_fn.py                |   8 +-
+ exllamav3/model/model_tp_odl.py               |   2 +-
+ exllamav3/modules/attention_fn/bc_attn.py     |   9 +-
+ exllamav3/modules/attn.py                     |  21 +-
+ exllamav3/modules/block_sparse_mlp.py         |  77 ++-
+ exllamav3/modules/embedding.py                |  51 +-
+ exllamav3/modules/mlp.py                      |  12 +-
+ exllamav3/modules/moe_batch_recon.py          |  95 +++-
+ exllamav3/modules/rmsnorm.py                  |   5 +-
+ exllamav3/modules/transformer.py              |  74 ++-
+ 27 files changed, 1709 insertions(+), 171 deletions(-)
+
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index 0f0d0909..f900a4b3 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -114,6 +114,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+         py::arg("constant_bias"), py::arg("constant_scale"), py::arg("span_heads"),
+         py::arg("add_residual"), py::arg("w_groups") = 1);
+     m.def("rms_norm_res_in", &rms_norm_res_in, "rms_norm_res_in");
++    m.def("ergo_post_gate_norm", &ergo_post_gate_norm, "ergo_post_gate_norm");
+     m.def("gated_rms_norm", &gated_rms_norm, "gated_rms_norm");
+     m.def("softcap", &softcap, "softcap");
+ 
+@@ -316,6 +317,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.def("exl3_moe_max_concurrency", &exl3_moe_max_concurrency, "exl3_moe_max_concurrency");
+     m.def("exl3_moe", &exl3_moe, "exl3_moe");
+     m.def("exl3_moe_gather", &exl3_moe_gather, "exl3_moe_gather");
++    m.def("exl3_moe_gather_ergo", &exl3_moe_gather_ergo, "exl3_moe_gather_ergo");
+     m.def("exl3_moe_coop", &exl3_moe_coop, "exl3_moe_coop");
+ 
+     m.def("bighead_attn", &bighead_attn, "bighead_attn");
+diff --git a/exllamav3/exllamav3_ext/libtorch/attention.cpp b/exllamav3/exllamav3_ext/libtorch/attention.cpp
+index 96ae8370..57e93e87 100644
+--- a/exllamav3/exllamav3_ext/libtorch/attention.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/attention.cpp
+@@ -391,9 +391,11 @@ void BC_Attention::configure_slot_qsa
+ // dispatch path, so the two produce identical numerics)
+ #define SPLIT_MIN_BLOCKS 1   // key blocks per split (was 4): short contexts get more CTAs
+ static inline void split_config(int bt_width, int page_size, int q_len, int block_n, int splits_cap,
+-                                int* num_splits, int* split_len)
++                                int64_t t_total, int* num_splits, int* split_len)
+ {
+     int bound = bt_width * page_size + q_len;
++    if (t_total > 0 && t_total < bound)
++        bound = (int) t_total;
+     *num_splits = MAX(1, MIN(splits_cap, CEIL_DIVIDE(bound, SPLIT_MIN_BLOCKS * block_n)));
+     *split_len = CEIL_DIVIDE(CEIL_DIVIDE(bound, *num_splits), block_n) * block_n;
+ }
+@@ -565,6 +567,12 @@ void BC_Attention::run_gr
+                 attn_factor, q_norm, k_norm, norm_eps, norm_constant_bias, l4_scaling_beta,
+                 l4_scaling_original, rotate_dims, 0, graph);
+     }
++    else if (q_norm || k_norm)
++    {
++        c10::optional<at::Tensor> out_k4 = s.k4;
++        rope_gr(s.q4, s.q4, s.k4, out_k4, c10::nullopt, 0, c10::nullopt, c10::nullopt, ROPESTYLE_NONE,
++                1.0f, q_norm, k_norm, norm_eps, norm_constant_bias, 0.0f, 0, 0, 0, graph);
++    }
+ 
+     // Cache append (before attention: the split kernel counts the new tokens as part of the
+     // sequence and reads them back from the cache)
+@@ -769,7 +777,7 @@ void BC_Attention::run_gr
+     void* scales_k = quant_cache ? cache_k_scales.value().data_ptr() : s.q.data_ptr();
+     void* scales_v = quant_cache ? cache_v_scales.value().data_ptr() : s.q.data_ptr();
+     int num_splits, split_len;
+-    split_config((int) block_table.size(1), page_size, q_len, s.block_n, s.splits_cap, &num_splits, &split_len);
++    split_config((int) block_table.size(1), page_size, q_len, s.block_n, s.splits_cap, t_total, &num_splits, &split_len);
+     {
+         std::vector<void*> args =
+         {
+@@ -1009,7 +1017,7 @@ void BC_Attention::run
+     else
+     {
+         int num_splits, split_len;
+-        split_config(bt_width, page_size, q_len, s.block_n, s.splits_cap, &num_splits, &split_len);
++        split_config(bt_width, page_size, q_len, s.block_n, s.splits_cap, t_total, &num_splits, &split_len);
+         params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
+         params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
+         params.emplace_back(GP_attn_split_len, (void*) (uintptr_t) split_len);
+diff --git a/exllamav3/exllamav3_ext/libtorch/mlp.cpp b/exllamav3/exllamav3_ext/libtorch/mlp.cpp
+index 4e80c153..04c7c063 100644
+--- a/exllamav3/exllamav3_ext/libtorch/mlp.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/mlp.cpp
+@@ -236,4 +236,99 @@ void BC_MLP::run_bsz1
+ 
+         graph_bsz1.launch(args, stream);
+     }
+-}
+\ No newline at end of file
++}
++
++void BC_MLP::run_bszN_gr
++(
++    const at::Tensor& x,
++    at::Tensor& d,
++    int num_tokens,
++    Graph* graph
++)
++{
++    at::Tensor u_n = u.narrow(1, 0, num_tokens);
++    at::Tensor ones_n = ones.narrow(1, 0, num_tokens);
++    at::Tensor x_in = x;
++    if (xp)
++    {
++        at::Tensor x2 = x.view({num_tokens, hidden_size});
++        at::Tensor xp2 = xp.value().narrow(0, 0, num_tokens);
++        copy2d_gr(x2, xp2, graph);
++        x_in = xp2.view({1, num_tokens, -1});
++    }
++
++    up->run_gr(x_in, u_n, graph);
++
++    if (act_silu)
++        silu_mul_gr(u_n, ones_n, u_n, act_limit, graph);
++    else if (act_gelu)
++        gelu_mul_gr(u_n, ones_n, u_n, act_limit, graph);
++    else if (act_relu2)
++        relu2_mul_gr(u_n, ones_n, u_n, act_limit, graph);
++
++    if (yp)
++    {
++        at::Tensor yp2 = yp.value().narrow(0, 0, num_tokens);
++        at::Tensor yp3 = yp2.view({1, num_tokens, -1});
++        down->run_gr(u_n, yp3, graph);
++        at::Tensor d2 = d.view({num_tokens, out_size});
++        copy2d_gr(yp2, d2, graph);
++    }
++    else
++        down->run_gr(u_n, d, graph);
++}
++
++void BC_MLP::run_bszN
++(
++    const at::Tensor& x,
++    at::Tensor& d
++)
++{
++    c10::cuda::CUDAGuard device_guard(x.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    int num_tokens = (int) (x.size(0) * x.size(1));
++    TORCH_CHECK(1 <= num_tokens && num_tokens <= MLP_MAX_BSZN, "BC_MLP::run_bszN: num_tokens out of range");
++    at::Tensor x3 = x.view({1, num_tokens, hidden_size});
++    at::Tensor d3 = d.view({1, num_tokens, out_size});
++    Graph& g = graphs[num_tokens - 1];
++
++    if (g.disabled || (!g.ready && !g.ready_to_record))
++    {
++        run_bszN_gr(x3, d3, num_tokens, nullptr);
++        g.ready_to_record = true;
++    }
++    else
++    {
++        if (!g.ready)
++        {
++            GraphCapture capture(g);
++            run_bszN_gr(x3, d3, num_tokens, &g);
++            capture.finish();
++        }
++        std::vector<PPTR> args;
++        if (xp)
++        {
++            args.emplace_back(GP_copy2d_src, (void*) x3.data_ptr());
++            args.emplace_back(GP_copy2d_dst, (void*) xp.value().data_ptr());
++        }
++        else
++            args.emplace_back(GP_gemm_A, (void*) x3.data_ptr());
++        args.emplace_back(GP_gemm_C, (void*) u.data_ptr());
++        if (yp)
++        {
++            args.emplace_back(GP_copy2d_src, (void*) yp.value().data_ptr());
++            args.emplace_back(GP_copy2d_dst, (void*) d3.data_ptr());
++        }
++        else
++        {
++            args.emplace_back(GP_gemm_C, (void*) d3.data_ptr());
++            if (down->bias)
++            {
++                args.emplace_back(GP_add_x, (void*) d3.data_ptr());
++                args.emplace_back(GP_add_z, (void*) d3.data_ptr());
++            }
++        }
++        g.launch(args, stream);
++    }
++}
+diff --git a/exllamav3/exllamav3_ext/libtorch/mlp.h b/exllamav3/exllamav3_ext/libtorch/mlp.h
+index c0a31e19..c3d525ad 100644
+--- a/exllamav3/exllamav3_ext/libtorch/mlp.h
++++ b/exllamav3/exllamav3_ext/libtorch/mlp.h
+@@ -128,7 +128,9 @@ struct BC_MLP
+     int hidden_size;                // exact width of x
+     int out_size;                   // exact width of d
+ 
++    static constexpr int MLP_MAX_BSZN = 16;
+     Graph graph_bsz1;
++    std::vector<Graph> graphs;
+ 
+     BC_MLP
+     (
+@@ -156,7 +158,8 @@ struct BC_MLP
+         down        (_down),
+         act_limit   (_act_limit),
+         hidden_size (_hidden_size),
+-        out_size    (_out_size)
++        out_size    (_out_size),
++        graphs      (MLP_MAX_BSZN)
+     {}
+ 
+     void run_bsz1_gr
+@@ -171,4 +174,18 @@ struct BC_MLP
+         const at::Tensor& x,
+         at::Tensor& d
+     );
++
++    void run_bszN_gr
++    (
++        const at::Tensor& x,
++        at::Tensor& d,
++        int num_tokens,
++        Graph* graph
++    );
++
++    void run_bszN
++    (
++        const at::Tensor& x,
++        at::Tensor& d
++    );
+ };
+\ No newline at end of file
+diff --git a/exllamav3/exllamav3_ext/libtorch/mlp_bc.h b/exllamav3/exllamav3_ext/libtorch/mlp_bc.h
+index 8e9f1cdd..df2d19e3 100644
+--- a/exllamav3/exllamav3_ext/libtorch/mlp_bc.h
++++ b/exllamav3/exllamav3_ext/libtorch/mlp_bc.h
+@@ -68,4 +68,5 @@ py::class_<BC_MLP, std::shared_ptr<BC_MLP>>(m, "BC_MLP").def
+     py::arg("hidden_size"),
+     py::arg("out_size")
+ )
+-.def("run_bsz1", &BC_MLP::run_bsz1);
++.def("run_bsz1", &BC_MLP::run_bsz1)
++.def("run_bszN", &BC_MLP::run_bszN);
+diff --git a/exllamav3/exllamav3_ext/norm.cu b/exllamav3/exllamav3_ext/norm.cu
+index b891b055..ab4c7c20 100644
+--- a/exllamav3/exllamav3_ext/norm.cu
++++ b/exllamav3/exllamav3_ext/norm.cu
+@@ -180,6 +180,7 @@ void rms_norm_kernel
+     static_assert(input_fp32 || input_fp16, "rms_norm_kernel: input must be float or half type");
+     static_assert(output_fp32 || output_fp16, "rms_norm_kernel: output must be float or half type");
+     constexpr bool weight_bf16 = std::is_same_v<weight_t, bfloat16>;
++    constexpr bool weight_fp32 = std::is_same_v<weight_t, float>;
+     constexpr bool residual_fp16 = std::is_same_v<residual_t, half>;
+ 
+     int t = threadIdx.x;
+@@ -232,8 +233,9 @@ void rms_norm_kernel
+         if (w)
+         {
+             float4 w4;
+-            if constexpr (weight_bf16) read_bfloat164   (w4, ((const bfloat164*) w) + column);
+-            else                       read_half4<false>(w4, ((const half4*)     w) + column);
++            if constexpr (weight_fp32)      read_float4      (w4, ((const float4*)    w) + column);
++            else if constexpr (weight_bf16) read_bfloat164   (w4, ((const bfloat164*) w) + column);
++            else                            read_half4<false>(w4, ((const half4*)     w) + column);
+             if (constant_bias != 0.0f)
+             {
+                 w4.x += constant_bias;
+@@ -427,6 +429,18 @@ void rms_norm_impl
+     else __(kHalf,  half,  kBFloat16, bfloat16, kHalf,  half,  RES_IN,   kFloat, float)
+     else __(kFloat, float, kBFloat16, bfloat16, kHalf,  half,  RES_IN,   kHalf,  half)
+     else __(kFloat, float, kBFloat16, bfloat16, kHalf,  half,  RES_IN,   kFloat, float)
++    else __(kHalf,  half,  kFloat,    float,    kHalf,  half,  RES_NONE, kHalf,  half)
++    else __(kHalf,  half,  kFloat,    float,    kFloat, float, RES_NONE, kHalf,  half)
++    else __(kFloat, float, kFloat,    float,    kHalf,  half,  RES_NONE, kFloat, float)
++    else __(kFloat, float, kFloat,    float,    kFloat, float, RES_NONE, kFloat, float)
++    else __(kHalf,  half,  kFloat,    float,    kHalf,  half,  RES_POST, kHalf,  half)
++    else __(kHalf,  half,  kFloat,    float,    kFloat, float, RES_POST, kHalf,  half)
++    else __(kFloat, float, kFloat,    float,    kHalf,  half,  RES_POST, kFloat, float)
++    else __(kFloat, float, kFloat,    float,    kFloat, float, RES_POST, kFloat, float)
++    else __(kHalf,  half,  kFloat,    float,    kHalf,  half,  RES_IN,   kHalf,  half)
++    else __(kHalf,  half,  kFloat,    float,    kHalf,  half,  RES_IN,   kFloat, float)
++    else __(kFloat, float, kFloat,    float,    kHalf,  half,  RES_IN,   kHalf,  half)
++    else __(kFloat, float, kFloat,    float,    kHalf,  half,  RES_IN,   kFloat, float)
+ 
+     else TORCH_CHECK(false, "rms_norm: Invalid datatypes for input/output");
+     #undef __
+@@ -717,3 +731,242 @@ void gated_rms_norm
+ {
+     gated_rms_norm_gr(x, w, y, g, epsilon, constant_bias, nullptr, w_groups, gate_first, gate_act);
+ }
++
++template <bool y_fp16, bool has_pre>
++__global__ __launch_bounds__(1024)
++void ergo_post_gate_norm_kernel
++(
++    const void* __restrict__ y_in,
++    float* __restrict__ x_inout,
++    const float* __restrict__ post_w,
++    const float* __restrict__ gate_a,
++    const float* __restrict__ gate_b,
++    const float post_eps,
++    const float* __restrict__ pre_w,
++    half* __restrict__ pre_out,
++    const float pre_eps,
++    const int dim
++)
++{
++    const int t = threadIdx.x;
++    const int warp_id = t / 32;
++    const int lane_id = t % 32;
++    const size_t row_off = (size_t) blockIdx.x * dim;
++    const int columns = dim / 4;
++
++    __shared__ float sh_sums[32];
++    auto block_reduce = [&](float v) -> float
++    {
++        for (int offset = 16; offset > 0; offset >>= 1)
++            v += __shfl_xor_sync(0xffffffff, v, offset);
++        if (lane_id == 0) sh_sums[warp_id] = v;
++        __syncthreads();
++        const int n_warps = blockDim.x / 32;
++        float tot = (warp_id == 0 && lane_id < n_warps) ? sh_sums[lane_id] : 0.0f;
++        if (warp_id == 0)
++        {
++            for (int offset = 16; offset > 0; offset >>= 1)
++                tot += __shfl_xor_sync(0xffffffff, tot, offset);
++            if (lane_id == 0) sh_sums[0] = tot;
++        }
++        __syncthreads();
++        return sh_sums[0];
++    };
++
++    auto load_y4 = [&](int col) -> float4
++    {
++        float4 f4;
++        if constexpr (y_fp16) read_half4<true>(f4, ((const half4*) ((const half*) y_in + row_off)) + col);
++        else                  read_float4(f4, ((const float4*) ((const float*) y_in + row_off)) + col);
++        return f4;
++    };
++
++    if (columns <= 2048)
++    {
++        float4 y0 = {}, y1 = {};
++        float sy = 0.0f;
++        if (t < columns)
++        {
++            y0 = load_y4(t);
++            sy = sum_sq4(sy, y0);
++        }
++        if (t + 1024 < columns)
++        {
++            y1 = load_y4(t + 1024);
++            sy = sum_sq4(sy, y1);
++        }
++        const float rmf_y = rsqrtf(block_reduce(sy) / (float) dim + post_eps);
++
++        float4 xn0 = {}, xn1 = {};
++        float sx = 0.0f;
++        float4* x_row = (float4*) (x_inout + row_off);
++        if (t < columns)
++        {
++            float4 pw = ((const float4*) post_w)[t];
++            float4 ga = ((const float4*) gate_a)[t];
++            float4 gb = ((const float4*) gate_b)[t];
++            float4 xo = x_row[t];
++            xn0.x = ga.x * (y0.x * rmf_y * pw.x) + gb.x * xo.x;
++            xn0.y = ga.y * (y0.y * rmf_y * pw.y) + gb.y * xo.y;
++            xn0.z = ga.z * (y0.z * rmf_y * pw.z) + gb.z * xo.z;
++            xn0.w = ga.w * (y0.w * rmf_y * pw.w) + gb.w * xo.w;
++            x_row[t] = xn0;
++            if constexpr (has_pre) sx = sum_sq4(sx, xn0);
++        }
++        if (t + 1024 < columns)
++        {
++            const int c1 = t + 1024;
++            float4 pw = ((const float4*) post_w)[c1];
++            float4 ga = ((const float4*) gate_a)[c1];
++            float4 gb = ((const float4*) gate_b)[c1];
++            float4 xo = x_row[c1];
++            xn1.x = ga.x * (y1.x * rmf_y * pw.x) + gb.x * xo.x;
++            xn1.y = ga.y * (y1.y * rmf_y * pw.y) + gb.y * xo.y;
++            xn1.z = ga.z * (y1.z * rmf_y * pw.z) + gb.z * xo.z;
++            xn1.w = ga.w * (y1.w * rmf_y * pw.w) + gb.w * xo.w;
++            x_row[c1] = xn1;
++            if constexpr (has_pre) sx = sum_sq4(sx, xn1);
++        }
++
++        if constexpr (has_pre)
++        {
++            const float rmf_x = rsqrtf(block_reduce(sx) / (float) dim + pre_eps);
++            half4* out_row = (half4*) (pre_out + row_off);
++            if (t < columns)
++            {
++                float4 qw = ((const float4*) pre_w)[t];
++                float4 o4 = make_float4(xn0.x * rmf_x * qw.x, xn0.y * rmf_x * qw.y,
++                                        xn0.z * rmf_x * qw.z, xn0.w * rmf_x * qw.w);
++                write_half4(o4, out_row + t);
++            }
++            if (t + 1024 < columns)
++            {
++                const int c1 = t + 1024;
++                float4 qw = ((const float4*) pre_w)[c1];
++                float4 o4 = make_float4(xn1.x * rmf_x * qw.x, xn1.y * rmf_x * qw.y,
++                                        xn1.z * rmf_x * qw.z, xn1.w * rmf_x * qw.w);
++                write_half4(o4, out_row + c1);
++            }
++        }
++    }
++    else
++    {
++        float sy = 0.0f;
++        for (int col = t; col < columns; col += blockDim.x)
++        {
++            float4 y4 = load_y4(col);
++            sy = sum_sq4(sy, y4);
++        }
++        const float rmf_y = rsqrtf(block_reduce(sy) / (float) dim + post_eps);
++        float sx = 0.0f;
++        float4* x_row = (float4*) (x_inout + row_off);
++        for (int col = t; col < columns; col += blockDim.x)
++        {
++            float4 y4 = load_y4(col);
++            float4 pw = ((const float4*) post_w)[col];
++            float4 ga = ((const float4*) gate_a)[col];
++            float4 gb = ((const float4*) gate_b)[col];
++            float4 xo = x_row[col];
++            float4 xn = make_float4(
++                ga.x * (y4.x * rmf_y * pw.x) + gb.x * xo.x,
++                ga.y * (y4.y * rmf_y * pw.y) + gb.y * xo.y,
++                ga.z * (y4.z * rmf_y * pw.z) + gb.z * xo.z,
++                ga.w * (y4.w * rmf_y * pw.w) + gb.w * xo.w
++            );
++            x_row[col] = xn;
++            if constexpr (has_pre) sx = sum_sq4(sx, xn);
++        }
++        if constexpr (has_pre)
++        {
++            const float rmf_x = rsqrtf(block_reduce(sx) / (float) dim + pre_eps);
++            half4* out_row = (half4*) (pre_out + row_off);
++            for (int col = t; col < columns; col += blockDim.x)
++            {
++                float4 xn = x_row[col];
++                float4 qw = ((const float4*) pre_w)[col];
++                float4 o4 = make_float4(xn.x * rmf_x * qw.x, xn.y * rmf_x * qw.y,
++                                        xn.z * rmf_x * qw.z, xn.w * rmf_x * qw.w);
++                write_half4(o4, out_row + col);
++            }
++        }
++    }
++}
++
++void ergo_post_gate_norm
++(
++    at::Tensor y,
++    at::Tensor x_inout,
++    at::Tensor post_w,
++    at::Tensor gate_a,
++    at::Tensor gate_b,
++    float post_eps,
++    c10::optional<at::Tensor> pre_w,
++    c10::optional<at::Tensor> pre_out,
++    float pre_eps
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(x_inout.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    TORCH_CHECK(y.is_contiguous() && x_inout.is_contiguous() && post_w.is_contiguous()
++                && gate_a.is_contiguous() && gate_b.is_contiguous(),
++                "ergo_post_gate_norm: tensors must be contiguous");
++    TORCH_CHECK_DTYPE(x_inout, kFloat);
++    TORCH_CHECK_DTYPE(post_w, kFloat);
++    TORCH_CHECK_DTYPE(gate_a, kFloat);
++    TORCH_CHECK_DTYPE(gate_b, kFloat);
++    TORCH_CHECK(y.scalar_type() == at::kFloat || y.scalar_type() == at::kHalf,
++                "ergo_post_gate_norm: y must be float or half");
++    TORCH_CHECK_SHAPES_FULL(y, x_inout);
++    const int dim = (int) x_inout.size(-1);
++    TORCH_CHECK(dim > 0 && (dim % 4) == 0, "ergo_post_gate_norm: dim must be divisible by 4");
++    TORCH_CHECK(post_w.numel() == dim && gate_a.numel() == dim && gate_b.numel() == dim,
++                "ergo_post_gate_norm: weight/gate dim mismatch");
++
++    int rows = (int) (x_inout.numel() / dim);
++    if (rows == 0) return;
++
++    const bool has_pre = pre_w.has_value();
++    const float* pre_w_ptr = nullptr;
++    half* pre_out_ptr = nullptr;
++    if (has_pre)
++    {
++        TORCH_CHECK(pre_out.has_value(), "ergo_post_gate_norm: pre_out required with pre_w");
++        TORCH_CHECK(pre_w.value().is_contiguous() && pre_out.value().is_contiguous(),
++                    "ergo_post_gate_norm: pre_w/pre_out must be contiguous");
++        TORCH_CHECK_DTYPE(pre_w.value(), kFloat);
++        TORCH_CHECK_DTYPE(pre_out.value(), kHalf);
++        TORCH_CHECK(pre_w.value().numel() == dim && pre_out.value().sizes() == x_inout.sizes(),
++                    "ergo_post_gate_norm: pre_w/pre_out shape mismatch");
++        pre_w_ptr = (const float*) pre_w.value().data_ptr();
++        pre_out_ptr = (half*) pre_out.value().data_ptr();
++    }
++
++    int threads = MIN(1024, CEIL_DIVIDE(dim / 4, 32) * 32);
++    dim3 block(threads);
++    dim3 grid(rows);
++
++    const bool y_fp16 = (y.scalar_type() == at::kHalf);
++    if (y_fp16 && has_pre)
++        ergo_post_gate_norm_kernel<true, true><<<grid, block, 0, stream>>>(
++            y.data_ptr(), (float*) x_inout.data_ptr(), (const float*) post_w.data_ptr(),
++            (const float*) gate_a.data_ptr(), (const float*) gate_b.data_ptr(), post_eps,
++            pre_w_ptr, pre_out_ptr, pre_eps, dim);
++    else if (y_fp16 && !has_pre)
++        ergo_post_gate_norm_kernel<true, false><<<grid, block, 0, stream>>>(
++            y.data_ptr(), (float*) x_inout.data_ptr(), (const float*) post_w.data_ptr(),
++            (const float*) gate_a.data_ptr(), (const float*) gate_b.data_ptr(), post_eps,
++            nullptr, nullptr, 0.0f, dim);
++    else if (!y_fp16 && has_pre)
++        ergo_post_gate_norm_kernel<false, true><<<grid, block, 0, stream>>>(
++            y.data_ptr(), (float*) x_inout.data_ptr(), (const float*) post_w.data_ptr(),
++            (const float*) gate_a.data_ptr(), (const float*) gate_b.data_ptr(), post_eps,
++            pre_w_ptr, pre_out_ptr, pre_eps, dim);
++    else
++        ergo_post_gate_norm_kernel<false, false><<<grid, block, 0, stream>>>(
++            y.data_ptr(), (float*) x_inout.data_ptr(), (const float*) post_w.data_ptr(),
++            (const float*) gate_a.data_ptr(), (const float*) gate_b.data_ptr(), post_eps,
++            nullptr, nullptr, 0.0f, dim);
++
++    cuda_check(cudaPeekAtLastError());
++}
+diff --git a/exllamav3/exllamav3_ext/norm.cuh b/exllamav3/exllamav3_ext/norm.cuh
+index 1833dd1e..68152dcf 100644
+--- a/exllamav3/exllamav3_ext/norm.cuh
++++ b/exllamav3/exllamav3_ext/norm.cuh
+@@ -77,3 +77,16 @@ void rms_norm_gr
+     bool span_heads,
+     Graph* graph
+ );
++
++void ergo_post_gate_norm
++(
++    at::Tensor y,
++    at::Tensor x_inout,
++    at::Tensor post_w,
++    at::Tensor gate_a,
++    at::Tensor gate_b,
++    float post_eps,
++    c10::optional<at::Tensor> pre_w,
++    c10::optional<at::Tensor> pre_out,
++    float pre_eps
++);
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe.cu b/exllamav3/exllamav3_ext/quant/exl3_moe.cu
+index 5fdea198..90b10176 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe.cu
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe.cu
+@@ -702,3 +702,172 @@ void exl3_moe_gather
+     );
+     cuda_check(cudaPeekAtLastError());
+ }
++
++
++__global__ void exl3_moe_gather_ergo_kernel
++(
++    float* __restrict__ output_state,
++    const float* __restrict__ output_scratch,
++    const float* __restrict__ expert_norm,
++    const int64_t* __restrict__ flat_expert,
++    const int64_t* __restrict__ inv_order,
++    const int64_t* __restrict__ expert_start,
++    const int64_t* __restrict__ slot_base,
++    const int64_t* __restrict__ slot_kind,
++    const half* __restrict__ weight_sorted,
++    const int hidden_dim,
++    const int topk,
++    const int num_experts
++)
++{
++    __shared__ int64_t slots[MOE_GATHER_MAX_TOPK];
++    __shared__ int32_t exps[MOE_GATHER_MAX_TOPK];
++    __shared__ float wts[MOE_GATHER_MAX_TOPK];
++    __shared__ int nslots;
++    const int token = blockIdx.x;
++    if (threadIdx.x < topk)
++    {
++        int64_t a = (int64_t) token * topk + threadIdx.x;
++        int64_t e = flat_expert[a];
++        int64_t slot = -1;
++        int32_t exp_id = -1;
++        float wt = 0.0f;
++        if (e >= 0 && e < num_experts)
++        {
++            int64_t kind = slot_kind[e];
++            if (kind)
++            {
++                int64_t pos = inv_order[a];
++                slot = slot_base[e] + (pos - expert_start[e]);
++                wt = __half2float(weight_sorted[pos]);
++                exp_id = (kind == 1) ? (int32_t) e : -1;
++            }
++        }
++        slots[threadIdx.x] = slot;
++        exps[threadIdx.x] = exp_id;
++        wts[threadIdx.x] = wt;
++    }
++    __syncthreads();
++    if (threadIdx.x == 0)
++    {
++        int n = 0;
++        for (int k = 0; k < topk; ++k)
++            if (slots[k] >= 0)
++            {
++                slots[n] = slots[k];
++                exps[n] = exps[k];
++                wts[n] = wts[k];
++                ++n;
++            }
++        nslots = n;
++    }
++    __syncthreads();
++    const int n = nslots;
++    if (n == 0) return;
++    if ((hidden_dim & 3) == 0)
++    {
++        const int cols4 = hidden_dim / 4;
++        float4* out4 = (float4*) output_state;
++        const float4* scr4 = (const float4*) output_scratch;
++        const float4* nrm4 = (const float4*) expert_norm;
++        for (int col4 = threadIdx.x; col4 < cols4; col4 += blockDim.x)
++        {
++            float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++            for (int k = 0; k < n; ++k)
++            {
++                float4 s = scr4[slots[k] * cols4 + col4];
++                float wt = wts[k];
++                int32_t eid = exps[k];
++                if (eid >= 0)
++                {
++                    float4 g = nrm4[(int64_t) eid * cols4 + col4];
++                    sum.x += __half2float(__float2half_rn(s.x * g.x)) * wt;
++                    sum.y += __half2float(__float2half_rn(s.y * g.y)) * wt;
++                    sum.z += __half2float(__float2half_rn(s.z * g.z)) * wt;
++                    sum.w += __half2float(__float2half_rn(s.w * g.w)) * wt;
++                }
++                else
++                {
++                    sum.x += s.x * wt;
++                    sum.y += s.y * wt;
++                    sum.z += s.z * wt;
++                    sum.w += s.w * wt;
++                }
++            }
++            float4 cur = out4[(int64_t) token * cols4 + col4];
++            out4[(int64_t) token * cols4 + col4] = make_float4(
++                cur.x + sum.x, cur.y + sum.y, cur.z + sum.z, cur.w + sum.w);
++        }
++    }
++    else
++    {
++        for (int col = threadIdx.x; col < hidden_dim; col += blockDim.x)
++        {
++            float sum = 0.0f;
++            for (int k = 0; k < n; ++k)
++            {
++                float v = output_scratch[slots[k] * hidden_dim + col];
++                int32_t eid = exps[k];
++                if (eid >= 0)
++                    v = __half2float(__float2half_rn(v * expert_norm[(int64_t) eid * hidden_dim + col]));
++                sum += v * wts[k];
++            }
++            output_state[(int64_t) token * hidden_dim + col] += sum;
++        }
++    }
++}
++
++void exl3_moe_gather_ergo
++(
++    at::Tensor output_state,
++    const at::Tensor& output_scratch,
++    const at::Tensor& expert_norm,
++    const at::Tensor& flat_expert,
++    const at::Tensor& inv_order,
++    const at::Tensor& expert_start,
++    const at::Tensor& slot_base,
++    const at::Tensor& slot_kind,
++    const at::Tensor& weight_sorted
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(output_state.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    TORCH_CHECK_DTYPE(output_state, kFloat);
++    TORCH_CHECK_DTYPE(output_scratch, kFloat);
++    TORCH_CHECK_DTYPE(expert_norm, kFloat);
++    TORCH_CHECK_DTYPE(flat_expert, kLong);
++    TORCH_CHECK_DTYPE(inv_order, kLong);
++    TORCH_CHECK_DTYPE(expert_start, kLong);
++    TORCH_CHECK_DTYPE(slot_base, kLong);
++    TORCH_CHECK_DTYPE(slot_kind, kLong);
++    TORCH_CHECK_DTYPE(weight_sorted, kHalf);
++    TORCH_CHECK(output_state.is_contiguous() && output_state.dim() == 2, "exl3_moe_gather_ergo: output_state");
++    TORCH_CHECK(output_scratch.is_contiguous() && output_scratch.dim() == 2 && output_scratch.size(1) == output_state.size(1),
++                "exl3_moe_gather_ergo: output_scratch must be [slots, hidden]");
++    TORCH_CHECK(expert_norm.is_contiguous() && expert_norm.dim() == 2 && expert_norm.size(1) == output_state.size(1),
++                "exl3_moe_gather_ergo: expert_norm must be [experts, hidden]");
++    int tokens = output_state.size(0);
++    if (!tokens) return;
++    int hidden_dim = output_state.size(1);
++    int num_assign = flat_expert.size(0);
++    TORCH_CHECK(num_assign % tokens == 0, "exl3_moe_gather_ergo: assignments / tokens");
++    int topk = num_assign / tokens;
++    int num_experts = slot_kind.size(0);
++    TORCH_CHECK(expert_norm.size(0) >= num_experts, "exl3_moe_gather_ergo: expert_norm size");
++    TORCH_CHECK(topk <= MOE_GATHER_MAX_TOPK, "exl3_moe_gather_ergo: top-k too large");
++    int threads = (hidden_dim & 3) == 0 ? MAX(MIN(hidden_dim / 4, 1024), 32) : MAX(MIN(hidden_dim, 1024), 32);
++    exl3_moe_gather_ergo_kernel<<<tokens, threads, 0, stream>>>
++    (
++        (float*) output_state.data_ptr(),
++        (const float*) output_scratch.data_ptr(),
++        (const float*) expert_norm.data_ptr(),
++        (const int64_t*) flat_expert.data_ptr(),
++        (const int64_t*) inv_order.data_ptr(),
++        (const int64_t*) expert_start.data_ptr(),
++        (const int64_t*) slot_base.data_ptr(),
++        (const int64_t*) slot_kind.data_ptr(),
++        (const half*) weight_sorted.data_ptr(),
++        hidden_dim, topk, num_experts
++    );
++    cuda_check(cudaPeekAtLastError());
++}
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe.cuh
+index 9a7c3a26..78e84aaf 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe.cuh
+@@ -61,3 +61,16 @@ void exl3_moe_gather
+     const at::Tensor& slot_kind,
+     const at::Tensor& weight_sorted
+ );
++
++void exl3_moe_gather_ergo
++(
++    at::Tensor output_state,
++    const at::Tensor& output_scratch,
++    const at::Tensor& expert_norm,
++    const at::Tensor& flat_expert,
++    const at::Tensor& inv_order,
++    const at::Tensor& expert_start,
++    const at::Tensor& slot_base,
++    const at::Tensor& slot_kind,
++    const at::Tensor& weight_sorted
++);
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
+index 03d12bd9..2f8ebb8c 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
+@@ -7,6 +7,7 @@
+ #define MOE_ACT_SILU 0
+ #define MOE_ACT_GELU 1
+ #define MOE_ACT_RELU2_NOGATE 2  // non-gated relu2 (NemotronH): gate GEMM and staging skipped
++#define MOE_ACT_ERGO_RELU2 4    // non-gated overflow-safe fp32 relu2 + unweighted scratch (Ergo)
+ 
+ #define MOE_SMS_PER_EXPERT 8       // default/minimum group width, also sets max concurrency (buffer count)
+ #define MOE_MAX_SMS_PER_EXPERT 32  // widest expert group when few experts are active
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
+index 3c214bd8..8cca3afe 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
+@@ -22,6 +22,96 @@
+ #include "exl3_devctx.cuh"
+ #include "../ptx.cuh"
+ 
++__device__ inline float had_hf_r_128_ergo_amax_inner
++(
++    const half* __restrict__ input_ptr_u,
++    const half* __restrict__ post_scale_u,
++    const float r_scale
++)
++{
++    int t = threadIdx.x & 31;
++    half4 vu = ((const half4*) input_ptr_u)[t];
++
++    float v0 = __half2float(__low2half(vu.x));
++    float v1 = __half2float(__high2half(vu.x));
++    float v2 = __half2float(__low2half(vu.y));
++    float v3 = __half2float(__high2half(vu.y));
++    float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
++    float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
++    shuffle_had_f4x32(h0, h1, h2, h3, t);
++    vu.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
++    vu.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
++
++    int i = blockIdx.y * 32 + t;
++    half4 scales_u = ((const half4*) post_scale_u)[i];
++    vu.x = __hmul2(vu.x, scales_u.x);
++    vu.y = __hmul2(vu.y, scales_u.y);
++
++    float u0 = fmaxf(__low2float(vu.x), 0.0f);  u0 *= u0;
++    float u1 = fmaxf(__high2float(vu.x), 0.0f); u1 *= u1;
++    float u2 = fmaxf(__low2float(vu.y), 0.0f);  u2 *= u2;
++    float u3 = fmaxf(__high2float(vu.y), 0.0f); u3 *= u3;
++    float m = fmaxf(fmaxf(u0, u1), fmaxf(u2, u3));
++    #pragma unroll
++    for (int o = 16; o > 0; o >>= 1)
++        m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
++    return m;
++}
++
++__device__ inline void had_hf_r_128_ergo_act_inner
++(
++    const half* __restrict__ input_ptr_u,
++    half* __restrict__ output_ptr,
++    const half* __restrict__ post_scale_u,
++    const half* __restrict__ pre_scale_d,
++    const float r_scale,
++    const float inv_row_scale
++)
++{
++    int t = threadIdx.x & 31;
++    half4 vu = ((const half4*) input_ptr_u)[t];
++
++    float v0 = __half2float(__low2half(vu.x));
++    float v1 = __half2float(__high2half(vu.x));
++    float v2 = __half2float(__low2half(vu.y));
++    float v3 = __half2float(__high2half(vu.y));
++    float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
++    float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
++    shuffle_had_f4x32(h0, h1, h2, h3, t);
++    vu.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
++    vu.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
++
++    int i = blockIdx.y * 32 + t;
++    half4 scales_u = ((const half4*) post_scale_u)[i];
++    vu.x = __hmul2(vu.x, scales_u.x);
++    vu.y = __hmul2(vu.y, scales_u.y);
++
++    float u0 = fmaxf(__low2float(vu.x), 0.0f);  u0 = (u0 * u0) * inv_row_scale;
++    float u1 = fmaxf(__high2float(vu.x), 0.0f); u1 = (u1 * u1) * inv_row_scale;
++    float u2 = fmaxf(__low2float(vu.y), 0.0f);  u2 = (u2 * u2) * inv_row_scale;
++    float u3 = fmaxf(__high2float(vu.y), 0.0f); u3 = (u3 * u3) * inv_row_scale;
++
++    half4 vg;
++    vg.x = __floats2half2_rn(u0, u1);
++    vg.y = __floats2half2_rn(u2, u3);
++
++    half4 scales_d = ((const half4*) pre_scale_d)[i];
++    vg.x = __hmul2(vg.x, scales_d.x);
++    vg.y = __hmul2(vg.y, scales_d.y);
++
++    v0 = __half2float(__low2half(vg.x));
++    v1 = __half2float(__high2half(vg.x));
++    v2 = __half2float(__low2half(vg.y));
++    v3 = __half2float(__high2half(vg.y));
++    s0 = v0 + v1; d0 = v0 - v1; s1 = v2 + v3; d1 = v2 - v3;
++    h0 = s0 + s1; h1 = d0 + d1; h2 = s0 - s1; h3 = d0 - d1;
++    shuffle_had_f4x32(h0, h1, h2, h3, t);
++    vg.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
++    vg.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
++
++    ((half4*) output_ptr)[t] = vg;
++}
++
+ // M_TILE: rows per GEMM tile. 16 is the general instance; 32 and 64 (mul1 only) amortise the
+ // B dequant over more rows and are launched separately over the experts whose token count
+ // warrants them ([count_lo, count_hi], see exl3_moe). Separate instances rather than one
+@@ -209,7 +299,7 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+ 
+         // Gather + input hadamard for g, u. Non-gated mode skips the g staging (and the g GEMM
+         // below); the activation synthesizes the gate lane from u
+-        const bool gated = act_function != MOE_ACT_RELU2_NOGATE;
++        const bool gated = act_function != MOE_ACT_RELU2_NOGATE && act_function != MOE_ACT_ERGO_RELU2;
+         auto had_gather_gu_in = [&]()
+         {
+             const int warps_per_token = hidden_dim / 128;
+@@ -277,6 +367,46 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+         {
+             const int warps_per_token = intermediate_dim / 128;
+             const int total_warps = token_count * warps_per_token;
++            if (act_function == MOE_ACT_ERGO_RELU2)
++            {
++                float* row_scales = (float*) temp_state_u;
++                for (int r = block_idx * block_threads + threadIdx.x; r < token_count; r += group_threads)
++                    row_scales[r] = 1.0f;
++                group_barrier(group_idx, group_size, barrier_counters_sense);
++                for (int warp_idx = warp_idx0; warp_idx < total_warps; warp_idx += warps_per_group)
++                {
++                    int row = warp_idx / warps_per_token;
++                    int token_off = warp_idx % warps_per_token;
++                    float wmax = had_hf_r_128_ergo_amax_inner(
++                        temp_intermediate_u + 128 * warp_idx,
++                        exp_up_svh + 128 * token_off,
++                        0.088388347648f
++                    );
++                    if ((threadIdx.x & 31) == 0)
++                    {
++                        float rs = fmaxf(wmax * (1.0f / 4096.0f), 1.0f);
++                        if (rs > 1.0f)
++                            atomicMax((int*) (row_scales + row), __float_as_int(rs));
++                    }
++                }
++                group_barrier(group_idx, group_size, barrier_counters_sense);
++                for (int warp_idx = warp_idx0; warp_idx < total_warps; warp_idx += warps_per_group)
++                {
++                    int row = warp_idx / warps_per_token;
++                    int token_off = warp_idx % warps_per_token;
++                    float inv_rs = 1.0f / row_scales[row];
++                    had_hf_r_128_ergo_act_inner(
++                        temp_intermediate_u + 128 * warp_idx,
++                        temp_intermediate_g + 128 * warp_idx,
++                        exp_up_svh + 128 * token_off,
++                        exp_down_suh + 128 * token_off,
++                        0.088388347648f,
++                        inv_rs
++                    );
++                }
++                group_barrier(group_idx, group_size, barrier_counters_sense);
++                return;
++            }
+             for (int warp_idx = warp_idx0; warp_idx < total_warps; warp_idx += warps_per_group)
+             {
+                 int token_off = warp_idx % warps_per_token;
+@@ -361,12 +491,15 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+                 if (output_scratch)
+                 {
+                     float* out_ptr = output_scratch + (slot_base + row) * hidden_dim + token_off * 128;
++                    float out_scale = (act_function == MOE_ACT_ERGO_RELU2)
++                        ? (0.088388347648f * ((const float*) temp_state_u)[row])
++                        : (0.088388347648f * __half2float(weight));
+                     had_hf_r_128_d_inner<false>
+                     (
+                         temp_state_g + 128 * warp_idx,
+                         out_ptr,
+                         exp_down_svh + 128 * token_off,
+-                        0.088388347648f * __half2float(weight)
++                        out_scale
+                     );
+                 }
+                 else
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+index a2f24ad3..20c532f9 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+@@ -145,6 +145,14 @@ struct Exl3GemvMrParams
+     const half* weights;
+     int seg_counters[EXL3_MGEMV_SEG_COUNTERS];
+     int red_counters[EXL3_MGEMV_RED_COUNTERS];   // weighted reduce, per output segment
++    int ergo_n_groups;
++    int ergo_n_packed;
++    int ergo_bkt_loc[128];
++    int ergo_bkt_cnt[128];
++    int ergo_bkt_base[128];
++    int ergo_packed_slot[128];
++    int ergo_packed_loc[128];
++    int ergo_slot_packed[128];
+ };
+ 
+ static Exl3GemvMrParams* exl3_gemv_mr_param_block(int device, bool allow_alloc)
+@@ -2715,6 +2723,457 @@ void exl3_ergo_moe_rmsnorm_reduce
+     }
+ }
+ 
++
++static bool exl3_rocm_ergo_moe_dedup_enabled()
++{
++    static const bool on = []
++    {
++        const char* env = std::getenv("EXL3_ROCM_ERGO_MOE_DEDUP");
++        return !env || atoi(env) != 0;
++    }();
++    return on;
++}
++
++static __global__
++__launch_bounds__(256)
++void exl3_ergo_moe_bucket
++(
++    Exl3GemvMrParams* __restrict__ pb,
++    const int64_t* __restrict__ sel,
++    const int S,
++    const int E,
++    const int min_e,
++    const int max_e
++)
++{
++    __shared__ int sh_head[256];
++    __shared__ int sh_tail[256];
++    __shared__ int sh_cnt[256];
++    __shared__ int sh_next[128];
++    __shared__ int sh_uniq[128];
++
++    const int tid = threadIdx.x;
++    sh_head[tid] = -1;
++    sh_tail[tid] = -1;
++    sh_cnt[tid] = 0;
++    __syncthreads();
++
++    if (tid == 0)
++    {
++        int n_uniq = 0;
++        for (int j = 0; j < S; ++j)
++        {
++            const int loc = exl3_moe_dec_local(sel[j], min_e, max_e);
++            if (loc < 0 || loc >= E)
++            {
++                pb->ergo_slot_packed[j] = -1;
++                continue;
++            }
++            sh_next[j] = -1;
++            if (sh_cnt[loc] == 0)
++            {
++                sh_uniq[n_uniq++] = loc;
++                sh_head[loc] = j;
++                sh_tail[loc] = j;
++            }
++            else
++            {
++                sh_next[sh_tail[loc]] = j;
++                sh_tail[loc] = j;
++            }
++            sh_cnt[loc] += 1;
++        }
++        int ng = 0;
++        int p = 0;
++        for (int u = 0; u < n_uniq; ++u)
++        {
++            const int loc = sh_uniq[u];
++            int cur = sh_head[loc];
++            int rem = sh_cnt[loc];
++            while (rem > 0)
++            {
++                const int chunk = rem > 8 ? 8 : rem;
++                pb->ergo_bkt_loc[ng] = loc;
++                pb->ergo_bkt_cnt[ng] = chunk;
++                pb->ergo_bkt_base[ng] = p;
++                ++ng;
++                for (int c = 0; c < chunk; ++c)
++                {
++                    pb->ergo_packed_slot[p] = cur;
++                    pb->ergo_packed_loc[p] = loc;
++                    pb->ergo_slot_packed[cur] = p;
++                    ++p;
++                    cur = sh_next[cur];
++                }
++                rem -= chunk;
++            }
++        }
++        pb->ergo_n_groups = ng;
++        pb->ergo_n_packed = p;
++    }
++}
++
++static __global__
++__launch_bounds__(256)
++void exl3_ergo_moe_had_u_bkt
++(
++    const Exl3GemvMrParams* __restrict__ pb,
++    const half* __restrict__ y,
++    const uintptr_t* __restrict__ suh_u,
++    half* __restrict__ yh,
++    const int size_k,
++    const int top_k
++)
++{
++    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
++    const int lane = threadIdx.x % 32;
++    const int k_segs = size_k / 128;
++    const int p = warp_id / k_segs;
++    if (p >= pb->ergo_n_packed) return;
++    const int seg = warp_id % k_segs;
++    const int j = pb->ergo_packed_slot[p];
++    const int loc = pb->ergo_packed_loc[p];
++    const int token = j / top_k;
++    const half* suh = (const half*) suh_u[loc];
++    exl3_gemv_had_in_128(y + (int64_t) token * size_k + seg * 128,
++                         yh + (int64_t) p * size_k + seg * 128, suh + seg * 128, lane);
++}
++
++template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int M_CAP>
++static __global__
++__launch_bounds__(WARPS_PER_BLOCK * 32)
++__attribute__((amdgpu_flat_work_group_size(WARPS_PER_BLOCK * 32, WARPS_PER_BLOCK * 32)))
++void exl3_ergo_moe_dot_bkt
++(
++    Exl3GemvMrParams* __restrict__ pb,
++    const uintptr_t* __restrict__ B_list,
++    const uintptr_t* __restrict__ svh_list,
++    const half* __restrict__ A_had,
++    void* __restrict__ C,
++    const int size_k,
++    const int size_n,
++    const int core,
++    const int tpb
++)
++{
++    const int g = blockIdx.y;
++    if (g >= pb->ergo_n_groups) return;
++
++    const int warp_id = threadIdx.x / 32;
++    const int lane = threadIdx.x % 32;
++    const int tile_n = blockIdx.x * tpb;
++    const int n_tiles = size_n / 16;
++
++    const int loc = pb->ergo_bkt_loc[g];
++    const int m_g = pb->ergo_bkt_cnt[g];
++    const int p0 = pb->ergo_bkt_base[g];
++    const half* A_g = A_had + (int64_t) p0 * size_k;
++    const int64_t row_off = (int64_t) p0 * size_n;
++    int* seg_c = pb->seg_counters + g * (size_n / 128);
++    const uint16_t* B_ptr = (const uint16_t*) B_list[loc];
++    const half* svh_ptr = (const half*) svh_list[loc];
++
++    if (m_g == 1)
++    {
++        exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 1>(
++            A_g, size_k, B_ptr, size_k, n_tiles, tile_n, C, row_off, size_n, 1,
++            svh_ptr, seg_c, warp_id, lane, core, tpb);
++    }
++    else if constexpr (M_CAP >= 2)
++    {
++        if (m_g == 2)
++        {
++            exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 2>(
++                A_g, size_k, B_ptr, size_k, n_tiles, tile_n, C, row_off, size_n, 2,
++                svh_ptr, seg_c, warp_id, lane, core, tpb);
++        }
++        else if constexpr (M_CAP >= 4)
++        {
++            if (m_g <= 4)
++            {
++                exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 4>(
++                    A_g, size_k, B_ptr, size_k, n_tiles, tile_n, C, row_off, size_n, m_g,
++                    svh_ptr, seg_c, warp_id, lane, core, tpb);
++            }
++            else if constexpr (M_CAP >= 8)
++            {
++                exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, 8>(
++                    A_g, size_k, B_ptr, size_k, n_tiles, tile_n, C, row_off, size_n, m_g,
++                    svh_ptr, seg_c, warp_id, lane, core, tpb);
++            }
++        }
++    }
++}
++
++static bool exl3_ergo_moe_launch_dot_bkt
++(
++    Exl3GemvMrParams* pb, const uintptr_t* B_list, const uintptr_t* svh_list,
++    const half* A_had, void* C, int size_k, int size_n, int S, int top_k,
++    int bsz, int K, int cb, bool c_fp32, int device, cudaStream_t stream
++)
++{
++    if (!(K == 2 || K == 3 || K == 4 || K == 6) || !(cb == 1 || cb == 2))
++        return false;
++    const int n_tiles = size_n / 16;
++    const int warps = exl3_gemv_mr_warps(size_k, n_tiles, top_k);
++    const int core = exl3_gemv_core_mode();
++    const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, S, warps);
++    const int m_cap = bsz <= 2 ? 2 : (bsz <= 4 ? 4 : 8);
++    dim3 grid(n_tiles / tpb, S);
++    dim3 block(warps * 32);
++    size_t smem = exl3_gemv_mr_smem_bytes(warps, m_cap);
++
++    #define ERGO_BKT_L4(B_VAL, CFP, CB_VAL, W_VAL, MCAP)         hipLaunchKernelGGL((exl3_ergo_moe_dot_bkt<B_VAL, CFP, CB_VAL, W_VAL, MCAP>), grid, block, smem, stream,             pb, B_list, svh_list, A_had, C, size_k, size_n, core, tpb);
++    #define ERGO_BKT_L3(B_VAL, CFP, CB_VAL, W_VAL)         switch (m_cap) {             case 2: ERGO_BKT_L4(B_VAL, CFP, CB_VAL, W_VAL, 2) break;             case 4: ERGO_BKT_L4(B_VAL, CFP, CB_VAL, W_VAL, 4) break;             case 8: ERGO_BKT_L4(B_VAL, CFP, CB_VAL, W_VAL, 8) break;         }
++    #define ERGO_BKT_L2(B_VAL, CB_VAL, W_VAL)         if (c_fp32) { ERGO_BKT_L3(B_VAL, true, CB_VAL, W_VAL) }         else        { ERGO_BKT_L3(B_VAL, false, CB_VAL, W_VAL) }
++    #define ERGO_BKT_L1(B_VAL, CB_VAL)         switch (warps) {             case 4:  ERGO_BKT_L2(B_VAL, CB_VAL, 4)  break;             case 8:  ERGO_BKT_L2(B_VAL, CB_VAL, 8)  break;             case 16: ERGO_BKT_L2(B_VAL, CB_VAL, 16) break;         }
++    #define ERGO_BKT_CB(B_VAL)         if (cb == 1) { ERGO_BKT_L1(B_VAL, 1) } else { ERGO_BKT_L1(B_VAL, 2) }
++
++    switch (K)
++    {
++        case 2: ERGO_BKT_CB(2) break;
++        case 3: ERGO_BKT_CB(3) break;
++        case 4: ERGO_BKT_CB(4) break;
++        case 6: ERGO_BKT_CB(6) break;
++    }
++    #undef ERGO_BKT_CB
++    #undef ERGO_BKT_L1
++    #undef ERGO_BKT_L2
++    #undef ERGO_BKT_L3
++    #undef ERGO_BKT_L4
++    return true;
++}
++
++static __global__
++__launch_bounds__(256)
++void exl3_ergo_moe_had_relu2_scale_bkt
++(
++    const Exl3GemvMrParams* __restrict__ pb,
++    const half* __restrict__ up_out,
++    const uintptr_t* __restrict__ suh_d,
++    half* __restrict__ a_had,
++    float* __restrict__ row_scale,
++    const int I
++)
++{
++    const int p = blockIdx.x;
++    if (p >= pb->ergo_n_packed) return;
++    const int loc = pb->ergo_packed_loc[p];
++
++    const int warp_id = threadIdx.x / 32;
++    const int lane = threadIdx.x % 32;
++    const int n_segs = I / 128;
++    const half* row_u = up_out + (int64_t) p * I;
++    half* row_a = a_had + (int64_t) p * I;
++    const half* suh = (const half*) suh_d[loc];
++
++    __shared__ float smem_max[8];
++
++    if (n_segs <= 64)
++    {
++        float reg[8][4];
++        float tmax = 0.0f;
++        int idx = 0;
++        for (int seg = warp_id; seg < n_segs; seg += 8, ++idx)
++        {
++            half4 u = ((const half4*) (row_u + seg * 128))[lane];
++            float v0 = fmaxf(__half2float(__low2half(u.x)), 0.0f); v0 *= v0;
++            float v1 = fmaxf(__half2float(__high2half(u.x)), 0.0f); v1 *= v1;
++            float v2 = fmaxf(__half2float(__low2half(u.y)), 0.0f); v2 *= v2;
++            float v3 = fmaxf(__half2float(__high2half(u.y)), 0.0f); v3 *= v3;
++            reg[idx][0] = v0; reg[idx][1] = v1; reg[idx][2] = v2; reg[idx][3] = v3;
++            tmax = fmaxf(tmax, fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)));
++        }
++        for (int o = 16; o > 0; o >>= 1) tmax = fmaxf(tmax, __shfl_xor(tmax, o, 32));
++        if (lane == 0) smem_max[warp_id] = tmax;
++        __syncthreads();
++        if (warp_id == 0)
++        {
++            float bmax = lane < 8 ? smem_max[lane] : 0.0f;
++            for (int o = 4; o > 0; o >>= 1) bmax = fmaxf(bmax, __shfl_xor(bmax, o, 32));
++            float rs = fmaxf(bmax * (1.0f / 4096.0f), 1.0f);
++            if (lane == 0)
++            {
++                smem_max[0] = rs;
++                row_scale[p] = rs;
++            }
++        }
++        __syncthreads();
++        const float inv_rs = 1.0f / smem_max[0];
++        idx = 0;
++        for (int seg = warp_id; seg < n_segs; seg += 8, ++idx)
++        {
++            half4 v;
++            v.x = __floats2half2_rn(reg[idx][0] * inv_rs, reg[idx][1] * inv_rs);
++            v.y = __floats2half2_rn(reg[idx][2] * inv_rs, reg[idx][3] * inv_rs);
++            exl3_moe_had_in_128_v(v, row_a + seg * 128, suh + seg * 128, lane);
++        }
++    }
++    else
++    {
++        float tmax = 0.0f;
++        for (int seg = warp_id; seg < n_segs; seg += 8)
++        {
++            half4 u = ((const half4*) (row_u + seg * 128))[lane];
++            float v0 = fmaxf(__half2float(__low2half(u.x)), 0.0f); v0 *= v0;
++            float v1 = fmaxf(__half2float(__high2half(u.x)), 0.0f); v1 *= v1;
++            float v2 = fmaxf(__half2float(__low2half(u.y)), 0.0f); v2 *= v2;
++            float v3 = fmaxf(__half2float(__high2half(u.y)), 0.0f); v3 *= v3;
++            tmax = fmaxf(tmax, fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)));
++        }
++        for (int o = 16; o > 0; o >>= 1) tmax = fmaxf(tmax, __shfl_xor(tmax, o, 32));
++        if (lane == 0) smem_max[warp_id] = tmax;
++        __syncthreads();
++        if (warp_id == 0)
++        {
++            float bmax = lane < 8 ? smem_max[lane] : 0.0f;
++            for (int o = 4; o > 0; o >>= 1) bmax = fmaxf(bmax, __shfl_xor(bmax, o, 32));
++            float rs = fmaxf(bmax * (1.0f / 4096.0f), 1.0f);
++            if (lane == 0)
++            {
++                smem_max[0] = rs;
++                row_scale[p] = rs;
++            }
++        }
++        __syncthreads();
++        const float inv_rs = 1.0f / smem_max[0];
++        for (int seg = warp_id; seg < n_segs; seg += 8)
++        {
++            half4 u = ((const half4*) (row_u + seg * 128))[lane];
++            float v0 = fmaxf(__half2float(__low2half(u.x)), 0.0f); v0 = (v0 * v0) * inv_rs;
++            float v1 = fmaxf(__half2float(__high2half(u.x)), 0.0f); v1 = (v1 * v1) * inv_rs;
++            float v2 = fmaxf(__half2float(__low2half(u.y)), 0.0f); v2 = (v2 * v2) * inv_rs;
++            float v3 = fmaxf(__half2float(__high2half(u.y)), 0.0f); v3 = (v3 * v3) * inv_rs;
++            half4 v;
++            v.x = __floats2half2_rn(v0, v1);
++            v.y = __floats2half2_rn(v2, v3);
++            exl3_moe_had_in_128_v(v, row_a + seg * 128, suh + seg * 128, lane);
++        }
++    }
++}
++
++static __global__
++__launch_bounds__(512)
++void exl3_ergo_moe_rmsnorm_reduce_bkt
++(
++    const Exl3GemvMrParams* __restrict__ pb,
++    const float* __restrict__ dn_out,
++    const float* __restrict__ row_scale,
++    const half* __restrict__ weights,
++    const float* __restrict__ expert_norm,
++    float* __restrict__ out,
++    const int top_k,
++    const int H,
++    const int Ho,
++    const float eps
++)
++{
++    const int b = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int warp_id = tid / 32;
++    const int lane = tid % 32;
++    __shared__ float smem[16];
++
++    if (H <= 8192 && (H & 3) == 0)
++    {
++        const int n4 = H / 4;
++        float acc[4][4] = {};
++        for (int k = 0; k < top_k; ++k)
++        {
++            const int j = b * top_k + k;
++            const int p = pb->ergo_slot_packed[j];
++            if (p < 0) continue;
++            const int loc = pb->ergo_packed_loc[p];
++
++            const float rs = row_scale[p];
++            const float rw = __half2float(weights[j]);
++            const float4* dn4 = (const float4*) (dn_out + (int64_t) p * Ho);
++            const float4* g4 = (const float4*) (expert_norm + (int64_t) loc * H);
++
++            float val[4][4];
++            float ssq = 0.0f;
++            int idx = 0;
++            for (int c4 = tid; c4 < n4; c4 += 512, ++idx)
++            {
++                float4 d = dn4[c4];
++                float v0 = d.x * rs;
++                float v1 = d.y * rs;
++                float v2 = d.z * rs;
++                float v3 = d.w * rs;
++                val[idx][0] = v0; val[idx][1] = v1; val[idx][2] = v2; val[idx][3] = v3;
++                ssq += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
++            }
++            for (int o = 16; o > 0; o >>= 1) ssq += __shfl_xor(ssq, o, 32);
++            if (lane == 0) smem[warp_id] = ssq;
++            __syncthreads();
++            if (warp_id == 0)
++            {
++                float tot = lane < 16 ? smem[lane] : 0.0f;
++                for (int o = 8; o > 0; o >>= 1) tot += __shfl_xor(tot, o, 32);
++                if (lane == 0) smem[0] = rsqrtf(tot / (float) H + eps);
++            }
++            __syncthreads();
++            const float inv_rms = smem[0];
++
++            idx = 0;
++            for (int c4 = tid; c4 < n4; c4 += 512, ++idx)
++            {
++                float4 g = g4[c4];
++                acc[idx][0] += __half2float(__float2half_rn(val[idx][0] * inv_rms * g.x)) * rw;
++                acc[idx][1] += __half2float(__float2half_rn(val[idx][1] * inv_rms * g.y)) * rw;
++                acc[idx][2] += __half2float(__float2half_rn(val[idx][2] * inv_rms * g.z)) * rw;
++                acc[idx][3] += __half2float(__float2half_rn(val[idx][3] * inv_rms * g.w)) * rw;
++            }
++        }
++        float4* out4 = (float4*) (out + (int64_t) b * H);
++        int idx = 0;
++        for (int c4 = tid; c4 < n4; c4 += 512, ++idx)
++            out4[c4] = make_float4(acc[idx][0], acc[idx][1], acc[idx][2], acc[idx][3]);
++    }
++    else
++    {
++        float* out_b = out + (int64_t) b * H;
++        for (int c = tid; c < H; c += 512) out_b[c] = 0.0f;
++        __syncthreads();
++        for (int k = 0; k < top_k; ++k)
++        {
++            const int j = b * top_k + k;
++            const int p = pb->ergo_slot_packed[j];
++            if (p < 0) continue;
++            const int loc = pb->ergo_packed_loc[p];
++
++            const float rs = row_scale[p];
++            const float rw = __half2float(weights[j]);
++            const float* dn = dn_out + (int64_t) p * Ho;
++            const float* g = expert_norm + (int64_t) loc * H;
++
++            float ssq = 0.0f;
++            for (int c = tid; c < H; c += 512)
++            {
++                float v = dn[c] * rs;
++                ssq += v * v;
++            }
++            for (int o = 16; o > 0; o >>= 1) ssq += __shfl_xor(ssq, o, 32);
++            if (lane == 0) smem[warp_id] = ssq;
++            __syncthreads();
++            if (warp_id == 0)
++            {
++                float tot = lane < 16 ? smem[lane] : 0.0f;
++                for (int o = 8; o > 0; o >>= 1) tot += __shfl_xor(tot, o, 32);
++                if (lane == 0) smem[0] = rsqrtf(tot / (float) H + eps);
++            }
++            __syncthreads();
++            const float inv_rms = smem[0];
++
++            for (int c = tid; c < H; c += 512)
++            {
++                float normed = (dn[c] * rs) * inv_rms * g[c];
++                out_b[c] += __half2float(__float2half_rn(normed)) * rw;
++            }
++        }
++    }
++}
++
+ void exl3_rocm_ergo_moe_decode
+ (
+     const at::Tensor& y,
+@@ -2795,6 +3254,43 @@ void exl3_rocm_ergo_moe_decode
+ 
+     const int64_t* sel_p = (const int64_t*) sel.data_ptr();
+ 
++    // Multi-row deduplicated verify fastpath (bsz = 2..8): groups repeated active local
++    // experts across tokens in 1 warp so each 21 MB expert is read from LPDDR5X once.
++    if (
++        bsz >= 2 && E <= 256 && exl3_rocm_ergo_moe_dedup_enabled()
++        && ((int) K_u == 2 || (int) K_u == 3 || (int) K_u == 4 || (int) K_u == 6)
++        && ((int) K_d == 2 || (int) K_d == 3 || (int) K_d == 4 || (int) K_d == 6)
++        && ((int) cb_u == 1 || (int) cb_u == 2)
++        && ((int) cb_d == 1 || (int) cb_d == 2)
++    )
++    {
++        hipLaunchKernelGGL(exl3_ergo_moe_bucket, dim3(1), dim3(256), 0, stream,
++            pb, sel_p, S, E, min_e, max_e);
++        {
++            int blocks = CEIL_DIVIDE(S * (Hi / 128) * 32, 256);
++            hipLaunchKernelGGL(exl3_ergo_moe_had_u_bkt, dim3(blocks), dim3(256), 0, stream,
++                pb, (const half*) y.data_ptr(), (const uintptr_t*) u_suh.data_ptr(),
++                (half*) yh.data_ptr(), Hi, top_k);
++        }
++        exl3_ergo_moe_launch_dot_bkt(
++            pb, (const uintptr_t*) u_trellis.data_ptr(), (const uintptr_t*) u_svh.data_ptr(),
++            (const half*) yh.data_ptr(), up_out.data_ptr(), Hi, I, S, top_k, bsz,
++            (int) K_u, (int) cb_u, false, device, stream);
++        hipLaunchKernelGGL(exl3_ergo_moe_had_relu2_scale_bkt, dim3(S), dim3(256), 0, stream,
++            pb, (const half*) up_out.data_ptr(), (const uintptr_t*) d_suh.data_ptr(),
++            (half*) a_had.data_ptr(), (float*) row_scale.data_ptr(), I);
++        exl3_ergo_moe_launch_dot_bkt(
++            pb, (const uintptr_t*) d_trellis.data_ptr(), (const uintptr_t*) d_svh.data_ptr(),
++            (const half*) a_had.data_ptr(), dn_out.data_ptr(), I, Ho, S, top_k, bsz,
++            (int) K_d, (int) cb_d, true, device, stream);
++        hipLaunchKernelGGL(exl3_ergo_moe_rmsnorm_reduce_bkt, dim3(bsz), dim3(512), 0, stream,
++            pb, (const float*) dn_out.data_ptr(), (const float*) row_scale.data_ptr(),
++            (const half*) weights.data_ptr(), (const float*) expert_norm.data_ptr(),
++            (float*) out.data_ptr(), top_k, H, Ho, (float) eps);
++        cuda_check(cudaPeekAtLastError());
++        return;
++    }
++
+     // 1. up input Hadamard rotation (active local slots only)
+     {
+         int blocks = CEIL_DIVIDE(S * (Hi / 128) * 32, 256);
+diff --git a/exllamav3/exllamav3_ext/rope.cu b/exllamav3/exllamav3_ext/rope.cu
+index 15a84737..f77080cb 100644
+--- a/exllamav3/exllamav3_ext/rope.cu
++++ b/exllamav3/exllamav3_ext/rope.cu
+@@ -89,16 +89,19 @@ void rope_kernel
+     // Llama 4 scaling: position-dependent scale on the full query head, queries only (the
+     // reference scales query_states after rope; keys enter the cache unscaled)
+     float l4_scaling = 1.0f;
+-    if (llama_4_scaling_beta > 0.0f)
+-        l4_scaling = 1.0f + llama_4_scaling_beta * __logf(1.0f + (float)(get_pos(0) / llama_4_scaling_original));
+-
+     float sin_cache[MAX_ROTATE_DIMS];
+     float cos_cache[MAX_ROTATE_DIMS];
+-    if (t < partial_head_dim / 2)
++    if constexpr (rope_mode != ROPESTYLE_NONE)
+     {
+-        for (int rdim = 0; rdim < rotate_dims; ++rdim)
++        if (llama_4_scaling_beta > 0.0f)
++            l4_scaling = 1.0f + llama_4_scaling_beta * __logf(1.0f + (float)(get_pos(0) / llama_4_scaling_original));
++
++        if (t < partial_head_dim / 2)
+         {
+-            get_sincos(rdim, sin_cache[rdim], cos_cache[rdim]);
++            for (int rdim = 0; rdim < rotate_dims; ++rdim)
++            {
++                get_sincos(rdim, sin_cache[rdim], cos_cache[rdim]);
++            }
+         }
+     }
+ 
+@@ -279,8 +282,11 @@ void rope_kernel
+         // Do the things
+         load_head();
+         if (q_norm || k_norm) apply_norm();
+-        apply_rope();
+-        if (l4_scaling != 1.0f) apply_l4_scaling(head_idx < num_heads_q ? l4_scaling : 1.0f);
++        if constexpr (rope_mode != ROPESTYLE_NONE)
++        {
++            apply_rope();
++            if (l4_scaling != 1.0f) apply_l4_scaling(head_idx < num_heads_q ? l4_scaling : 1.0f);
++        }
+         store_head();
+     }
+ }
+@@ -313,7 +319,7 @@ void rope_gr
+     at::Tensor& out_q,
+     const c10::optional<at::Tensor>& k,
+     c10::optional<at::Tensor>& out_k,
+-    const at::Tensor& inv_freq,
++    const c10::optional<at::Tensor>& inv_freq,
+     uint32_t position,
+     const c10::optional<at::Tensor>& positions,
+     const c10::optional<at::Tensor>& position_ids,
+@@ -349,16 +355,27 @@ void rope_gr
+                 "rope: out_q must share q's dtype, shape and layout");
+     int num_heads_k = 0;
+     int head_dim = q.size(3);
+-    int partial_head_dim = inv_freq.size(-1) * 2;
++    int partial_head_dim = 0;
+     int inv_freq_stride = 0;
+-    TORCH_CHECK(rotate_dims > 0 && rotate_dims <= MAX_ROTATE_DIMS, "rotate_dims out of range");
+-    TORCH_CHECK(rotate_dims == 1 || head_dim == partial_head_dim * rotate_dims, "rotate_dims is inconsistent with inv_freq and head_dim");
+-    TORCH_CHECK(rotate_offset >= 0 && rotate_offset + partial_head_dim * rotate_dims <= head_dim,
+-                "rotate_offset out of range");
+     TORCH_CHECK(head_dim % 2 == 0, "rope: head_dim must be even");
+     // One thread per pair, one head per thread row, block capped at MAX_NUM_THREADS threads
+     TORCH_CHECK(head_dim <= 2 * MAX_NUM_THREADS, "rope: head_dim must be at most 2048");
+-    TORCH_CHECK(rope_mode == ROPESTYLE_GPTJ || rope_mode == ROPESTYLE_NEOX, "rope: invalid rope_mode");
++    TORCH_CHECK(rope_mode == ROPESTYLE_NONE || rope_mode == ROPESTYLE_GPTJ || rope_mode == ROPESTYLE_NEOX, "rope: invalid rope_mode");
++    if (rope_mode != ROPESTYLE_NONE)
++    {
++        TORCH_CHECK(inv_freq.has_value(), "rope: inv_freq required unless ROPESTYLE_NONE");
++        partial_head_dim = inv_freq.value().size(-1) * 2;
++        TORCH_CHECK(rotate_dims > 0 && rotate_dims <= MAX_ROTATE_DIMS, "rotate_dims out of range");
++        TORCH_CHECK(rotate_dims == 1 || head_dim == partial_head_dim * rotate_dims, "rotate_dims is inconsistent with inv_freq and head_dim");
++        TORCH_CHECK(rotate_offset >= 0 && rotate_offset + partial_head_dim * rotate_dims <= head_dim,
++                    "rotate_offset out of range");
++    }
++    else
++    {
++        rotate_dims = 0;
++        rotate_offset = 0;
++        llama_4_scaling_beta = 0.0f;
++    }
+ 
+     const half* q_ptr = (half*) q.data_ptr();
+     half* out_q_ptr = (half*) out_q.data_ptr();
+@@ -376,18 +393,21 @@ void rope_gr
+                     out_k.value().strides() == k.value().strides(), "rope: out_k must share k's dtype, shape and layout");
+     }
+ 
+-    const float* inv_freq_ptr = (const float*) inv_freq.data_ptr();
+-    TORCH_CHECK_DTYPE(inv_freq, kFloat);
+-    TORCH_CHECK(inv_freq.is_contiguous(), "rope: inv_freq must be contiguous");
++    const float* inv_freq_ptr = nullptr;
+     bool inv_freq_table = false;
+-    if (inv_freq.dim() > 1)
++    if (rope_mode != ROPESTYLE_NONE)
+     {
+-        TORCH_CHECK(inv_freq.dim() >= 2 && inv_freq.dim() <= 3, "inv_freq table must be 2-D or 3-D");
+-        // TORCH_CHECK_SHAPES(q, 3, inv_freq, -1, 2);
+-        // Batch row b reads table b: a 2-D table is a single batch row
+-        TORCH_CHECK(bsz <= (inv_freq.dim() == 3 ? inv_freq.size(0) : 1), "rope: inv_freq table has fewer batch rows than q");
+-        inv_freq_table = true;
+-        inv_freq_stride = inv_freq.size(-1) * inv_freq.size(-2);
++        const at::Tensor& ivf = inv_freq.value();
++        inv_freq_ptr = (const float*) ivf.data_ptr();
++        TORCH_CHECK_DTYPE(ivf, kFloat);
++        TORCH_CHECK(ivf.is_contiguous(), "rope: inv_freq must be contiguous");
++        if (ivf.dim() > 1)
++        {
++            TORCH_CHECK(ivf.dim() >= 2 && ivf.dim() <= 3, "inv_freq table must be 2-D or 3-D");
++            TORCH_CHECK(bsz <= (ivf.dim() == 3 ? ivf.size(0) : 1), "rope: inv_freq table has fewer batch rows than q");
++            inv_freq_table = true;
++            inv_freq_stride = ivf.size(-1) * ivf.size(-2);
++        }
+     }
+ 
+     uint32_t* positions_ptr = (uint32_t*) OPTPTR(positions);
+@@ -451,12 +471,14 @@ void rope_gr
+     void* kernel_ptr = nullptr;
+     if (norm_fp16)
+     {
+-        if      (rope_mode == ROPESTYLE_GPTJ)       kernel_ptr = (void*) rope_kernel<ROPESTYLE_GPTJ, false>;
++        if      (rope_mode == ROPESTYLE_NONE)       kernel_ptr = (void*) rope_kernel<ROPESTYLE_NONE, false>;
++        else if (rope_mode == ROPESTYLE_GPTJ)       kernel_ptr = (void*) rope_kernel<ROPESTYLE_GPTJ, false>;
+         else if (rope_mode == ROPESTYLE_NEOX)       kernel_ptr = (void*) rope_kernel<ROPESTYLE_NEOX, false>;
+     }
+     else if (norm_bf16)
+     {
+-        if      (rope_mode == ROPESTYLE_GPTJ)       kernel_ptr = (void*) rope_kernel<ROPESTYLE_GPTJ, true>;
++        if      (rope_mode == ROPESTYLE_NONE)       kernel_ptr = (void*) rope_kernel<ROPESTYLE_NONE, true>;
++        else if (rope_mode == ROPESTYLE_GPTJ)       kernel_ptr = (void*) rope_kernel<ROPESTYLE_GPTJ, true>;
+         else if (rope_mode == ROPESTYLE_NEOX)       kernel_ptr = (void*) rope_kernel<ROPESTYLE_NEOX, true>;
+     }
+     TORCH_CHECK(kernel_ptr, "rope: incorrect norm dtype");
+@@ -477,7 +499,7 @@ void rope_gr
+     void* kernel_args[] = { ARGPTRS };
+     cuda_check(cudaLaunchKernel(kernel_ptr, blocks, threads, kernel_args, 0, stream));
+ 
+-    if (graph)
++    if (graph && rope_mode != ROPESTYLE_NONE)
+     {
+         // All position sources are patchable: the kernel branches on the pointers' null-ness at
+         // runtime, so one captured graph serves scalar/positions/position_ids modes alike
+@@ -501,7 +523,7 @@ void rope
+     at::Tensor& out_q,
+     const c10::optional<at::Tensor>& k,
+     c10::optional<at::Tensor>& out_k,
+-    const at::Tensor& inv_freq,
++    const c10::optional<at::Tensor>& inv_freq,
+     uint32_t position,
+     const c10::optional<at::Tensor>& positions,
+     const c10::optional<at::Tensor>& position_ids,
+diff --git a/exllamav3/exllamav3_ext/rope.cuh b/exllamav3/exllamav3_ext/rope.cuh
+index 9de1799b..d8d96c78 100644
+--- a/exllamav3/exllamav3_ext/rope.cuh
++++ b/exllamav3/exllamav3_ext/rope.cuh
+@@ -29,7 +29,7 @@ void rope_gr
+     at::Tensor& out_q,
+     const c10::optional<at::Tensor>& k,
+     c10::optional<at::Tensor>& out_k,
+-    const at::Tensor& inv_freq,
++    const c10::optional<at::Tensor>& inv_freq,
+     uint32_t position,
+     const c10::optional<at::Tensor>& positions,
+     const c10::optional<at::Tensor>& position_ids,
+@@ -52,7 +52,7 @@ void rope
+     at::Tensor& out_q,
+     const c10::optional<at::Tensor>& k,
+     c10::optional<at::Tensor>& out_k,
+-    const at::Tensor& inv_freq,
++    const c10::optional<at::Tensor>& inv_freq,
+     uint32_t position,
+     const c10::optional<at::Tensor>& positions,
+     const c10::optional<at::Tensor>& position_ids,
+diff --git a/exllamav3/model/model_tp.py b/exllamav3/model/model_tp.py
+index e7d926a4..f733a021 100644
+--- a/exllamav3/model/model_tp.py
++++ b/exllamav3/model/model_tp.py
+@@ -41,6 +41,13 @@ class Model_TPMixin:
+         self.tp_world_size = None
+         self.tp_local_cuda_device = None
+ 
++    def _is_pseudo_slot(self, slot: int) -> bool:
++        if slot == self.tp_output_device:
++            return True
++        if getattr(self, "tp_cross_host", False) and slot == getattr(self, "tp_rank", -2):
++            return os.environ.get("EXL3_TP_INPROC_WORKER", "1") != "0"
++        return False
++
+     def tp_localize_devices(self, devices):
+         """Limit command dispatch to workers hosted by this driver in cross-host mode."""
+         if not self.tp_cross_host:
+@@ -107,21 +114,24 @@ class Model_TPMixin:
+         self.mp_child_conn: list = [None] * (num_devices + 1)
+         self.tp_producer = SMProducer(buffer_size = 64 * 1024**2)
+ 
++        self._has_cpu_worker = (tp_backend != "nccl")
++        cpu_tail = [(-1, -1)] if self._has_cpu_worker else []
+         if self.tp_cross_host:
+-            worker_specs = [(self.tp_rank, self.tp_local_cuda_device), (-1, -1)]
++            worker_specs = [(self.tp_rank, self.tp_local_cuda_device)] + cpu_tail
+         else:
+-            worker_specs = [(device, device) for device in self.active_devices] + [(-1, -1)]
++            worker_specs = [(device, device) for device in self.active_devices] + cpu_tail
+ 
+         for slot, device in worker_specs:
+             log_tp(None, f"Spawning child process: slot {slot}, CUDA device {device}")
+-            if self.tp_output_device == slot:
++            if self._is_pseudo_slot(slot):
+                 self.mp_parent_conn[slot] = PseudoParentConn(
+                     device,
+                     self.active_devices,
+                     self.tp_output_device,
+                     backend_args,
+                     self.tp_producer,
+-                    global_t0
++                    global_t0,
++                    master = (slot == self.tp_output_device),
+                 )
+                 self.mp_child_conn[slot] = PseudoChildConn()
+                 self.mp_children[slot] = PseudoChild()
+@@ -160,8 +170,8 @@ class Model_TPMixin:
+ 
+         # Destroy process group in child processes
+         for device, (parent_conn, child) in \
+-                zip(list(range(len(self.mp_parent_conn))) + [-1], zip(self.mp_parent_conn, self.mp_children)):
+-            if device == self.tp_output_device or child is None:
++                zip(list(range(len(self.mp_parent_conn) - 1)) + [-1], zip(self.mp_parent_conn, self.mp_children)):
++            if self._is_pseudo_slot(device) or child is None:
+                 continue
+             if child.is_alive():
+                 try:
+@@ -171,15 +181,15 @@ class Model_TPMixin:
+                     log_tp(device, f"Exception while closing backend, device {device}")
+                     pass
+ 
+-        # Destroy the in-process output worker, if it is hosted by this driver. Other nodes already
+-        # received "quit" above and meet this worker in the distributed backend close barrier.
+-        if not self.tp_cross_host or self.tp_rank == self.tp_output_device:
+-            self.mp_parent_conn[self.tp_output_device].quit()
++        # Destroy any in-process pseudo worker hosted by this driver.
++        for slot in range(len(self.mp_parent_conn) - 1):
++            if self.mp_parent_conn[slot] is not None and self._is_pseudo_slot(slot):
++                self.mp_parent_conn[slot].quit()
+ 
+         # Join child processes (terminate if hung), close connections
+         for device, (parent_conn, child_conn, child) in \
+             enumerate(zip(self.mp_parent_conn, self.mp_child_conn, self.mp_children)):
+-            if device == self.tp_output_device or child is None:
++            if self._is_pseudo_slot(device) or child is None:
+                 continue
+             log_tp(None, f"Attempting to destroy child, device {device}")
+             child.join(timeout = DISPATCH_TIMEOUT if self.tp_cross_host else 2)
+@@ -631,7 +641,7 @@ class Model_TPMixin:
+             self.active_devices,
+             mp_set_consumer,
+             (),
+-            [(producer.export(),) if d != self.tp_output_device else (producer,) for d in active_devices]
++            [(producer.export(),) if not self._is_pseudo_slot(d) else (producer,) for d in active_devices]
+         )
+ 
+         # Begin loading modules
+@@ -792,28 +802,25 @@ class Model_TPMixin:
+         last_kv_module_idx: int,
+         modules: list,
+     ):
+-        self.tp_worker_dispatch(-1, mp_cpu_reduce, ())
++        if getattr(self, "_has_cpu_worker", True):
++            self.tp_worker_dispatch(-1, mp_cpu_reduce, ())
+ 
+         x, reserve = self.prepare_inputs_for_tp(x, params)
+-        # active_devices order sends work to spawned CUDA workers first and the main-process output device last.
+-        # mp_model_forward enters backend barriers, so dispatching the synchronous pseudo-worker early would block
+-        # before the other ranks had even received this forward command. Child ranks all receive the same
+-        # command, pickled once and sent as raw bytes (Connection.send is dumps + send_bytes, so this is
+-        # wire-identical) — per-rank pickling of the params dict was part of the dispatch stagger.
+         args = (x, params, last_kv_module_idx, True, None)
+-        msg = ForkingPickler.dumps((mp_model_forward, args))
+-        for device in self.tp_localize_devices(self.active_devices):
+-            if device == self.tp_output_device:
++        local_devs = self.tp_localize_devices(self.active_devices)
++        child_devs = [d for d in local_devs if not self._is_pseudo_slot(d)]
++        msg = ForkingPickler.dumps((mp_model_forward, args)) if child_devs else None
++        for device in local_devs:
++            if self._is_pseudo_slot(device):
+                 self.tp_worker_dispatch(device, mp_model_forward, args)
+             else:
+                 self.mp_parent_conn[device].send_bytes(msg)
+-        # Same deferred-ack scheme as forward_tp: only the inline pseudo-worker's result is
+-        # consumed here, child acks drain at the next dispatch
+         if not self.tp_cross_host or self.tp_rank == self.tp_output_device:
+             r = self.tp_worker_result(self.tp_output_device)
+             assert r is None, "TP logic error"
+-        self.tp_pending_acks = [d for d in self.tp_localize_devices(self.active_devices) if d != self.tp_output_device]
+-        self.tp_pending_acks.append(-1)
++        self.tp_pending_acks = list(child_devs)
++        if getattr(self, "_has_cpu_worker", True):
++            self.tp_pending_acks.append(-1)
+         # Non-output cross-host rank: apply this host's worker result (its recurrent wshift)
+         # before the readback below hands the exports' fields to the real states
+         self.tp_apply_local_wshifts(params)
+@@ -833,30 +840,27 @@ class Model_TPMixin:
+         # Warmup passes run without collectives (see Model.warmup), so the CPU reduce helper
+         # stays out of it: it would sit waiting for reduce jobs nobody pushes
+         warmup = bool(params.get("tp_warmup"))
+-        if not warmup:
++        if not warmup and getattr(self, "_has_cpu_worker", True):
+             self.tp_worker_dispatch(-1, mp_cpu_reduce, ())
+ 
+         x, reserve = self.prepare_inputs_for_tp(x, params)
+-        # Keep the output-device pseudo-worker last for the same reason as prefill_tp(): its send() path executes
+-        # immediately in the main process and may block inside TP collectives until child workers arrive.
+-        # Shared pre-pickled command bytes for child ranks, as in prefill_tp
+         args = (x, params, last_kv_module_idx, False, None)
+-        msg = ForkingPickler.dumps((mp_model_forward, args))
+-        for device in self.tp_localize_devices(self.active_devices):
+-            if device == self.tp_output_device:
++        local_devs = self.tp_localize_devices(self.active_devices)
++        child_devs = [d for d in local_devs if not self._is_pseudo_slot(d)]
++        msg = ForkingPickler.dumps((mp_model_forward, args)) if child_devs else None
++        for device in local_devs:
++            if self._is_pseudo_slot(device):
+                 self.tp_worker_dispatch(device, mp_model_forward, args)
+             else:
+                 self.mp_parent_conn[device].send_bytes(msg)
+-        # The output-device pseudo-worker ran inline during the dispatch loop above, so its result
+-        # is already buffered. The child ranks' None acks (and the CPU helper's) are left in flight
+-        # and drained at the next dispatch, letting the caller queue sampling work on the output
+-        # device while the child processes finish their module walks
+         out = None
+         if not self.tp_cross_host or self.tp_rank == self.tp_output_device:
+             out = self.tp_worker_result(self.tp_output_device)
+             assert out is not None, "TP logic error"
+-        self.tp_pending_acks = [d for d in self.tp_localize_devices(self.active_devices) if d != self.tp_output_device]
+-        if not warmup:
++        elif warmup and self._is_pseudo_slot(self.tp_rank):
++            _ = self.tp_worker_result(self.tp_rank)
++        self.tp_pending_acks = list(child_devs)
++        if not warmup and getattr(self, "_has_cpu_worker", True):
+             self.tp_pending_acks.append(-1)
+         # Non-output cross-host rank: apply this host's worker result (its recurrent wshift)
+         # before the readback below hands the exports' fields to the real states
+diff --git a/exllamav3/model/model_tp_alloc.py b/exllamav3/model/model_tp_alloc.py
+index 68dd7cef..2c490b51 100644
+--- a/exllamav3/model/model_tp_alloc.py
++++ b/exllamav3/model/model_tp_alloc.py
+@@ -1,5 +1,6 @@
+ from ..util.misc import ratio_split
+ import heapq
++import os
+ 
+ 
+ def top_k_mask_(lst, k):
+@@ -177,12 +178,26 @@ class TPAllocator:
+             # Active devices on layer
+             mask = [m > 0 for m in rem_mem_s]
+ 
+-            # Perform split
++            # Perform split (optional compute weights for 100%-active non-expert layers,
++            # while whole-expert MoE storage still balances by remaining memory budget)
+             channels = c.channels_to_split
++            split_weights = rem_mem_s
++            cw_raw = os.environ.get("EXL3_TP_COMPUTE_WEIGHTS", "").strip()
++            if (
++                cw_raw
++                and c.channel_unit != "experts"
++                and c.pin_device is None
++                and c.affinity_key is None
++            ):
++                cw_vals = [float(x) for x in cw_raw.split(",") if x.strip()]
++                if len(cw_vals) == self.num_devices:
++                    cw_masked = [w if m else 0.0 for w, m in zip(cw_vals, mask)]
++                    if sum(cw_masked) > 0:
++                        split_weights = cw_masked
+             if c.pow2_units:
+-                split = _pow2_split(channels, rem_mem_s, [m > 0 for m in rem_mem_s])
++                split = _pow2_split(channels, split_weights, [m > 0 for m in rem_mem_s])
+             else:
+-                split = ratio_split(channels, rem_mem_s, chunk_size = 1)
++                split = ratio_split(channels, split_weights, chunk_size = 1)
+             c.current_split = split
+             if c.affinity_key is not None and c.affinity_key not in affinity_dev:
+                 owners = [i for i, s in enumerate(split) if s]
+diff --git a/exllamav3/model/model_tp_dspark.py b/exllamav3/model/model_tp_dspark.py
+index 008c40bb..7aaf57c4 100644
+--- a/exllamav3/model/model_tp_dspark.py
++++ b/exllamav3/model/model_tp_dspark.py
+@@ -127,26 +127,44 @@ class _FP16DraftCache:
+         )
+ 
+ 
++def _get_compute_weights(world_size: int) -> list[float] | None:
++    cw_raw = os.environ.get("EXL3_TP_COMPUTE_WEIGHTS", "").strip()
++    if not cw_raw:
++        return None
++    vals = [float(x) for x in cw_raw.split(",") if x.strip()]
++    return vals if len(vals) == world_size and sum(vals) > 0 else None
++
++
+ def _split_kv_heads(num_kv_heads: int, world_size: int) -> list[tuple[int, int]]:
+-    base = num_kv_heads // world_size
+-    rem = num_kv_heads % world_size
++    from ..util.misc import ratio_split
++    cw = _get_compute_weights(world_size)
++    if cw is not None:
++        counts = ratio_split(num_kv_heads, cw, chunk_size = 1)
++    else:
++        base = num_kv_heads // world_size
++        rem = num_kv_heads % world_size
++        counts = [base + (1 if i < rem else 0) for i in range(world_size)]
+     out = []
+     pos = 0
+-    for i in range(world_size):
+-        sz = base + (1 if i < rem else 0)
++    for sz in counts:
+         out.append((pos, pos + sz))
+         pos += sz
+     return out
+ 
+ 
+ def _split_channels(total: int, world_size: int, align: int = 16) -> list[tuple[int, int]]:
+-    """Split `total` channels evenly across `world_size` ranks, aligned to `align`."""
+-    units = total // align
+-    base, rem = divmod(units, world_size)
++    """Split `total` channels across `world_size` ranks, aligned to `align`."""
++    from ..util.misc import ratio_split
++    cw = _get_compute_weights(world_size)
++    if cw is not None:
++        widths = ratio_split(total, cw, chunk_size = align)
++    else:
++        units = total // align
++        base, rem = divmod(units, world_size)
++        widths = [(base + (1 if r < rem else 0)) * align for r in range(world_size)]
+     out = []
+     cur = 0
+-    for r in range(world_size):
+-        w = (base + (1 if r < rem else 0)) * align
++    for w in widths:
+         out.append((cur, cur + w))
+         cur += w
+     assert cur == total
+@@ -429,6 +447,23 @@ def mp_dspark_tp_load(
+                 emb_pin[0, j].copy_(noise_row)
+             emb_dev = torch.empty((1, block_size, hdim), dtype = emb_weight.dtype, device = device)
+ 
++    # Fused MultiLinear bundle for all 5*2=10 k/v projections in mp_dspark_tp_update_kv
++    multi_upd_kv = None
++    upd_kvh = None
++    upd_kv = None
++    if is_dflash_dspark and attn_modules and attn_modules[0].num_kv_heads > 0:
++        from ..modules.multilinear import MultiLinear
++        kv_linears = [p for a in attn_modules for p in (a.k_proj, a.v_proj)]
++        if all(l is not None and l.quant_type == "exl3" for l in kv_linears):
++            multi_upd_kv = MultiLinear(device, kv_linears)
++            upd_in = multi_upd_kv.in_features
++            upd_out = attn_modules[0].num_kv_heads * attn_modules[0].head_dim
++            n_kvl = len(kv_linears)
++            # Per-R contiguous scratch (slicing dim 1 of a (10, 16, W) tensor leaves stride(0)=16*W,
++            # whereas exl3_mgemm addresses matrix j at raw offset j*R*W!)
++            upd_kvh = {r: torch.empty((n_kvl, r, upd_in), dtype = torch.half, device = device) for r in range(1, 17)}
++            upd_kv = {r: torch.empty((n_kvl, r, upd_out), dtype = torch.half, device = device) for r in range(1, 17)}
++
+     # Reusable GPU/CPU scratch for zero-alloc drafting
+     ar_buf = torch.zeros((world_size * 2,), dtype = torch.float32, device = device)
+     out_buf = torch.empty((1, block_size + 1), dtype = torch.long, device = device)
+@@ -475,6 +510,9 @@ def mp_dspark_tp_load(
+         "pos_buf": pos_buf,
+         "pos_dev": pos_dev,
+         "upd_pos_dev": upd_pos_dev,
++        "multi_upd_kv": multi_upd_kv,
++        "upd_kvh": upd_kvh,
++        "upd_kv": upd_kv,
+         "conf_log_n": 0,
+     }
+     local_context["dspark_tp"] = state
+@@ -595,8 +633,15 @@ def mp_dspark_tp_draft(
+             _pr.stop(_tok)
+ 
+     sf = st.get("slice_first", 0)
+-    x_pred = x[:, sf:, :] if sf else x
+-    # Sharded lm_head over draft positions at once (reusing trunk's sharded head)
++    x_pred_full = x[:, sf:, :] if sf else x
++    s = max(0, min(int(x_pred_full.shape[1]), int(k_cap)))
++    if s == 0:
++        if _pr:
++            _pr.stage = ""
++            _pr.end_pass()
++        return 0, []
++    x_pred = x_pred_full[:, :s, :]
++    # Sharded lm_head over active draft positions only (reusing trunk's sharded head)
+     if _pr:
+         _pr.stage = "d_head"
+         _tok = _pr.start("d_head")
+@@ -612,7 +657,6 @@ def mp_dspark_tp_draft(
+         _pr.stop(_tok)
+ 
+     # Sequential greedy Markov loop with exact 24-byte FP32 odl_ar3 argmax
+-    s = int(x_pred.shape[1])
+     w1 = st["markov_w1_dev"]
+     w2 = st["markov_w2_shard"]
+     ar_buf = st["ar_buf"]
+@@ -657,7 +701,7 @@ def mp_dspark_tp_draft(
+     _tc = _pr.start("d_conf") if _pr else None
+     if st["confidence"] is not None:
+         me = torch.stack(embs, dim = 1)                      # (1, s, 256)
+-        ch_base = (x_pred if st.get("conf_postnorm", 0) else (prenorm[:, sf:, :] if sf else prenorm)).half()
++        ch_base = (x_pred if st.get("conf_postnorm", 0) else (prenorm[:, sf : sf + s, :] if sf else prenorm[:, :s, :])).half()
+         c_in = torch.cat((ch_base, me), dim = -1) if st.get("conf_with_markov", True) else ch_base
+         conf = st["confidence"].forward(c_in, dparams)
+         cs = torch.sigmoid(conf.float().squeeze(-1))         # (1, s)
+@@ -727,14 +771,50 @@ def mp_dspark_tp_update_kv(
+             main_x = st["input_layer"].proj.forward(th, {}, out_dtype = torch.half)
+             main_x = st["input_layer"].norm.forward(main_x, {}, out_dtype = torch.half)
+             cs_dev.fill_(int(write_pos + c0))
+-            for attn in st["attn_modules"]:
+-                k = attn.k_proj.forward(main_x, {}).view(bsz, n_rows, attn.num_kv_heads, attn.head_dim)
+-                v = attn.v_proj.forward(main_x, {}).view(bsz, n_rows, attn.num_kv_heads, attn.head_dim)
+-                k, _ = attn.rope.apply(
+-                    k, None, 0, cs_dev, None, True,
+-                    attn.k_norm_tensor, None, attn.norm_eps, attn.norm_constant_bias, None,
++            mkv = st.get("multi_upd_kv")
++            if mkv is not None and bsz * n_rows <= 16:
++                from ..ext import exllamav3_ext as ext
++                R = bsz * n_rows
++                x_mg = main_x.contiguous().view(1, R, mkv.in_features)
++                kvh_s = st["upd_kvh"][R]
++                kv_s = st["upd_kv"][R]
++                ext.exl3_mgemm(
++                    x_mg,
++                    mkv.ptrs_trellis,
++                    kv_s,
++                    mkv.ptrs_suh,
++                    kvh_s,
++                    mkv.ptrs_svh,
++                    None,
++                    None,
++                    mkv.K,
++                    -1,
++                    mkv.mcg,
++                    mkv.mul1,
++                    -1,
++                    -1,
++                    0,
++                    1,
++                    None,
++                    None,
+                 )
+-                st["draft_cache"].update_layer_direct(attn.layer_idx, cs_dev, bt, k, v, n_rows, 0)
++                for li, attn in enumerate(st["attn_modules"]):
++                    k = kv_s[2 * li].view(bsz, n_rows, attn.num_kv_heads, attn.head_dim)
++                    v = kv_s[2 * li + 1].view(bsz, n_rows, attn.num_kv_heads, attn.head_dim)
++                    k, _ = attn.rope.apply(
++                        k, None, 0, cs_dev, None, True,
++                        attn.k_norm_tensor, None, attn.norm_eps, attn.norm_constant_bias, None,
++                    )
++                    st["draft_cache"].update_layer_direct(attn.layer_idx, cs_dev, bt, k, v, n_rows, 0)
++            else:
++                for attn in st["attn_modules"]:
++                    k = attn.k_proj.forward(main_x, {}).view(bsz, n_rows, attn.num_kv_heads, attn.head_dim)
++                    v = attn.v_proj.forward(main_x, {}).view(bsz, n_rows, attn.num_kv_heads, attn.head_dim)
++                    k, _ = attn.rope.apply(
++                        k, None, 0, cs_dev, None, True,
++                        attn.k_norm_tensor, None, attn.norm_eps, attn.norm_constant_bias, None,
++                    )
++                    st["draft_cache"].update_layer_direct(attn.layer_idx, cs_dev, bt, k, v, n_rows, 0)
+     else:
+         th = torch.cat([to_dev(t, dev) for t in taps], dim = -1)
+         main_x = st["input_layer"].project_taps(th, {})
+diff --git a/exllamav3/model/model_tp_fn.py b/exllamav3/model/model_tp_fn.py
+index 9ef02ac7..91577fc4 100644
+--- a/exllamav3/model/model_tp_fn.py
++++ b/exllamav3/model/model_tp_fn.py
+@@ -976,12 +976,13 @@ class PseudoParentConn:
+         output_device: int,
+         backend_args: dict,
+         producer: SMProducer,
+-        dbg_t0_: float
++        dbg_t0_: float,
++        master: bool = True,
+     ):
+         set_t0("TP", dbg_t0_)
+         log_tp(None, f"Pseudoprocess created, device {device}")
+ 
+-        self.local_context = init_pg(device, active_devices, output_device, backend_args, master = True)
++        self.local_context = init_pg(device, active_devices, output_device, backend_args, master = master)
+         self.local_context["inf_consumer"] = SMConsumer(producer, device = device, pin_memory = True)
+         self.result = None
+         self.device = device
+@@ -992,7 +993,8 @@ class PseudoParentConn:
+             log_tp(self.device, f"Pseudoprocess worker quit message")
+         else:
+             fn, args = msg
+-            self.result = fn(self.local_context, *args)
++            with torch.inference_mode():
++                self.result = fn(self.local_context, *args)
+ 
+ 
+     def poll(self, timeout):
+diff --git a/exllamav3/model/model_tp_odl.py b/exllamav3/model/model_tp_odl.py
+index 6c31c319..e4e0b9ca 100644
+--- a/exllamav3/model/model_tp_odl.py
++++ b/exllamav3/model/model_tp_odl.py
+@@ -109,7 +109,7 @@ class OdlAllReduceMesh:
+         self.world = world
+         self.fp32_wire = fp32_wire
+         self.max_wire = min(int(lib.odl3_max_bytes()), int(os.environ.get("EXL3_TP_ODL_AR3_MAX", str(64 * 1024))))
+-        self.chunk_max_wire = max(self.max_wire, int(os.environ.get("EXL3_TP_ODL_AR3_CHUNK_MAX", str(256 * 1024))))
++        self.chunk_max_wire = max(self.max_wire, int(os.environ.get("EXL3_TP_ODL_AR3_CHUNK_MAX", str(512 * 1024))))
+         # big path (EXL3_TP_ODL_AR3_BIG=1): prefill-sized fp32 all-reduces as a mesh reduce-scatter +
+         # all-gather over every cable at once, stream-ordered; fp32 tensors only (bf16 wire)
+         self.big = bool(big) and not fp32_wire
+diff --git a/exllamav3/modules/attention_fn/bc_attn.py b/exllamav3/modules/attention_fn/bc_attn.py
+index 684c444a..b18f2ddd 100644
+--- a/exllamav3/modules/attention_fn/bc_attn.py
++++ b/exllamav3/modules/attention_fn/bc_attn.py
+@@ -612,9 +612,10 @@ class BCAttn:
+         # dense attention is exact), gathered sparse above it. Sparse slots are decode-only;
+         # other shapes fall back to the eager path, which maintains the planes identically
+         regime, t_total = 0, 0
+-        if self.qsa:
+-            assert host_seqlens is not None, "BC_Attention: QSA step requires host seqlens"
++        if host_seqlens is not None and host_seqlens.numel():
+             t_total = int(host_seqlens.max().item()) + q_len
++        if self.qsa:
++            assert host_seqlens is not None, "BC_Attention: QSA step requires host seqlens" 
+             if t_total > self.qsa_threshold:
+                 # sparse slots are single-job; every query row of the chunk gets its own
+                 # selection (MTP-verify shapes included)
+@@ -686,9 +687,7 @@ def _module_eligible(m):
+     return (
+         bc_attn_enable and
+         _qsa_module_eligible(m) and
+-        # NoPE is supported (the rope stage is skipped), but the head norms run inside the rope
+-        # kernel, so a norm-only module without rope has nowhere to apply them
+-        (m.rope is not None or m.q_norm is None) and
++        # NoPE modules with per-head Q/K norms run ROPESTYLE_NONE norm-only rope_gr inside BC_Attention
+         # Gates: interleaved, full and headwise are all graphed; the headwise (always-fp16)
+         # projection runs as a captured cublas gemm over the statically staged input, so it
+         # needs a weight that passes the fp16-gate checks
+diff --git a/exllamav3/modules/attn.py b/exllamav3/modules/attn.py
+index 0da0f945..9ac2a722 100644
+--- a/exllamav3/modules/attn.py
++++ b/exllamav3/modules/attn.py
+@@ -900,6 +900,13 @@ class Attention(Module):
+             if self.tp_span_heads_norm:
+                 # TP-aware path for span_heads=True
+                 q, k = self.apply_qk_norms_tp(q, k, params)
++            elif not self.rope and self.q_norm_tensor is not None:
++                ext.rope(
++                    q, q, k, k, None, 0, None, None, 0, 1.0,
++                    self.q_norm_tensor, self.k_norm_tensor,
++                    self.norm_eps, self.norm_constant_bias,
++                    0.0, 0, 0, 0,
++                )
+             elif not self.rope or self.q_norm_tensor is None:
+                 q = self.q_norm.forward(q, params, out_dtype = torch.half)
+                 k = self.k_norm.forward(k, params, out_dtype = torch.half)
+@@ -1128,8 +1135,13 @@ class Attention(Module):
+             _bc_attn_enable and non_causal_spans is None and
+             bsz <= _bc_max_bsz and seqlen <= _bc_max_qlen
+         ):
++            cs_host = qsa_seqlens_cpu
++            if cs_host is None:
++                _cs = params.get("cache_seqlens")
++                if isinstance(_cs, torch.Tensor) and _cs.device.type == "cpu":
++                    cs_host = _cs
+             o = self.bc_attn_step(x, cache, params, block_table, cache_seqlens,
+-                                  host_seqlens = qsa_seqlens_cpu)
++                                  host_seqlens = cs_host)
+             if o is not None:
+                 return o
+ 
+@@ -1142,6 +1154,13 @@ class Attention(Module):
+             if self.tp_span_heads_norm:
+                 # TP-aware path for span_heads=True
+                 q, k = self.apply_qk_norms_tp(q, k, params)
++            elif not self.rope and self.q_norm_tensor is not None:
++                ext.rope(
++                    q, q, k, k, None, 0, None, None, 0, 1.0,
++                    self.q_norm_tensor, self.k_norm_tensor,
++                    self.norm_eps, self.norm_constant_bias,
++                    0.0, 0, 0, 0,
++                )
+             elif not self.rope or self.q_norm_tensor is None:
+                 q = self.q_norm.forward(q, params, out_dtype = torch.half)
+                 k = self.k_norm.forward(k, params, out_dtype = torch.half)
+diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
+index d91600f2..a47590a1 100644
+--- a/exllamav3/modules/block_sparse_mlp.py
++++ b/exllamav3/modules/block_sparse_mlp.py
+@@ -797,9 +797,16 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             # N = 128 kernel instances) exist for the mul1 codebook; with them the fused tier's
+             # row capacity rises to FUSED_ROWS_WIDE. Dims that are multiples of 256 keep the
+             # N = 256 instance for the <= 16-row launch only (it is the faster 16-row tiling)
+-            if self.support_fused and self.expert_output_norm is None:
++            ergo_fused_ok = (
++                self.expert_output_norm is None
++                or (not self.gated and self.activation_fn == "relu2" and os.environ.get("EXL3_ERGO_FUSED_MOE", "1") != "0")
++            )
++            if self.support_fused and ergo_fused_ok:
+                 self.mtile_ok = MTILE and bool(self.multi_up.mul1)
+-                self.fused_rows = FUSED_ROWS_WIDE if self.mtile_ok else TEMP_ROWS_FUSED
++                if self.expert_output_norm is not None:
++                    self.fused_rows = int(os.environ.get("EXL3_ERGO_FUSED_ROWS", "256"))
++                else:
++                    self.fused_rows = FUSED_ROWS_WIDE if self.mtile_ok else TEMP_ROWS_FUSED
+                 R = self.fused_rows
+                 C = ext.exl3_moe_max_concurrency(torch.device(device).index)
+                 self.fused_mode_buffers = FusedBuffers(
+@@ -939,9 +946,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         if self.batch_recon is False:
+             return None
+         if self.batch_recon is None:
++            eon_ok = self.expert_output_norm is None or (not self.gated and self.activation_fn == "relu2")
++            use_batch_recon = BATCH_RECON or (
++                self.expert_output_norm is not None and os.environ.get("EXL3_MOE_BATCH_RECON", "1") != "0"
++            )
+             ok = (
+-                self.expert_output_norm is None and
+-                BATCH_RECON and self.bc is not None and self.support_quant_paths and
++                eon_ok and
++                use_batch_recon and self.bc is not None and self.support_quant_paths and
+                 self.interm_dtype in (torch.half, None, torch.float) and self.multi_up is not None and
+                 self.multi_up.in_features == y.shape[1] and
+                 self.multi_down.out_features == y.shape[1] and
+@@ -954,13 +965,21 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             mg, mu, md = self.multi_gate, self.multi_up, self.multi_down
+             scales = {p: ([l.inner.suh for l in m.linears], [l.inner.svh for l in m.linears])
+                       for p, m in (("g", mg), ("u", mu), ("d", md)) if m is not None}
++            folded = None
++            if self.expert_output_norm is not None:
++                # At prefill chunk sizes (cmax ~ 8..64), unfolded reconstruct_batch + had_r_128_batch
++                # is ~4x faster than reconstruct_had_batch and avoids folded-weight fp16 rounding.
++                folded = os.environ.get("EXL3_ERGO_RECON_FOLDED", "0") != "0"
+             self.batch_recon = BatchReconLayer(
+                 (mg.in_features, mg.out_features, mg.K) if mg is not None else None,
+                 (mu.in_features, mu.out_features, mu.K),
+                 (md.in_features, md.out_features, md.K),
+                 mg.q_cb() if mg is not None else None, mu.q_cb(), md.q_cb(),
+                 self.activation_fn, self.act_limit, self.device, scales,
+-                interm_fp32 = self.interm_dtype != torch.half)
++                folded = folded,
++                interm_fp32 = self.interm_dtype != torch.half,
++                expert_output_norm = self.expert_output_norm,
++                expert_output_norm_eps = self.expert_output_norm_eps)
+             self.batch_recon.set_static_pointers(
+                 mg.ptrs_trellis if mg is not None else None, mu.ptrs_trellis, md.ptrs_trellis)
+         return self.batch_recon
+@@ -1209,7 +1228,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         # with fallback to separate exl3_mgemm + torch ops when EXL3_ROCM_ERGO_MOE=0 or non-ROCm.
+         elif (
+             self.expert_output_norm is not None
+-            and (bsz <= MAX_BSZN or (_rocm_ergo_moe and bsz <= 64 and hasattr(ext, "exl3_rocm_ergo_moe_decode")))
++            and (bsz <= MAX_BSZN or (_rocm_ergo_moe and bsz <= int(os.environ.get("EXL3_ERGO_DECODE_MAX_BSZ", "24")) and hasattr(ext, "exl3_rocm_ergo_moe_decode")))
+             and self.bc is not None
+             and self.is_quantized
+             and self.support_quant_paths
+@@ -1423,7 +1442,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                         fused_total = sum(c for c in expert_count_list[:num_ex] if 0 < c <= self.fused_rows)
+                     recon = self._batch_recon_layer(y)
+                     if recon is not None:
+-                        lim = max(min_rows, 8 if self.mixed_K else TEMP_ROWS_GRAPH)
++                        if self.expert_output_norm is not None:
++                            lim = max(min_rows, int(os.environ.get("EXL3_ERGO_RECON_MIN_ROWS", "24")))
++                        else:
++                            lim = max(min_rows, 8 if self.mixed_K else TEMP_ROWS_GRAPH)
+                         heavy = [e for e in range(num_ex) if lim < expert_count_list[e] <= recon.max_rows]
+                         if heavy:
+                             from .moe_batch_recon import plan_groups
+@@ -1446,8 +1468,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 # all-fused fast path builds them on the device. Scratch is prefill-shaped and per
+                 # call. Its traffic (written once by the GEMMs, read once by the gather) matches
+                 # what the atomic index_add_ path moved
++                ergo_fused = self.expert_output_norm is not None and self.fused_mode_buffers is not None
+                 scratch = tables = inv_order = None
+-                if FUSED_DET and (fused_total or groups):
++                n_slots = 0
++                if (FUSED_DET or ergo_fused) and (fused_total or groups):
+                     A = flat_expert_local.shape[0]
+                     inv_order = torch.empty_like(order).scatter_(
+                         0, order, torch.arange(A, device = order.device))
+@@ -1458,6 +1482,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                         expert_start = torch.cumsum(expert_count, 0) - expert_count
+                         tables = torch.stack([expert_start, expert_start, (expert_count > 0).long()])
+                         n_slots = fused_total
++                        scratch = (
++                            torch.zeros((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
++                            if ergo_fused
++                            else torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
++                        )
+                     else:
+                         import numpy as np
+                         E1 = len(expert_count_list)
+@@ -1476,12 +1505,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                                 base[e] = n_slots + b * cmax; kind[e] = 2
+                             n_slots += len(grp) * cmax
+                         tables = host_to_device(torch.from_numpy(np.stack([base, starts_np, kind])), y.device)
+-                    scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
++                        scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
+ 
+                 def run_fused(num_active, count_lo = 1, count_hi = self.fused_rows, m_tile = 16):
+                     # Gateless: the up module stands in for the gate pointer tables (the kernel
+-                    # skips the gate GEMM when activation_fn_idx is MOE_ACT_RELU2_NOGATE)
++                    # skips the gate GEMM when activation_fn_idx is MOE_ACT_RELU2_NOGATE / MOE_ACT_ERGO_RELU2)
+                     multi_gate = self.multi_gate if self.gated else self.multi_up
++                    act_fn_idx = 4 if ergo_fused else self.activation_fn_idx
+                     ext.exl3_moe(
+                         y,
+                         final_hidden_states,
+@@ -1492,7 +1522,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                         self.fused_mode_buffers.temp_state_u,
+                         self.fused_mode_buffers.temp_intermediate_g,
+                         self.fused_mode_buffers.temp_intermediate_u,
+-                        self.activation_fn_idx,
++                        act_fn_idx,
+                         multi_gate.K,
+                         self.multi_up.K,
+                         self.multi_down.K,
+@@ -1537,6 +1567,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                         else:
+                             run_fused(len(counts))
+ 
++                if ergo_fused and scratch is not None:
++                    n_norm = n_slots if expert_count_list is None else fused_total
++                    if n_norm > 0:
++                        s_f = scratch[:n_norm]
++                        ext.rms_norm(s_f, None, s_f, self.expert_output_norm_eps, 0.0, 1.0, False, False, 1)
++
+                 # Batched reconstruct tier (into slots when deterministic, else accumulating)
+                 batched = ()
+                 if groups:
+@@ -1546,8 +1582,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+ 
+                 # One fixed-order gather over every slot
+                 if scratch is not None:
+-                    ext.exl3_moe_gather(final_hidden_states, scratch, flat_expert_local, inv_order,
+-                                        tables[1, :num_ex], tables[0, :num_ex], tables[2, :num_ex], weight_sorted)
++                    if ergo_fused:
++                        ext.exl3_moe_gather_ergo(
++                            final_hidden_states, scratch, self.expert_output_norm,
++                            flat_expert_local, inv_order,
++                            tables[1, :num_ex], tables[0, :num_ex], tables[2, :num_ex], weight_sorted)
++                    else:
++                        ext.exl3_moe_gather(final_hidden_states, scratch, flat_expert_local, inv_order,
++                                            tables[1, :num_ex], tables[0, :num_ex], tables[2, :num_ex], weight_sorted)
+ 
+                 out_state = None
+                 interm = None
+@@ -1632,10 +1674,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                         current_state = mlp(expert_idx, current_state)
+ 
+                     if self.expert_output_norm is not None:
+-                        current_state = (
+-                            F.rms_norm(current_state.float(), (self.expert_size,), eps = self.expert_output_norm_eps)
+-                            * self.expert_output_norm[expert_idx]
+-                        ).to(torch.half).float()
++                        cs_f = current_state.float() if current_state.dtype != torch.float else current_state
++                        cs_h = torch.empty((count, self.expert_size), dtype = torch.half, device = y.device)
++                        ext.rms_norm(cs_f, self.expert_output_norm[expert_idx], cs_h,
++                                     self.expert_output_norm_eps, 0.0, 1.0, False, False, 1)
++                        current_state = cs_h.float()
+                     current_state.mul_(w)
+                     final_hidden_states.index_add_(0, top_x, current_state)
+                     start = end
+diff --git a/exllamav3/modules/embedding.py b/exllamav3/modules/embedding.py
+index 6a530a66..393a3170 100644
+--- a/exllamav3/modules/embedding.py
++++ b/exllamav3/modules/embedding.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ from typing_extensions import override
++import os
+ import torch
+ from torch import nn
+ from ..model.config import Config
+@@ -30,6 +31,14 @@ class TableEmbedding:
+         self.hidden_size = hidden_size
+         self.device = device = torch.device(device)     # (TP ranks name their device by index)
+         self.signs = signs
++        self._gpu_cache_cap = (
++            int(os.environ.get("EXL3_EMBED_GPU_CACHE_ROWS", "2048"))
++            if (signs is None and getattr(table, "on_disk", False) and self.device.type == "cuda")
++            else 0
++        )
++        self._gpu_cache_buf: torch.Tensor | None = None
++        self._gpu_cache_map: dict[int, int] = {}
++        self._gpu_cache_free: list[int] = []
+         if signs is not None:
+             self.groups = signs.shape[0]
+             self.K = (table.row_words // self.groups - 1) // 16
+@@ -58,8 +67,48 @@ class TableEmbedding:
+ 
+     def forward(self, ids: torch.Tensor, synced: bool = False) -> torch.Tensor:
+         shape = ids.shape
++        n = ids.numel()
++        if self._gpu_cache_cap > 0 and 0 < n <= 64:
++            flat_ids = ids.reshape(-1).tolist()
++            cmap = self._gpu_cache_map
++            misses = [tid for tid in dict.fromkeys(flat_ids) if tid not in cmap]
++            if misses:
++                miss_t = torch.tensor(misses, dtype = torch.int64)
++                miss_rows = self.table.lookup(
++                    miss_t, len(misses), self.resolve, self.decode, self.device, synced
++                ).view(len(misses), self.hidden_size)
++                if self._gpu_cache_buf is None:
++                    self._gpu_cache_buf = torch.empty(
++                        (self._gpu_cache_cap, self.hidden_size),
++                        dtype = miss_rows.dtype,
++                        device = self.device,
++                    )
++                    self._gpu_cache_free = list(range(self._gpu_cache_cap - 1, -1, -1))
++                slots = []
++                for tid in misses:
++                    if self._gpu_cache_free:
++                        sl = self._gpu_cache_free.pop()
++                    else:
++                        old_tid = next(iter(cmap))
++                        sl = cmap.pop(old_tid)
++                    cmap[tid] = sl
++                    slots.append(sl)
++                slot_t = torch.tensor(slots, dtype = torch.long, device = self.device)
++                self._gpu_cache_buf.index_copy_(0, slot_t, miss_rows)
++            slots_all = []
++            for tid in flat_ids:
++                sl = cmap.pop(tid)
++                cmap[tid] = sl
++                slots_all.append(sl)
++            if getattr(self, "_gpu_idx_pin", None) is None:
++                self._gpu_idx_pin = torch.empty((64,), dtype = torch.long, pin_memory = True)
++                self._gpu_idx_dev = torch.empty((64,), dtype = torch.long, device = self.device)
++            self._gpu_idx_pin[:n] = torch.tensor(slots_all, dtype = torch.long)
++            idx_dev = self._gpu_idx_dev[:n]
++            idx_dev.copy_(self._gpu_idx_pin[:n], non_blocking = True)
++            return self._gpu_cache_buf.index_select(0, idx_dev).view(*shape, self.hidden_size)
+         ids = ids.to("cpu", torch.int64).contiguous()
+-        out = self.table.lookup(ids, ids.numel(), self.resolve, self.decode, self.device, synced)
++        out = self.table.lookup(ids, n, self.resolve, self.decode, self.device, synced)
+         return out.view(*shape, self.hidden_size)
+ 
+     __call__ = forward
+diff --git a/exllamav3/modules/mlp.py b/exllamav3/modules/mlp.py
+index 81b5b612..7193c637 100644
+--- a/exllamav3/modules/mlp.py
++++ b/exllamav3/modules/mlp.py
+@@ -318,8 +318,8 @@ class MLP(Module):
+         ):
+             up0, down0 = self.ups[0], self.downs[0]
+             self.bsz1_pa_args = [
+-                (device, (1, 1, up0.out_features), torch.half, "mlp_u"),
+-                (device, (1, 1, up0.out_features), torch.half, "mlp_ones"),
++                (device, (1, 16, up0.out_features), torch.half, "mlp_u_n"),
++                (device, (1, 16, up0.out_features), torch.half, "mlp_ones_n"),
+             ]
+             u, ones = (g_tensor_cache.get(*arg) for arg in self.bsz1_pa_args)
+             ones.fill_(1.0)
+@@ -327,11 +327,11 @@ class MLP(Module):
+             # Zero-padded staging statics for padded projection dims (hidden % 128 != 0)
+             xp = None
+             if up0.in_features != self.hidden_size:
+-                xp = g_tensor_cache.get(device, (1, up0.in_features), torch.half, "mlp_xp")
++                xp = g_tensor_cache.get(device, (16, up0.in_features), torch.half, "mlp_xp_n")
+                 xp.zero_()
+             yp = None
+             if down0.out_features != self.out_size:
+-                yp = g_tensor_cache.get(device, (1, down0.out_features), self.out_dtype or torch.half, "mlp_yp")
++                yp = g_tensor_cache.get(device, (16, down0.out_features), self.out_dtype or torch.half, "mlp_yp_n")
+ 
+             self.bc = ext.BC_MLP(
+                 xp = xp,
+@@ -397,11 +397,11 @@ class MLP(Module):
+         # the third invocation on
+         bsz, q_len, _ = x.shape
+         if (
+-            self.bc is not None and bsz == 1 and q_len == 1 and
++            self.bc is not None and 1 <= bsz * q_len <= 16 and
+             x.dtype == torch.float16 and x.is_contiguous()
+         ):
+             d = torch.empty((bsz, q_len, self.out_size), dtype = out_dtype or self.out_dtype, device = x.device)
+-            self.bc.run_bsz1(x, d)
++            self.bc.run_bszN(x, d)
+             if self.tp_reduce:
+                 self.tp_collect(params["backend"], d)
+             return to2(d, out_dtype, self.out_dtype)
+diff --git a/exllamav3/modules/moe_batch_recon.py b/exllamav3/modules/moe_batch_recon.py
+index 2f7775ac..f60a9c31 100644
+--- a/exllamav3/modules/moe_batch_recon.py
++++ b/exllamav3/modules/moe_batch_recon.py
+@@ -105,9 +105,12 @@ def _stacked(t):
+ 
+ def batch_cap(dims_g, dims_u, dims_d):
+     """Largest group the weight scratch budget allows for these projection shapes (gate and up
+-    are live together, down reuses the gate scratch)"""
+-    kg, ng = (dims_g[0], dims_g[1]) if dims_g else (0, 0)
+-    per = 2 * (max(kg * ng, dims_d[0] * dims_d[1]) + dims_u[0] * dims_u[1])
++    are live together when gated; gateless reuses one slab across up then down)"""
++    if dims_g is None:
++        per = 2 * max(dims_u[0] * dims_u[1], dims_d[0] * dims_d[1])
++    else:
++        kg, ng = dims_g[0], dims_g[1]
++        per = 2 * (max(kg * ng, dims_d[0] * dims_d[1]) + dims_u[0] * dims_u[1])
+     return max(1, min(RECON_BATCH, (RECON_MB << 20) // per))
+ 
+ 
+@@ -134,7 +137,7 @@ def worst_case_bytes(dims_g, dims_u, dims_d, interm_fp32: bool, assignments: int
+     cap = batch_cap(dims_g, dims_u, dims_d)
+     cmax = min(max_group_rows(dims_u, dims_d), assignments)
+     rows = min(cap * cmax, RECON_ROWS, int(assignments * PAD_MAX) + cmax)
+-    total = 2 * cap * (max(kg * ng, kd * nd) + ku * nu)              # scratch1 + Wu
++    total = 2 * cap * (max(ku * nu, kd * nd) if dims_g is None else (max(kg * ng, kd * nd) + ku * nu))
+     total += rows * ku * 2                                           # gathered input
+     idt = 4 if interm_fp32 else 2
+     total += rows * nu * idt * (2 if dims_g else 1)                  # u (+ g)
+@@ -151,7 +154,9 @@ class BatchReconLayer:
+     differ between GPU-resident and streamed experts)."""
+ 
+     def __init__(self, dims_g, dims_u, dims_d, cb_g, cb_u, cb_d, activation, act_limit, device,
+-                 scales, folded = None, interm_fp32 = False):
++                 scales, folded = None, interm_fp32 = False,
++                 expert_output_norm: torch.Tensor | None = None,
++                 expert_output_norm_eps: float = 1e-12):
+         # dims: (k, n, K); cb: (mcg, mul1); scales: per projection ("g", "u", "d") a pair of
+         # lists of per-expert suh (k) and svh (n) half tensors, stacked here into [E, dim]
+         # tables
+@@ -172,6 +177,8 @@ class BatchReconLayer:
+         # fp32 gate / up outputs (models whose intermediates overflow fp16, e.g. gemma4): the
+         # activation kernels take fp32 in and write the fp16 activation the down GEMM consumes
+         self.interm_fp32 = interm_fp32
++        self.expert_output_norm = expert_output_norm
++        self.expert_output_norm_eps = float(expert_output_norm_eps)
+         # Per-expert sign vectors. Folded (default): [E] int64 address tables pointing into the
+         # caller's own suh/svh tensors, no copy (expert swaps copy_ in place, so the addresses
+         # stay valid; a stacked copy cost ~7.5 MiB per 512-expert layer, 180 MiB per device on
+@@ -283,33 +290,75 @@ class BatchReconLayer:
+ 
+         # Gate / up. Weight scratch is prefill-shaped and comes from the caching allocator per
+         # call (the down projection reuses the gate slab, which is dead after the activation)
+-        kg, ng = (self.dims_g[0], self.dims_g[1]) if self.gated else (0, 0)
+-        scratch1 = torch.empty(B * max(kg * ng, kd * nd), dtype = torch.half, device = dev)
++        if self.gated:
++            kg, ng = self.dims_g[0], self.dims_g[1]
++            scratch1 = torch.empty(B * max(kg * ng, kd * nd), dtype = torch.half, device = dev)
++            Wu = torch.empty((B, ku, nu), dtype = torch.half, device = dev)
++        else:
++            kg = ng = 0
++            scratch1 = torch.empty(B * max(ku * nu, kd * nd), dtype = torch.half, device = dev)
++            Wu = scratch1[:B * ku * nu].view(B, ku, nu)
+         idt = torch.float if self.interm_fp32 else torch.half
+-        Wu = torch.empty((B, ku, nu), dtype = torch.half, device = dev)
+         self._recon(Wu, ptr_u, "u", ids_d, Ku, self.cb_u)
+         u = self._linear(x, Wu, "u", ids_d, nu, out_dtype = idt)
+         del Wu
+-        if self.gated:
+-            Kg = K_g if K_g is not None else self.dims_g[2]
+-            Wg = scratch1[:B * kg * ng].view(B, kg, ng)
+-            self._recon(Wg, ptr_g, "g", ids_d, Kg, self.cb_g)
+-            g = self._linear(x, Wg, "g", ids_d, ng, out_dtype = idt)
+-            g2, u2 = g.view(B * cmax, ng), u.view(B * cmax, nu)
+-        else:
+-            g2 = u2 = u.view(B * cmax, nu)
+-        if self.interm_fp32:
+-            a = torch.empty((B * cmax, nu), dtype = torch.half, device = dev)
+-            self.act_call(g2, u2, a, self.act_limit)
+-            u = a.view(B, cmax, nu)
++        row_scale = None
++        if self.expert_output_norm is not None and not self.gated:
++            u2 = u.view(B * cmax, nu)
++            a32 = torch.relu(u2).float().square_()
++            row_scale = (a32.amax(dim = -1, keepdim = True) * (1.0 / 4096.0)).clamp_(min = 1.0)
++            u = a32.div_(row_scale).to(torch.half).view(B, cmax, nu)
++            del a32
+         else:
+-            self.act_call(g2, u2, u2, self.act_limit)      # in place into u
+-        if self.gated:
+-            del g
++            if self.gated:
++                Kg = K_g if K_g is not None else self.dims_g[2]
++                Wg = scratch1[:B * kg * ng].view(B, kg, ng)
++                self._recon(Wg, ptr_g, "g", ids_d, Kg, self.cb_g)
++                g = self._linear(x, Wg, "g", ids_d, ng, out_dtype = idt)
++                g2, u2 = g.view(B * cmax, ng), u.view(B * cmax, nu)
++            else:
++                g2 = u2 = u.view(B * cmax, nu)
++            if self.interm_fp32:
++                a = torch.empty((B * cmax, nu), dtype = torch.half, device = dev)
++                self.act_call(g2, u2, a, self.act_limit)
++                u = a.view(B, cmax, nu)
++            else:
++                self.act_call(g2, u2, u2, self.act_limit)      # in place into u
++            if self.gated:
++                del g
+ 
+         # Down: fp32 output, as the per-expert DQ path (hgemm into fp32, fp32 output Hadamard)
+         Wd = scratch1[:B * kd * nd].view(B, kd, nd)
+         self._recon(Wd, ptr_d, "d", ids_d, Kd, self.cb_d)
++        if self.expert_output_norm is not None:
++            if out_slab is not None:
++                assert nd == out_slab.shape[1], "slot scratch width must match the down projection"
++                self._linear(u, Wd, "d", ids_d, nd, out_dtype = torch.float, out = out_slab.view(B, cmax, nd))
++                if row_scale is not None:
++                    out_slab.mul_(row_scale)
++                ext.rms_norm(out_slab, None, out_slab, self.expert_output_norm_eps, 0.0, 1.0, False, False, 1)
++                ew = self.expert_output_norm.index_select(0, ids_d).unsqueeze(1)
++                d_h = (out_slab.view(B, cmax, nd) * ew).to(torch.half)
++                out_slab.copy_(d_h.view(B * cmax, nd))
++                return
++            d = self._linear(u, Wd, "d", ids_d, nd, out_dtype = torch.float)
++            ho = out_ext.shape[1]
++            d2 = d[:, :, :ho].contiguous().view(B * cmax, ho) if nd != ho else d.view(B * cmax, ho)
++            if row_scale is not None:
++                d2.mul_(row_scale)
++            ext.rms_norm(d2, None, d2, self.expert_output_norm_eps, 0.0, 1.0, False, False, 1)
++            ew = self.expert_output_norm.index_select(0, ids_d).unsqueeze(1)
++            d_h = (d2.view(B, cmax, ho) * ew).to(torch.half)
++            d2.copy_(d_h.view(B * cmax, ho))
++            del d_h
++            d2.mul_(w.float().unsqueeze(1))
++            if DETERMINISTIC:
++                for b, c in enumerate(counts):
++                    r0 = b * cmax
++                    out_ext.index_add_(0, tok[r0 : r0 + c], d2[r0 : r0 + c])
++            else:
++                out_ext.index_add_(0, tok, d2)
++            return
+         # Slot mode: the down projection lands straight in the layer scratch, unweighted; the
+         # caller's exl3_moe_gather sums each token's slots in k order (deterministic, one launch
+         # per layer, no copy). Otherwise accumulate here
+diff --git a/exllamav3/modules/rmsnorm.py b/exllamav3/modules/rmsnorm.py
+index 9f29f16c..2a12b665 100644
+--- a/exllamav3/modules/rmsnorm.py
++++ b/exllamav3/modules/rmsnorm.py
+@@ -100,7 +100,6 @@ class RMSNorm(Module):
+         (fused x += y; norm(x))
+         """
+         return (
+-            not self.fp32_weight and
+             not self.span_heads and self.groups == 1 and
+             x.dtype in (torch.half, torch.float) and
+             y.dtype in (torch.half, torch.float) and
+@@ -119,8 +118,8 @@ class RMSNorm(Module):
+     ) -> torch.Tensor:
+         dtype = out_dtype or self.out_dtype
+ 
+-        if self.fp32_weight:
+-            assert residual is None and residual_in is None, 'fp32_weight RMSNorm does not support fused residual'
++        if self.fp32_weight and (not x.is_cuda or x.shape[-1] % 4 != 0 or x.dtype not in (torch.half, torch.float)):
++            assert residual is None and residual_in is None, 'fp32_weight RMSNorm fallback does not support fused residual'
+             y = F.rms_norm(x.float(), self.weight.shape, self.weight.float(), self.rms_norm_eps)
+             if dtype is not None and y.dtype != dtype:
+                 y = y.to(dtype)
+diff --git a/exllamav3/modules/transformer.py b/exllamav3/modules/transformer.py
+index ce620c98..8a067a9f 100644
+--- a/exllamav3/modules/transformer.py
++++ b/exllamav3/modules/transformer.py
+@@ -7,6 +7,7 @@ from ..model.config import Config
+ from . import Module, RMSNorm, LayerNorm, Attention, GatedDeltaNet, GatedMLP, MLP, BlockSparseMLP, Linear
+ from .hyperconnections import HyperConnection, hc_flush
+ from ..util import profile_opt
++from ..ext import exllamav3_ext as ext
+ from ..util import tp_prof as _tp_prof
+ 
+ class TransformerBlock(Module):
+@@ -193,6 +194,7 @@ class TransformerBlock(Module):
+         export_state = export_state and self.layer_idx in export_state and params.get("layer_instance", 0) == 0
+ 
+         y_resid = None  # pending attn output whose residual add is folded into the MLP input norm
++        y_mlp_fused = None  # pre-computed mlp_norm(x) from fused ergo_post_gate_norm
+ 
+         _pr = _tp_prof.PROF if (_tp_prof.ENABLED and _tp_prof.PROF.active) else None
+ 
+@@ -221,11 +223,45 @@ class TransformerBlock(Module):
+             if self.attn_resid_scalar is not None:
+                 y *= self.attn_resid_scalar
+             if self.attn_resid_gate_a is not None:
+-                if self.attn_post_norm:
+-                    y = self.attn_post_norm.forward(y.float(), params, out_dtype = torch.float)
++                if (
++                    self.attn_post_norm is not None
++                    and x.is_cuda
++                    and x.dtype == torch.float
++                    and y.dtype in (torch.float, torch.half)
++                    and x.shape[-1] % 4 == 0
++                ):
++                    if not x.is_contiguous():
++                        x = x.contiguous()
++                    if not y.is_contiguous():
++                        y = y.contiguous()
++                    fuse_mlp_pre = (
++                        self.mlp is not None
++                        and self.mlp_norm is not None
++                        and not self.mlp_hc
++                        and self.mlp_norm.weight is not None
++                        and self.mlp_norm.weight.dtype == torch.float
++                    )
++                    if fuse_mlp_pre:
++                        y_mlp_fused = torch.empty_like(x, dtype = torch.half)
++                        ext.ergo_post_gate_norm(
++                            y, x, self.attn_post_norm.weight,
++                            self.attn_resid_gate_a, self.attn_resid_gate_b,
++                            self.attn_post_norm.rms_norm_eps,
++                            self.mlp_norm.weight, y_mlp_fused, self.mlp_norm.rms_norm_eps,
++                        )
++                    else:
++                        ext.ergo_post_gate_norm(
++                            y, x, self.attn_post_norm.weight,
++                            self.attn_resid_gate_a, self.attn_resid_gate_b,
++                            self.attn_post_norm.rms_norm_eps,
++                            None, None, 0.0,
++                        )
+                 else:
+-                    y = y.float()
+-                x = self.attn_resid_gate_a * y + self.attn_resid_gate_b * x.float()
++                    if self.attn_post_norm:
++                        y = self.attn_post_norm.forward(y.float(), params, out_dtype = torch.float)
++                    else:
++                        y = y.float()
++                    x = self.attn_resid_gate_a * y + self.attn_resid_gate_b * x.float()
+             elif self.attn_hc:
+                 x = self.attn_hc.apply_(x, y, hc_post, hc_comb, params)
+             elif self.attn_post_norm:
+@@ -246,7 +282,9 @@ class TransformerBlock(Module):
+                     y = self.mlp_norm.forward(y, params, out_dtype = torch.half)
+             else:
+                 params["residual"] = x
+-                if y_resid is not None:
++                if y_mlp_fused is not None:
++                    y = y_mlp_fused
++                elif y_resid is not None:
+                     y = self.mlp_norm.forward(y_resid, params, out_dtype = torch.half, residual_in = x)
+                 elif self.mlp_norm:
+                     y = self.mlp_norm.forward(x, params, out_dtype = torch.half)
+@@ -264,11 +302,29 @@ class TransformerBlock(Module):
+             if self.mlp_resid_scalar is not None:
+                 y *= self.mlp_resid_scalar
+             if self.mlp_resid_gate_a is not None:
+-                if self.mlp_post_norm:
+-                    y = self.mlp_post_norm.forward(y.float(), params, out_dtype = torch.float)
++                if (
++                    self.mlp_post_norm is not None
++                    and x.is_cuda
++                    and x.dtype == torch.float
++                    and y.dtype in (torch.float, torch.half)
++                    and x.shape[-1] % 4 == 0
++                ):
++                    if not x.is_contiguous():
++                        x = x.contiguous()
++                    if not y.is_contiguous():
++                        y = y.contiguous()
++                    ext.ergo_post_gate_norm(
++                        y, x, self.mlp_post_norm.weight,
++                        self.mlp_resid_gate_a, self.mlp_resid_gate_b,
++                        self.mlp_post_norm.rms_norm_eps,
++                        None, None, 0.0,
++                    )
+                 else:
+-                    y = y.float()
+-                x = self.mlp_resid_gate_a * y + self.mlp_resid_gate_b * x.float()
++                    if self.mlp_post_norm:
++                        y = self.mlp_post_norm.forward(y.float(), params, out_dtype = torch.float)
++                    else:
++                        y = y.float()
++                    x = self.mlp_resid_gate_a * y + self.mlp_resid_gate_b * x.float()
+             elif self.mlp_hc:
+                 x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params)
+             elif self.mlp_post_norm:
+-- 
+2.56.0
+

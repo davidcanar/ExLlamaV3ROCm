@@ -26,8 +26,8 @@ ROOT="${EXL3DS4_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 LOG=$ROOT/logs
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 REMOTE_SELF=$ROOT/tools/ds41/tp3_start.sh   # this script on Box2/Box3 (same layout, same copy)
-B2=${EXL3_BOX2:-192.168.0.103}
-B3=${EXL3_BOX3:-192.168.0.105}
+B2=${EXL3_BOX2:-10.0.2.2}
+B3=${EXL3_BOX3:-10.0.2.3}
 HTTP_PORT=${EXL3_HTTP_PORT:-1234}
 MASTER=29650
 CONTROL=29651
@@ -67,28 +67,19 @@ wait_loading() {  # <host> <rank> <timeout_s>: 0 once the worker of THIS start h
 }
 
 # Env overrides forwarded to the workers over ssh (ssh forwards nothing). The per-box OdinLink
-# settings (ODL_RCCL_LOCAL_IP / ODL_RCCL_PEERS) and the LAN interface (EXL3_IFACE) are NOT
-# forwarded: they differ on every box. EXLLAMA_MASTER_ADDR (Box1's LAN IP) is the same for all.
-FORWARD_VARS="EXLLAMA_MASTER_ADDR EXL3_TP_MODEL_DIR EXL3_TP_SAFE_CTX EXL3_TP_CACHE_TOKENS EXL3_TP_DSPARK
-    EXL3_TP_BUDGETS EXL3_TP_ODL_AR3 EXL3_TP_NCCL_SYNC EXL3_TP_SPAN EXL3_TP_SPIN_RECV
+# settings (ODL_RCCL_LOCAL_IP / ODL_RCCL_PEERS) and the rail interface (EXL3_IFACE) are NOT
+# forwarded: they differ on every box. EXLLAMA_MASTER_ADDR (Box1's Thunderbolt IP) is the same
+# for all.
+FORWARD_VARS="EXLLAMA_MASTER_ADDR EXL3_TP_MODEL_DIR EXL3_TP_OVERLAY EXL3_TP_DSPARK_MODEL_DIR EXL3_TP_SAFE_CTX EXL3_TP_CACHE_TOKENS EXL3_TP_DSPARK
+    EXL3_TP_BUDGETS EXL3_TP_ODL_AR3 EXL3_TP_NCCL_SYNC EXL3_TP_SPAN EXL3_TP_SPIN_RECV EXL3_BC_DSA EXL3_DSV4_NO_XFAN EXL3_GRAPHS
     EXL3_TP_MOE_TENSOR_SPLIT EXL3_TP_SESSIONS EXL3_TP_SESSION_MIN_MATCH EXL3_TP_PREFIX_SLOTS EXL3_TP_PREFIX_MIN
     EXL3_TP_CONCURRENCY EXL3_TP_INTERLEAVE_CHUNK EXL3_TP_EXIT_ON_FATAL
     EXL3_TP_PREFIX_END EXL3_TP_PREFIX_CACHE EXL3_TP_PREFIX_LOG
     EXL3_TP_DISK_CACHE EXL3_TP_DISK_CACHE_DIR EXL3_TP_DISK_CACHE_GIB EXL3_TP_DISK_TIMEOUT
     EXL3_TP_VISION EXL3_TP_VISION_STRICT EXL3_TP_MAX_IMAGES
     NCCL_MAX_NCHANNELS
-    OMP_NUM_THREADS MKL_NUM_THREADS OPENBLAS_NUM_THREADS
-    EXL3_ROCM_MOE_SH_FOLD EXL3_ROCM_MOE_SH_FOLD_MAX_BSZ EXL3_ROCM_MOE_SH_FOLD_TRACE
-    EXL3_MOE_DEC_FUSE_IN EXL3_MOE_DEC_FUSE_IN_MAX_BSZ
-    EXL3_ROCM_MOE_SH_DEC EXL3_ROCM_MOE_SH_FUSED EXL3_GEMV_MR_FUSE_IN
-    EXL3_ENGRAM_SCALE_RAM EXL3_ROW_PREFETCH_SERIAL EXL3_HC_FOLD
-    EXL3_TP_DSPARK_TP EXL3_BC_DSA EXL3_DSV4_NO_XFAN EXL3_GRAPHS EXL3_DSA_N_SPLITS
-    EXL3_TP_PROFILE EXL3_TP_SPIN_RECV EXL3_SRC_DIR EXL3_TP_MEM_FLOOR
-    EXL3_TP_EMBED_STREAM_FROM_DISK PYTORCH_CUDA_ALLOC_CONF EXL3_TP_MODEL_ID
-    EXL3_TP_KV_BITS EXL3_ROCM_ERGO_MOE EXL3_TP_ODL_AR3_CHUNK_MAX
-    EXL3_DSPARK_CONF EXL3_DSPARK_TAP_SHIFT EXL3_DSPARK_SLICE_FIRST
-    EXL3_DSPARK_CAUSAL EXL3_DSPARK_CONF_POSTNORM EXL3_DSPARK_MAX_DRAFT
-    EXL3_DSPARK_LOG_CONF EXL3_DSPARK_DIAG"
+    EXL3_ROCM_MOE_SH_FOLD EXL3_TP_PROFILE EXL3_ROCM_MOE_SH_FOLD_MAX_BSZ EXL3_ROCM_MOE_SH_FOLD_TRACE EXL3_MOE_DEC_FUSE_IN EXL3_MOE_DEC_FUSE_IN_MAX_BSZ
+    EXL3_ROCM_MOE_SH_DEC EXL3_ROCM_MOE_SH_FUSED EXL3_GEMV_MR_FUSE_IN EXL3_ENGRAM_SCALE_RAM EXL3_ROW_PREFETCH_SERIAL EXL3_HC_FOLD EXL3_TP_DSPARK_TP OMP_NUM_THREADS EXL3_TP_SPIN_RECV EXL3_SRC_DIR EXL3_TP_MEM_FLOOR EXL3_TP_EMBED_STREAM_FROM_DISK PYTORCH_CUDA_ALLOC_CONF EXL3_TP_MODEL_ID EXL3_TP_KV_BITS EXL3_ROCM_ERGO_MOE EXL3_DSPARK_CONF EXL3_DSPARK_TAP_SHIFT EXL3_DSPARK_SLICE_FIRST EXL3_DSPARK_CAUSAL EXL3_DSPARK_CONF_POSTNORM EXL3_DSPARK_MAX_DRAFT EXL3_DSPARK_LOG_CONF EXL3_DSPARK_DIAG EXL3_TP_COMPUTE_WEIGHTS EXL3_TP_INPROC_WORKER EXL3_EMBED_GPU_CACHE_ROWS EXL3_TP_ODL_AR3_BIG EXL3_ROCM_ERGO_MOE_DEDUP EXL3_TP_ODL_AR3_CHUNK_MAX EXL3_ERGO_FUSED_MOE EXL3_ERGO_FUSED_ROWS EXL3_ERGO_DECODE_MAX_BSZ EXL3_ERGO_RECON_FOLDED EXL3_ERGO_RECON_MIN_ROWS EXL3_MOE_RECON_MB"
 forward_env() {
     local v out=""
     for v in $FORWARD_VARS; do
@@ -209,6 +200,7 @@ ranks_gone() {
     done
 }
 
+
 cleanup_dev_shm() {
     # Remove orphaned 32-hex SMProducer /dev/shm files left behind if a TP rank died mid-load.
     local r
@@ -314,7 +306,7 @@ adopt_env() {
             fi
         done
     fi
-    B2=${EXL3_BOX2:-192.168.0.103}; B3=${EXL3_BOX3:-192.168.0.105}; HTTP_PORT=${EXL3_HTTP_PORT:-1234}
+    B2=${EXL3_BOX2:-10.0.2.2}; B3=${EXL3_BOX3:-10.0.2.3}; HTTP_PORT=${EXL3_HTTP_PORT:-1234}
     WD_INTERVAL=${EXL3_TP3_WATCH_INTERVAL:-15}; WD_LOAD_TIMEOUT=${EXL3_TP3_WATCH_LOAD_TIMEOUT:-900}
 }
 
@@ -325,13 +317,29 @@ adopt_env() {
 # fall back to the 2.9 bpw folder even where the 3.5 bpw one was the intended model.
 resolve_model() {
     if [ -z "${EXL3_TP_MODEL_DIR:-}" ]; then
-        if [ -f "$ROOT/model-3.5bpw/config.json" ]; then
+        if [ -f "$ROOT/model-3.84bpw/config.json" ]; then
+            export EXL3_TP_MODEL_DIR=$ROOT/model-3.84bpw
+        elif [ -f "$ROOT/model-3.5bpw/config.json" ]; then
             export EXL3_TP_MODEL_DIR=$ROOT/model-3.5bpw
         else
             export EXL3_TP_MODEL_DIR=$ROOT/model
         fi
     fi
+    if [ -z "${EXL3_TP_OVERLAY:-}" ] && [ "$EXL3_TP_MODEL_DIR" = "$ROOT/model-3.5bpw" ] && [ -f "$ROOT/overlays/abliterated-mrfakename-k6.safetensors" ]; then
+        export EXL3_TP_OVERLAY=$ROOT/overlays/abliterated-mrfakename-k6.safetensors
+    fi
     echo "  model for (re)starts: $EXL3_TP_MODEL_DIR"
+    case "${EXL3_TP_OVERLAY:-}" in
+        ""|0|none|NONE|off|OFF|false|FALSE) echo "  overlay for (re)starts: off" ;;
+        *) echo "  overlay for (re)starts: $EXL3_TP_OVERLAY" ;;
+    esac
+    if [ -z "${EXL3_TP_DSPARK_MODEL_DIR:-}" ] && [ "$EXL3_TP_MODEL_DIR" = "$ROOT/model-3.84bpw" ] && [ -f "$ROOT/dspark-k6/config.json" ]; then
+        export EXL3_TP_DSPARK_MODEL_DIR=$ROOT/dspark-k6
+    fi
+    case "${EXL3_TP_DSPARK_MODEL_DIR:-}" in
+        ""|0|none|NONE|off|OFF|false|FALSE|self|SELF|default|DEFAULT) echo "  dspark drafter for (re)starts: stock (from model dir)" ;;
+        *) echo "  dspark drafter for (re)starts: $EXL3_TP_DSPARK_MODEL_DIR" ;;
+    esac
 }
 
 # ---- the watchdog --------------------------------------------------------------------------

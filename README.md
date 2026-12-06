@@ -442,15 +442,18 @@ Branch `ergo-1.1t` adds full 3-box Strix Halo TP=3 serving for `Amazon-FMR/Ergo`
   KL `0.01689`, Top-1 `97.49%`, PPL `+0.30%` vs BF16 dense) + 6-bit EXL3 `Ergo-dspark-k6`
   (`scripts/quant_ergo_dspark_k6.py`, `2.42 GiB`, `~0.81 GiB/box` TP-split).
 - **Launch (`box1`):** `tools/ds41/ergo_start.sh start|stop|restart|status`
-  - Defaults: `EXL3_TP_BUDGETS=111.2,111.3,111.5`, `EXL3_TP_CACHE_TOKENS=1048576`,
-    `EXL3_TP_KV_BITS=k2v2` (`3.75 / 3.75 / 2.50 GiB` global KV; leaves `4.8 / 4.9 / 4.8 GiB`
-    VRAM free across boxes), `EXL3_TP_SESSIONS=4`, `EXL3_TP_DISK_CACHE=1`, `EXL3_TP_DSPARK=1`,
-    `EXL3_DSPARK_CONF=0.58`, `EXL3_TP_SPAN=512`, `EXL3_TP_EMBED_STREAM_FROM_DISK=1`.
-- **Measured 3-box performance:** cold load `~71 s` (`5.2 s` warm-up); plain decode `12.1–12.4 t/s`
-  with fused 5-launch RDNA Ergo MoE (`exl3_rocm_ergo_moe_decode`); with `Ergo-dspark-k6` +
-  multi-chunk `odl_ar3` (`<=256 KiB`), **`16.2–17.3 t/s` coding** (`70–86%` acceptance,
-  `2.9–4.0 tok/rd`), **`14.1–14.3 t/s` prose**, and **`97.6%` multi-session prefix cache hits**
-  with `<1.0 s` follow-up prefill.
+  - Defaults: `EXL3_TP_BUDGETS=111.4,111.5,110.9`, `EXL3_TP_COMPUTE_WEIGHTS=1.06,1.06,0.88`
+    (`3/3/2` KV heads, `2944/2816/2432` shared experts, `85/85/86` routed experts),
+    `EXL3_TP_INPROC_WORKER=1`, `EXL3_TP_ODL_AR3_BIG=1`, `EXL3_TP_CACHE_TOKENS=1048576`,
+    `EXL3_TP_KV_BITS=k2v2` (`3.75 / 3.75 / 2.50 GiB` global KV), `EXL3_TP_SESSIONS=4`,
+    `EXL3_TP_DISK_CACHE=1`, `EXL3_TP_DSPARK=1`, `EXL3_DSPARK_CONF=0.58`, `EXL3_TP_SPAN=512`,
+    `EXL3_TP_EMBED_STREAM_FROM_DISK=1`, `EXL3_EMBED_GPU_CACHE_ROWS=1024`.
+- **Measured 3-box performance:** cold load `~60-81 s`; plain decode **`12.6-12.9 t/s`**;
+  with `Ergo-dspark-k6` + Wave 1-3 kernels, **`25.0-27.2 t/s` coding** (`77-88%` acceptance,
+  `4.7-5.3 tok/rd`, greedy & `T=0.7`), **`17.6-18.1 t/s` prose** (up to `28.9 t/s` on context
+  summarization), **`118.7 t/s` cold prefill** (`14.44 s` at `1.7K` tokens via pipelined RDNA
+  `exl3_moe` + mesh `odl_ar3` reduce-scatter/all-gather), and **`98.7%` multi-session prefix
+  cache hits** with **`0.69 s` TTFT (`2,560 t/s` effective)**.
 
 ## Repository layout
 
@@ -467,7 +470,7 @@ tools/ds41/            the OpenAI server, the TP engine and the launchers (+ CPU
   odl_peer_probe.py    per-boot OdinLink cable map, used by both controllers
   tp_sessions.py       shared-pool conversation slots and prefix auto-matching
   tp_disk.py           per-rank NVMe image store for spilled conversations
-patches/exllamav3/     24 ExLlamaV3 commits (git am) on PR #449
+patches/exllamav3/     25 ExLlamaV3 commits (git am) on PR #449
 patches/odinlink/      12 OdinLink-Five patches (git apply): driver fixes, multi-cable demux, RCCL plugin
 patches/linux/         thunderbolt core: source-XDomain protocol handlers (multi-cable fabric)
 odinlink-multilink/    builds and installs the patched core + driver for a kernel; RUNBOOK
