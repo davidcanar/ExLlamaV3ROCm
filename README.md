@@ -431,6 +431,27 @@ caps each rank's images, and the image fetch limits
 (`EXL3_TP_IMAGE_MAX_BYTES`, `_MAX_PIXELS`, `_FETCH_TIMEOUT`) bound the other
 untrusted input path.
 
+## Amazon Ergo-1.1T (3-box TP=3, 1M context + DSpark)
+
+Branch `ergo-1.1t` adds full 3-box Strix Halo TP=3 serving for `Amazon-FMR/Ergo` (1.1T total /
+55B active MoE, 256 routed experts top-8, `D=8192`, 1M context) alongside `Amazon-FMR/Ergo-dspark`:
+
+- **Quantized weights (`331.05 GiB` RAM/GTT + `8.00 GiB` NVMe-streamed `tok_embeddings`):**
+  base `2/3`-bit routed experts (`Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks`) + calibrated 6-bit
+  EXL3 (`mul1`) dense projections & `lm_head` (`scripts/requant_ergo_dense_k6.py`, held-out
+  KL `0.01689`, Top-1 `97.49%`, PPL `+0.30%` vs BF16 dense) + 6-bit EXL3 `Ergo-dspark-k6`
+  (`scripts/quant_ergo_dspark_k6.py`, `2.42 GiB`, `~0.81 GiB/box` TP-split).
+- **Launch (`box1`):** `tools/ds41/ergo_start.sh start|stop|restart|status`
+  - Defaults: `EXL3_TP_BUDGETS=111.2,111.3,111.5`, `EXL3_TP_CACHE_TOKENS=1048576`,
+    `EXL3_TP_KV_BITS=k2v2` (`3.75 / 3.75 / 2.50 GiB` global KV; leaves `4.8 / 4.9 / 4.8 GiB`
+    VRAM free across boxes), `EXL3_TP_SESSIONS=4`, `EXL3_TP_DISK_CACHE=1`, `EXL3_TP_DSPARK=1`,
+    `EXL3_DSPARK_CONF=0.58`, `EXL3_TP_SPAN=512`, `EXL3_TP_EMBED_STREAM_FROM_DISK=1`.
+- **Measured 3-box performance:** cold load `~71 s` (`5.2 s` warm-up); plain decode `12.1–12.4 t/s`
+  with fused 5-launch RDNA Ergo MoE (`exl3_rocm_ergo_moe_decode`); with `Ergo-dspark-k6` +
+  multi-chunk `odl_ar3` (`<=256 KiB`), **`16.2–17.3 t/s` coding** (`70–86%` acceptance,
+  `2.9–4.0 tok/rd`), **`14.1–14.3 t/s` prose**, and **`97.6%` multi-session prefix cache hits**
+  with `<1.0 s` follow-up prefill.
+
 ## Repository layout
 
 ```
@@ -439,12 +460,14 @@ exl3ds4.sh             TP=2 controller: start | stop | restart | status | logs |
 tools/ds41/            the OpenAI server, the TP engine and the launchers (+ CPU tests)
   tp_serve.py          TP=2 rank 0 (tp_serve_rank0.sh); tp_rank1.py / tp_rank1.sh is rank 1
   tp3_start.sh         TP=3 controller + watchdog: start | stop | restart | status | logs | probe | watch
+  ergo_start.sh        TP=3 Ergo-1.1T launcher (6-bit dense + Ergo-dspark-k6 + 1M q2/2 KV + 4 sessions)
+  ergo_chat.py, ergo_parse.py  Ergo chat template and streaming reasoning/tool-call parser
   tp3_serve.py         TP=3 rank 0 (tp3_serve.sh); tp3_worker.py / tp3_worker.sh are ranks 1-2
   tp3_channel.py       rank 0's fan-out control channel to N-1 workers
   odl_peer_probe.py    per-boot OdinLink cable map, used by both controllers
   tp_sessions.py       shared-pool conversation slots and prefix auto-matching
   tp_disk.py           per-rank NVMe image store for spilled conversations
-patches/exllamav3/     19 ExLlamaV3 commits (git am) on PR #449
+patches/exllamav3/     24 ExLlamaV3 commits (git am) on PR #449
 patches/odinlink/      12 OdinLink-Five patches (git apply): driver fixes, multi-cable demux, RCCL plugin
 patches/linux/         thunderbolt core: source-XDomain protocol handlers (multi-cable fabric)
 odinlink-multilink/    builds and installs the patched core + driver for a kernel; RUNBOOK

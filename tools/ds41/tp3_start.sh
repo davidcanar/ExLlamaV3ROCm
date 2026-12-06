@@ -83,7 +83,12 @@ FORWARD_VARS="EXLLAMA_MASTER_ADDR EXL3_TP_MODEL_DIR EXL3_TP_SAFE_CTX EXL3_TP_CAC
     EXL3_ROCM_MOE_SH_DEC EXL3_ROCM_MOE_SH_FUSED EXL3_GEMV_MR_FUSE_IN
     EXL3_ENGRAM_SCALE_RAM EXL3_ROW_PREFETCH_SERIAL EXL3_HC_FOLD
     EXL3_TP_DSPARK_TP EXL3_BC_DSA EXL3_DSV4_NO_XFAN EXL3_GRAPHS EXL3_DSA_N_SPLITS
-    EXL3_TP_PROFILE"
+    EXL3_TP_PROFILE EXL3_TP_SPIN_RECV EXL3_SRC_DIR EXL3_TP_MEM_FLOOR
+    EXL3_TP_EMBED_STREAM_FROM_DISK PYTORCH_CUDA_ALLOC_CONF EXL3_TP_MODEL_ID
+    EXL3_TP_KV_BITS EXL3_ROCM_ERGO_MOE EXL3_TP_ODL_AR3_CHUNK_MAX
+    EXL3_DSPARK_CONF EXL3_DSPARK_TAP_SHIFT EXL3_DSPARK_SLICE_FIRST
+    EXL3_DSPARK_CAUSAL EXL3_DSPARK_CONF_POSTNORM EXL3_DSPARK_MAX_DRAFT
+    EXL3_DSPARK_LOG_CONF EXL3_DSPARK_DIAG"
 forward_env() {
     local v out=""
     for v in $FORWARD_VARS; do
@@ -204,6 +209,15 @@ ranks_gone() {
     done
 }
 
+cleanup_dev_shm() {
+    # Remove orphaned 32-hex SMProducer /dev/shm files left behind if a TP rank died mid-load.
+    local r
+    find /dev/shm -maxdepth 1 -type f -regextype posix-extended -regex '/dev/shm/[0-9a-f]{32}' -delete 2>/dev/null || true
+    for r in 1 2; do
+        "${SSH[@]}" "$(box_of $r)" "find /dev/shm -maxdepth 1 -type f -regextype posix-extended -regex '/dev/shm/[0-9a-f]{32}' -delete" 2>/dev/null || true
+    done
+}
+
 stop_all() {
     signal_ranks INT
     sleep 5
@@ -216,6 +230,7 @@ stop_all() {
         fi
         sleep 2; i=$((i + 2))
     done
+    cleanup_dev_shm
     echo "stopped"
 }
 
@@ -233,6 +248,7 @@ offset_of() { local o; o=$(awk -v r="$1" '$1 == r {print $2}' "$WD_OFFS" 2>/dev/
 start_stack() {   # probe, workers, rank 0 (no watchdog); 1 on any failure it can see
     local fwd p0env=""
     mkdir -p "$LOG"
+    cleanup_dev_shm
     fwd=$(forward_env)
     if [ -z "${EXL3_TP3_NO_PROBE:-}" ]; then
         echo "== probing the OdinLink cable map on all boxes =="

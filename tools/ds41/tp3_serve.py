@@ -66,6 +66,10 @@ ROUTES = {**serve.ROUTES, "/tp/status": ("GET",)}
 
 def create_app(engine: Any, model_id: str, defaults: Defaults | None = None) -> web.Application:
     """The vendored app plus /tp/status and the TP teardown hook."""
+    if getattr(engine, "model_family", "ds41") == "ergo":
+        import ergo_chat, ergo_parse
+        serve.ds41_chat = ergo_chat
+        serve.ds41_parse = ergo_parse
     app = serve.create_app(engine, model_id, defaults)
     app.router.add_get("/tp/status", _tp_status)
     if hasattr(engine, "close"):

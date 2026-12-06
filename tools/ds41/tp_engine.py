@@ -245,7 +245,14 @@ MAX_HISTORY = 8              # recurrent rollback capacity of the spec path (as 
 _ROOT = os.environ.get(
     "EXL3DS4_ROOT", os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-DEFAULT_MODEL_DIR = os.path.join(_ROOT, "model")
+DEFAULT_MODEL_DIR = next(
+    (
+        os.path.join(_ROOT, d)
+        for d in ("model-3.84bpw", "model-3.5bpw", "model")
+        if os.path.isfile(os.path.join(_ROOT, d, "config.json"))
+    ),
+    os.path.join(_ROOT, "model-3.84bpw"),
+)
 DEFAULT_ENGRAM_DIR = os.path.join(_ROOT, "engram-src-1017")
 ENGRAM_SHARDS = (
     "model-00047-of-00048.safetensors",
@@ -274,12 +281,54 @@ def env_truthy(name: str, default: bool = False) -> bool:
     return str(raw).strip().lower() not in ("0", "false", "no", "off")
 
 
+def resolve_overlay_paths(raw: str | None) -> list[str]:
+    """Parse EXL3_TP_OVERLAY (colon-separated .safetensors files or directories).
+
+    Empty or disabled sentinels ("0", "none", "off", "false") return [] so a
+    restart can override an adopted overlay with EXL3_TP_OVERLAY=none.
+    """
+    if raw is None:
+        return []
+    s = str(raw).strip()
+    if not s or s.lower() in ("0", "none", "off", "false"):
+        return []
+    paths: list[str] = []
+    for part in s.split(":"):
+        p = os.path.expanduser(part.strip())
+        if not p:
+            continue
+        if not os.path.exists(p):
+            raise FileNotFoundError(f"EXL3_TP_OVERLAY path does not exist on this rank: {p}")
+        paths.append(p)
+    return paths
+
+
 def moe_tensor_split_wanted(world_size: int) -> bool:
     """EXL3_TP_MOE_TENSOR_SPLIT: split every routed expert's intermediate width across the ranks
     (tensor split) instead of giving each rank a range of whole experts (expert parallelism).
     Default on at world size >= 3, where it was measured (TP=3 A/B 2026-11-11, perf/tp3/ts_ab.py),
     off at TP=2 (not measured there). Every rank must agree; hello_ok reports it."""
     return env_truthy("EXL3_TP_MOE_TENSOR_SPLIT", int(world_size) >= 3)
+
+
+def resolve_dspark_model_dir(raw: str | None, fallback_model_dir: str) -> str:
+    """Parse EXL3_TP_DSPARK_MODEL_DIR (optional alternate checkpoint dir for MTP/DSpark weights).
+
+    Empty or disabled sentinels ("0", "none", "off", "false", "self", "default") fall back
+    to `fallback_model_dir` so a restart can override an adopted setting with
+    EXL3_TP_DSPARK_MODEL_DIR=none.
+    """
+    if raw is None:
+        return fallback_model_dir
+    s = str(raw).strip()
+    if not s or s.lower() in ("0", "none", "off", "false", "self", "default"):
+        return fallback_model_dir
+    p = os.path.expanduser(s)
+    if not os.path.isfile(os.path.join(p, "config.json")):
+        raise FileNotFoundError(
+            f"EXL3_TP_DSPARK_MODEL_DIR missing config.json on this rank: {p}"
+        )
+    return p
 
 
 def dspark_tp_wanted(world_size: int) -> bool:
@@ -750,7 +799,8 @@ class TPModelBackend:
                  dspark: bool = False, draft_model=None, draft_cache=None, draft_bt=None,
                  export_layers=frozenset(), dspark_block: int = 5, page_size: int = 256,
                  draft_window_rows: int = 128, vision=None, vision_cfg=None, draft_bts=None,
-                 slots: int = 1, moe_tensor_split: bool = False, dspark_tp: bool = False):
+                 slots: int = 1, moe_tensor_split: bool = False, dspark_tp: bool = False,
+                 architecture: str = ""):
         self.model = model
         self.cache = cache
         self.tokenizer = tokenizer
@@ -760,6 +810,8 @@ class TPModelBackend:
         self.rank = int(rank)
         self.dspark = bool(dspark)
         self.dspark_tp = bool(dspark_tp)          # TP-split drafter inside every rank's TP worker
+        self.architecture = architecture
+        self.model_family = "ergo" if architecture == "ErgoForCausalLM" else "ds41"
         self._bound_slot = 0
         self.draft_model = draft_model            # rank 0 only when dspark_tp=False
         self.draft_cache = draft_cache
@@ -782,7 +834,8 @@ class TPModelBackend:
 
     @classmethod
     def load(cls, *, rank: int, world_size: int = 2, model_dir: str | None = None,
-             engram_dir: str | None = None, cache_tokens: int | None = None, span: int | None = None,
+             engram_dir: str | None = None, overlay: str | None = None,
+             cache_tokens: int | None = None, span: int | None = None,
              mem_per_device=None, budgets=None, dspark: bool | None = None, progress: bool | None = None,
              vision: bool | None = None, log: Callable[[str], None] = print) -> "TPModelBackend":
         """Two-node TP load, exactly like scripts/tp_ds41_generate.py (Engram tables included).
@@ -843,29 +896,81 @@ class TPModelBackend:
                 os.environ["EXL3_DSPARK_CONF"] = os.environ[src]
 
         config = Config.from_directory(model_dir)
-        for filename in ENGRAM_SHARDS:
-            config.stc.add_tensor_files(os.path.join(engram_dir, filename))
-        with open(os.path.join(model_dir, "model.safetensors.index.json")) as handle:
-            weight_map = json.load(handle)["weight_map"]
-        for layer in (1, 14):
-            for name in ("q_weight", "k_weight"):
-                key = f"layers.{layer}.engram.{name}"
-                config.stc.tensor_file_map[key] = os.path.join(model_dir, weight_map[key])
+        arch_name = getattr(config, "architecture", "")
+        is_ergo = arch_name == "ErgoForCausalLM"
+        if is_ergo:
+            config.infer_params.embed_stream_from_disk = env_truthy("EXL3_TP_EMBED_STREAM_FROM_DISK", True)
+            log(f"tp: rank {rank} ErgoForCausalLM detected (embed_stream_from_disk={config.infer_params.embed_stream_from_disk})")
+        else:
+            for filename in ENGRAM_SHARDS:
+                config.stc.add_tensor_files(os.path.join(engram_dir, filename))
+            with open(os.path.join(model_dir, "model.safetensors.index.json")) as handle:
+                weight_map = json.load(handle)["weight_map"]
+            for layer in (1, 14):
+                for name in ("q_weight", "k_weight"):
+                    key = f"layers.{layer}.engram.{name}"
+                    config.stc.tensor_file_map[key] = os.path.join(model_dir, weight_map[key])
 
-        export_layers = frozenset(t - 1 for t in config.dspark_target_layer_ids)   # taps at {36, 37, 38}
-        block = int(config.dspark_block_size)                                      # 5
+        overlay_spec = os.environ.get("EXL3_TP_OVERLAY", "") if overlay is None else overlay
+        for ov_path in resolve_overlay_paths(overlay_spec):
+            before = dict(config.stc.tensor_file_map)
+            config.stc.add_tensor_files(ov_path, warn_if_override=False)
+            n_replaced = sum(1 for k, v in config.stc.tensor_file_map.items() if before.get(k) != v)
+            log(f"tp: rank {rank} applied weight overlay {ov_path} ({n_replaced} tensors)")
+
+        dspark_model_dir_early = resolve_dspark_model_dir(
+            os.environ.get("EXL3_TP_DSPARK_MODEL_DIR"), model_dir
+        ) if dspark else model_dir
+        draft_cfg_early = None
+        if dspark and dspark_model_dir_early != model_dir:
+            _dc = Config.from_directory(dspark_model_dir_early)
+            if _dc.architecture == "DSparkDraftModel":
+                draft_cfg_early = _dc
+
+        if draft_cfg_early is not None:
+            export_layers = frozenset(int(t) for t in draft_cfg_early.target_layer_ids)
+            _sf = int(os.environ.get("EXL3_DSPARK_SLICE_FIRST", "0"))
+            _raw_blk = max(1, int(draft_cfg_early.block_size) - _sf)
+            # Cap verify window at MAX_HISTORY (=8 tokens -> max 7 draft tokens) so Ergo verify
+            # stays inside the fused RDNA MoE decode fastpath (MAX_BSZN=8) and rollback history.
+            _max_d = int(os.environ.get("EXL3_DSPARK_MAX_DRAFT", str(MAX_HISTORY - 1)))
+            block = max(1, min(_raw_blk, _max_d))
+            draft_window_rows_cfg = int(getattr(draft_cfg_early, "sliding_window", config.sliding_window))
+        else:
+            if hasattr(config, "dspark_target_layer_ids") and config.dspark_target_layer_ids:
+                export_layers = frozenset(t - 1 for t in config.dspark_target_layer_ids)
+            else:
+                export_layers = frozenset()
+            block = int(getattr(config, "dspark_block_size", 5) or 5)
+            draft_window_rows_cfg = int(config.sliding_window)
 
         model = Model.from_config(config, component="text")
         # The cache must be attached before TP loading so cache layers are exported (as in the
         # scripts); dspark adds the recurrent rollback history the verify passes need.
         cache_kwargs = {"max_history": MAX_HISTORY} if dspark else {}
+        kv_bits_raw = (os.environ.get("EXL3_TP_KV_BITS") or "").strip().lower()
+        kv_desc = "fp16"
+        if kv_bits_raw and kv_bits_raw not in ("fp16", "16", "none", "off"):
+            import re as _re
+            m_kv = _re.fullmatch(r"k(\d+)v(\d+)", kv_bits_raw)
+            if m_kv:
+                kb, vb = int(m_kv.group(1)), int(m_kv.group(2))
+            elif kv_bits_raw.isdigit():
+                kb = vb = int(kv_bits_raw)
+            else:
+                raise ValueError(f"Invalid EXL3_TP_KV_BITS={kv_bits_raw!r}; use fp16, 4, k4v4, k3v2, k2v2, ...")
+            from exllamav3.cache.quant import CacheLayer_quant
+            cache_kwargs["layer_type"] = CacheLayer_quant
+            cache_kwargs["k_bits"] = kb
+            cache_kwargs["v_bits"] = vb
+            kv_desc = f"q{kb}/{vb}"
         # Live recurrent-state slots: one per request in flight (EXL3_TP_CONCURRENCY, proto 6:
         # interleaved requests keep their SWA rings / compressor windows / Engram ids resident
         # instead of stashing them at every switch). Must match on every rank: the handshake
         # refuses a worker with fewer slots than rank 0 schedules.
         slots = max(1, env_int("EXL3_TP_CONCURRENCY", 1))
         cache = Cache(model, max_num_tokens=cache_tokens, max_batch_size=slots, **cache_kwargs)
-        log(f"tp: rank {rank} cache {cache_tokens} tokens ({cache_tokens // PAGE_SIZE} pages of "
+        log(f"tp: rank {rank} cache {cache_tokens} tokens ({kv_desc}, {cache_tokens // PAGE_SIZE} pages of "
             f"{PAGE_SIZE}); prefill chunks at {span} rows; block tables sized to the cache"
             + (f"; {slots} live request slots" if slots > 1 else ""))
         started = time.time()
@@ -902,12 +1007,17 @@ class TPModelBackend:
         # ---- DSpark drafter: TP-split across all ranks (EXL3_TP_DSPARK_TP=1, default at ws>=2)
         # or rank-0-only fallback (EXL3_TP_DSPARK_TP=0) ----
         draft_model = draft_cache = draft_bt = draft_bts = None
+        dspark_model_dir = resolve_dspark_model_dir(
+            os.environ.get("EXL3_TP_DSPARK_MODEL_DIR"), model_dir
+        )
+        dspark_src_note = f", from={dspark_model_dir}" if dspark_model_dir != model_dir else ""
         want_dspark_tp = bool(dspark and world_size >= 2 and dspark_tp_wanted(world_size))
         if want_dspark_tp:
             from exllamav3.model.model_tp_dspark import mp_dspark_tp_load
-            window = int(config.sliding_window)
+            window = int(draft_window_rows_cfg)
             cache_pages = cache_tokens // PAGE_SIZE
-            ring = env_int("EXL3_TP_DRAFT_RING", span // PAGE_SIZE + 2)
+            _default_ring = min(cache_pages, (window + span + PAGE_SIZE - 1) // PAGE_SIZE + 2) if draft_cfg_early is not None else (span // PAGE_SIZE + 2)
+            ring = env_int("EXL3_TP_DRAFT_RING", _default_ring)
             if ring <= 0 or ring >= cache_pages:
                 ring = cache_pages
             elif ring * PAGE_SIZE < span + window:
@@ -921,12 +1031,12 @@ class TPModelBackend:
             info = model.tp_worker_dispatch_wait_multi(
                 model.tp_localize_devices(model.active_devices),
                 mp_dspark_tp_load,
-                (model_dir, cache_pages, ring, n_rings, _tok_v, conf_thr),
+                (dspark_model_dir, cache_pages, ring, n_rings, _tok_v, conf_thr),
             )[0]
             log(f"tp: rank {rank} TP-split DSpark drafter loaded in {info['load_s']:.1f} s "
                 f"(attn_groups={info['attn_groups']}, ffn_ch={info['ffn_channels']}, "
                 f"head={info['head_slice']}, ring={info['ring_mib']:.1f} MiB, "
-                f"VRAM free {info['vram_free_gib']:.1f}/{info['vram_total_gib']:.1f} GiB)")
+                f"VRAM free {info['vram_free_gib']:.1f}/{info['vram_total_gib']:.1f} GiB{dspark_src_note})")
             check_memory_floor("after the TP-split DSpark drafter load", rank=rank, floor_gib=floor_gib, log=log)
         elif dspark and rank == 0:
             import torch
@@ -948,7 +1058,8 @@ class TPModelBackend:
             elif ring * PAGE_SIZE < span + window:
                 raise ValueError(f"EXL3_TP_DRAFT_RING={ring} pages cannot hold a {span}-row prefill "
                                  f"chunk plus the drafter's {window}-row window")
-            draft_model = Model.from_config(config, component="mtp")
+            draft_config = Config.from_directory(dspark_model_dir) if dspark_model_dir != model_dir else config
+            draft_model = Model.from_config(draft_config, component="mtp")
             # one ring per live trunk slot (interleaved requests must not overwrite each
             # other's drafter rows); a full-context main-kv stays single (concurrency 1 only)
             n_rings = slots if ring < cache_pages else 1
@@ -1010,9 +1121,10 @@ class TPModelBackend:
         return cls(model, cache, tokenizer, span=span, cache_tokens=cache_tokens, rank=rank,
                    dspark=dspark, draft_model=draft_model, draft_cache=draft_cache, draft_bt=draft_bt,
                    export_layers=export_layers, dspark_block=block, page_size=PAGE_SIZE,
-                   draft_window_rows=int(config.sliding_window), vision=vision_model,
+                   draft_window_rows=int(draft_window_rows_cfg), vision=vision_model,
                    vision_cfg=getattr(config, "vision", None),
-                   draft_bts=draft_bts, slots=slots, moe_tensor_split=moe_ts, dspark_tp=want_dspark_tp)
+                   draft_bts=draft_bts, slots=slots, moe_tensor_split=moe_ts, dspark_tp=want_dspark_tp,
+                   architecture=arch_name)
 
     def new_state(self):
         import torch
@@ -2873,6 +2985,7 @@ class TPEngine:
         self.ctx = int(ctx)
         self.vocab_size = int(backend.vocab_size)
         self.eos_id = eos_id
+        self.model_family = getattr(backend, "model_family", "ds41")
         self.dspark = bool(getattr(backend, "dspark", False))
         self.vision = getattr(backend, "vision", None)         # the tower lives on rank 0 only
         self.vision_cfg = getattr(backend, "vision_cfg", None)
@@ -4632,6 +4745,15 @@ def eos_id_of(model_dir: str | Path, tokenizer) -> int | None:
     """Id of <｜end▁of▁sentence｜>: the tokenizer's own entry wins, config.json is the fallback.
 
     (Adapted from Kyojin tools/ds41/ds41_model.py `_hf_eos`, MIT; handles the list form too.)"""
+    try:
+        cfg_d = json.loads((Path(model_dir) / "config.json").read_text())
+        if cfg_d.get("model_type") == "ergo" or "ErgoForCausalLM" in (cfg_d.get("architectures") or []):
+            tok = getattr(tokenizer, "_tk", tokenizer)
+            tid = tok.token_to_id("<ctrl100>")
+            if tid is not None:
+                return int(tid)
+    except Exception:                                                   # noqa: BLE001
+        pass
     try:
         tok = getattr(tokenizer, "_tk", tokenizer)
         tid = tok.token_to_id("<｜end▁of▁sentence｜>")
