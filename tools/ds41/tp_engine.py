@@ -331,6 +331,22 @@ def resolve_dspark_model_dir(raw: str | None, fallback_model_dir: str) -> str:
     return p
 
 
+def _accepts_pos_args(fn, n: int) -> bool:
+    """Return True if `fn` accepts at least `n` positional arguments (handles *args and mocks)."""
+    import inspect
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return True
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return True
+    pos = sum(
+        1 for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    return pos >= n
+
+
 def dspark_tp_wanted(world_size: int) -> bool:
     """EXL3_TP_DSPARK_TP: shard the DSpark drafter across all TP ranks (attention, MoE, and
     markov_w2, reusing trunk Embedding and lm_head) instead of holding a rank-0-only copy.
@@ -1030,10 +1046,13 @@ class TPModelBackend:
                 raise ValueError(f"EXL3_TP_CONCURRENCY={slots} needs EXL3_TP_DRAFT_RING > 0")
             conf_thr = float(os.environ.get("EXL3_DSPARK_CONF", "0.5"))
             _tok_v = int(Tokenizer.from_config(config).actual_vocab_size)
+            _load_args = (dspark_model_dir, cache_pages, ring, n_rings, _tok_v, conf_thr, int(window))
+            if not _accepts_pos_args(mp_dspark_tp_load, 8):
+                _load_args = _load_args[:6]
             info = model.tp_worker_dispatch_wait_multi(
                 model.tp_localize_devices(model.active_devices),
                 mp_dspark_tp_load,
-                (dspark_model_dir, cache_pages, ring, n_rings, _tok_v, conf_thr, int(window)),
+                _load_args,
             )[0]
             log(f"tp: rank {rank} TP-split DSpark drafter loaded in {info['load_s']:.1f} s "
                 f"(attn_groups={info['attn_groups']}, ffn_ch={info['ffn_channels']}, "
@@ -1143,7 +1162,10 @@ class TPModelBackend:
     def clear_draft_ring(self, ring_slot: int) -> None:
         """Zero a session's drafter ring when the session slot is evicted."""
         if self.dspark_tp:
-            from exllamav3.model.model_tp_dspark import mp_dspark_tp_clear_ring
+            try:
+                from exllamav3.model.model_tp_dspark import mp_dspark_tp_clear_ring
+            except ImportError:
+                return
             self.model.tp_worker_dispatch_wait_multi(
                 self.model.tp_localize_devices(self.model.active_devices),
                 mp_dspark_tp_clear_ring,
@@ -1467,10 +1489,13 @@ class TPModelBackend:
                 taps = params.get("export_states")
                 if self.dspark_tp:
                     from exllamav3.model.model_tp_dspark import mp_dspark_tp_update_kv
+                    _upd_args = (int(a), int(state.slot), None, int(ring_slot))
+                    if not _accepts_pos_args(mp_dspark_tp_update_kv, 5):
+                        _upd_args = _upd_args[:3]
                     self.model.tp_worker_dispatch_wait_multi(
                         self.model.tp_localize_devices(self.model.active_devices),
                         mp_dspark_tp_update_kv,
-                        (int(a), int(state.slot), None, int(ring_slot)),
+                        _upd_args,
                     )
                     params.pop("export_states", None)
                 elif self.draft_model is not None:
@@ -1625,10 +1650,13 @@ class TPModelBackend:
             from exllamav3.model.model_tp_dspark import mp_dspark_tp_update_kv
             sl = self._bound_slot if slot is None else int(slot)
             rs = self._bound_ring if self._bound_ring is not None else sl
+            _upd_args = (int(position), sl, int(accepted), rs)
+            if not _accepts_pos_args(mp_dspark_tp_update_kv, 5):
+                _upd_args = _upd_args[:3]
             self.model.tp_worker_dispatch_wait_multi(
                 self.model.tp_localize_devices(self.model.active_devices),
                 mp_dspark_tp_update_kv,
-                (int(position), sl, int(accepted), rs),
+                _upd_args,
             )
             return
         import torch

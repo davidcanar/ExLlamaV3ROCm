@@ -137,7 +137,13 @@ fi
 export EXL3_TP_DSPARK_MODEL_DIR=${EXL3_TP_DSPARK_MODEL_DIR:-}
 export LD_LIBRARY_PATH="$ODL_BUILD/rccl:$ODL_BUILD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export LD_PRELOAD="$ROOT/.venv/lib/python3.12/site-packages/_rocm_sdk_devel/lib/libhsa-runtime64.so.1${LD_PRELOAD:+:$LD_PRELOAD}"
-SRC_DIR="${EXL3_SRC_DIR:-$ROOT/src/exllamav3-dsv41f}"
+if [ -n "${EXL3_SRC_DIR:-}" ]; then
+    SRC_DIR="$EXL3_SRC_DIR"
+elif [ -d "$ROOT/src/exllamav3-ergo" ]; then
+    SRC_DIR="$ROOT/src/exllamav3-ergo"
+else
+    SRC_DIR="$ROOT/src/exllamav3-dsv41f"
+fi
 export PYTHONPATH="$SRC_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
 cd "$SRC_DIR"

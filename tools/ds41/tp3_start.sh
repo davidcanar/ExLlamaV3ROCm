@@ -115,7 +115,7 @@ start_worker() {   # <host> <rank> <peers> <forwarded env>; 1 unless the worker 
     local penv="" out
     [ -n "$3" ] && penv="ODL_RCCL_PEERS=$3"
     out=$("${SSH[@]}" "$1" \
-        "cd $ROOT/src/exllamav3-dsv41f 2>/dev/null; \
+        "cd ${EXL3_SRC_DIR:-$ROOT/src/exllamav3-ergo} 2>/dev/null || cd $ROOT/src/exllamav3-dsv41f 2>/dev/null; \
          mkdir -p $LOG; \
          nohup setsid env PYTHONUNBUFFERED=1 $4 $penv $ROOT/tools/ds41/tp3_worker.sh $2 $MASTER $CONTROL >> $LOG/tp3-rank$2.log 2>&1 \
            < /dev/null & echo \$! > $LOG/tp3-rank$2.pid; echo \$! > $LOG/tp3-rank$2.pgid; \
