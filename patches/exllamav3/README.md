@@ -109,6 +109,11 @@ Commits (in order):
     and `malloc_trim` byte accounting, and route `DSV4LayerState.stash()` `idx_ovl` through
     `host_copy` to prevent unbounded RAM growth across multi-session cold reloads and
     variable-length ring stashes
+30. `0030` DS4.1 prefill speedups: multi-group fused `ext.exl3_moe` dispatch for mixed-bit
+    (`mixed_K`) MoE layers (`EXL3_MOE_MIXED_FUSED=1`, grouping `(4,4,4)`/`(3,3,3)`/`(3,3,4)`
+    into the shared deterministic scratch + `exl3_moe_gather` path) and per-head-count
+    `dsa_mqa` prefill tiling for `D=512, QC=0` (`EXL3_DSA_MQA_TUNE=1`: `H=16`
+    `BD=256/BN=64/KC=64/warps=4`, `H=32` `BD=512/BN=32/KC=32/warps=8`)
 
 Apply with `git am` to preserve authorship and commit identity:
 

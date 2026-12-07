@@ -2572,7 +2572,9 @@ class Rank1Worker:
         if a != job["position"] or not a < b <= job["n"]:
             raise ProtocolError(f"rank 1: chunk [{a}, {b}) does not continue request {job['req']} "
                                 f"(prefilled to {job['position']} of {job['n']} prompt rows)")
-        _prefill(self.backend, job["ids"][: b + 1], job["state"], job["spec"], a, job["embeds"],
+        dw = int(getattr(self.backend, "draft_window_rows", 0))
+        chunk_spec = bool(job["spec"] and (dw <= 0 or b > max(0, job["n"] - dw)))
+        _prefill(self.backend, job["ids"][: b + 1], job["state"], chunk_spec, a, job["embeds"],
                  job["alloc"])
         job["position"] = b
         if b == job["n"]:
@@ -3958,11 +3960,13 @@ class TPEngine:
             if len(self._active) > 1:
                 rows = min(rows, self.interleave_chunk)
             b = min(a + rows, n)
+            dw = int(getattr(self.backend, "draft_window_rows", 0))
+            chunk_spec = bool(spec and (dw <= 0 or b > max(0, n - dw)))
             self.channel.send({"op": "chunk", "req": job.rid, "a": a, "b": b})
             last = self._settled(
-                lambda: _prefill(self.backend, ids[: b + 1], state, spec, a, embeddings, alloc),
+                lambda: _prefill(self.backend, ids[: b + 1], state, chunk_spec, a, embeddings, alloc),
                 f"prefill chunk [{a}, {b})", job.rid) or {}
-            if spec:
+            if chunk_spec:
                 taps = last.get("export_states")
                 if taps:          # stand-ins that do not prime their own drafter (real one does)
                     self.backend.draft_prefill_kv(taps, position=a)
@@ -4296,6 +4300,9 @@ class TPEngine:
                 if prefill_pos < len(ids) - 1:
                     reason = "cancelled"
                     partial_prefill = True
+                    dw = int(getattr(self.backend, "draft_window_rows", 0))
+                    if dw > 0 and prefill_pos <= max(0, len(ids) - 1 - dw):
+                        draft_from = None
                     committed = self._partial_prefill_commit(ids, start, prefill_pos, use_cache)
                     end_pos = prefill_pos if committed is not None else None
                 else:

@@ -19,7 +19,7 @@ This repository packages the full working stack: a one-shot installer (`setup.sh
 | **Concurrency** | 1 active stream | Up to 4 interleaved streams | 1 active stream |
 | **Vision (Images)** | Supported (up to 16 images/req) | Supported (up to 100 images/req) | Text-only model |
 | **Reasoning & Tools** | `reasoning_content` + DSML tool calls | `reasoning_content` + DSML tool calls | `<ctrl1>/<ctrl2>` reasoning + `<ctrl3>/<ctrl4>` JSON tool calls |
-| **Decode Collective** | `odl_ar2` (1-hop, 1 cable) | `odl_ar3` (1-hop mesh) | Multi-chunk `odl_ar3` + mesh reduce-scatter/all-gather prefill |
+| **Decode Collective** | `odl_ar2` (1-hop, 1 cable) | `odl_ar3` (1-hop mesh) + big-path mesh prefill | Multi-chunk `odl_ar3` + mesh reduce-scatter/all-gather prefill |
 | **Controller (Box1)** | `./exl3ds4.sh` | `./tools/ds41/tp3_start.sh` | `./tools/ds41/ergo_start.sh` |
 | **OpenAI `model` ID** | `deepseek-v4.1-flash` | `deepseek-v4.1-flash` | `ergo-1.1t` |
 
@@ -49,7 +49,7 @@ All numbers below were measured end-to-end over HTTP (`:1234`, single stream) on
 | DSpark, sustained code (512 tok, 6-bit drafter) | **59.6–61.0 tok/s** | 76.3 ms/rd | 82.9% (4.4 tok/rd) |
 | DSpark, 11.5K context (top-k regime) | **55.6 tok/s** | 79.5 ms/rd | 78.0% |
 
-- **Prefill:** ~290–410 tok/s (2K–32K context); cached 10K NVMe-spilled conversation reloads in **0.8 s** (vs. 29 s prefill).
+- **Prefill:** **~497–511 tok/s** cold sustained (28K–105K context, **207 s** for 105K tokens; up from ~360 tok/s via multi-group fused mixed-bit MoE `0030`, per-H `dsa_mqa` tiling, `EXL3_TP_ODL_AR3_BIG=1`, and proto-6 tail-only DSpark priming); cached 10K NVMe-spilled conversation reloads in **0.8 s**.
 - **6-bit vs. 4-bit drafter (`model-3.84bpw`):** Using the extracted 6-bit drafter (`~/exl3ds4/dspark-k6`, default when present) improves sustained code from 55.8 -> **59.6–60.8 tok/s** and short prose acceptance from 65.0% -> **78.9%**.
 - **Headroom:** **~24–30 GiB free VRAM** on Box1 (after DSpark + Vision) and **~19–23 GiB available RAM** per box.
 

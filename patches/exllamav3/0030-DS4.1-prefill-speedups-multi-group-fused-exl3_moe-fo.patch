@@ -1,0 +1,257 @@
+From 9e13bf0cfbea62dcb64a7463e35f9751a948b8e3 Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Mon, 7 Dec 2026 16:41:26 -0700
+Subject: [PATCH] DS4.1 prefill speedups: multi-group fused exl3_moe for
+ mixed-K layers and per-H dsa_mqa prefill tiling
+
+- BlockSparseMLP (EXL3_MOE_MIXED_FUSED=1): group local experts on mixed-bit
+  (mixed_K) layers by (K_gate, K_up, K_down) tuple and dispatch the existing
+  pipelined RDNA fused exl3_moe kernel per group into the shared deterministic
+  scratch + exl3_moe_gather pipeline (with automatic overflow fallback > 512
+  rows). Cuts mixed 3/4-bit layers (L10..L37 of DS4.1 3.84bpw) from ~100-110 ms
+  to ~33-46 ms/layer at span=2048 (2.4-3.1x faster, 0.0 determinism diff).
+- dsa_mqa.py / dsa_triton.py (EXL3_DSA_MQA_TUNE=1): per-head-count prefill
+  tiling for D=512, QC=0 (H=16: BD=256/BN=64/KC=64/warps=4, 2.37x faster on
+  box3; H=32: BD=512/BN=32/KC=32/warps=8, 1.34x faster; <= 6.1e-5 max diff).
+---
+ exllamav3/modules/attention_fn/dsa_mqa.py    |  23 +++-
+ exllamav3/modules/attention_fn/dsa_triton.py |   2 +-
+ exllamav3/modules/block_sparse_mlp.py        | 110 +++++++++++++++++--
+ 3 files changed, 122 insertions(+), 13 deletions(-)
+
+diff --git a/exllamav3/modules/attention_fn/dsa_mqa.py b/exllamav3/modules/attention_fn/dsa_mqa.py
+index ebebf45b..6aad76ba 100644
+--- a/exllamav3/modules/attention_fn/dsa_mqa.py
++++ b/exllamav3/modules/attention_fn/dsa_mqa.py
+@@ -24,6 +24,7 @@ Not covered (the callers keep the upstream kernels): Q_SPLIT and OUT_LATENT (DSA
+ head counts the tiling does not divide, D_r == 0.
+ """
+ 
++import os
+ import triton
+ import triton.language as tl
+ 
+@@ -487,8 +488,11 @@ def decode_consts(consts: dict, t) -> dict:
+     return c
+ 
+ 
++_PREFILL_TUNE = os.environ.get("EXL3_DSA_MQA_TUNE", "1") != "0"
++
++
+ def prefill_eligible(consts: dict):
+-    """(HP, BD) when a _dsa_attn_kernel constexpr set can run on the MQA prefill kernel"""
++    """(HP, BD, KC, BN, BW, WARPS) when a _dsa_attn_kernel constexpr set can run on the MQA prefill kernel"""
+     if consts.get("Q_SPLIT", 0) or consts.get("OUT_LATENT", 0):
+         return None
+     H, D_c, D_r = consts["H"], consts["D_c"], consts["D_r"]
+@@ -497,13 +501,22 @@ def prefill_eligible(consts: dict):
+         return None
+     hp = min(PREFILL_HP, H)
+     bd = min(PREFILL_BD, D)
+-    if H % hp or hp < 16 or D % bd or bd % 32 or D % PREFILL_KC:
++    kc = PREFILL_KC
++    bn = PREFILL_BLOCK_N
++    bw = PREFILL_BLOCK_W
++    warps = PREFILL_WARPS
++    if _PREFILL_TUNE and D == 512 and consts.get("QC", 0) == 0:
++        if hp == 16:
++            bd, bn, bw, kc, warps = 256, 64, 64, 64, 4
++        elif hp == 32:
++            bd, bn, bw, kc, warps = 512, 32, 32, 32, 8
++    if H % hp or hp < 16 or D % bd or bd % 32 or D % kc:
+         return None
+-    return hp, bd
++    return hp, bd, kc, bn, bw, warps
+ 
+ 
+ def prefill_consts(consts: dict, t) -> dict:
+     c = dict(consts)
+-    c.update(HP = t[0], BD = t[1], KC = PREFILL_KC, KSTAGES = PREFILL_KSTAGES,
+-             BLOCK_N = PREFILL_BLOCK_N, BLOCK_W = PREFILL_BLOCK_W)
++    c.update(HP = t[0], BD = t[1], KC = t[2], KSTAGES = PREFILL_KSTAGES,
++             BLOCK_N = t[3], BLOCK_W = t[4])
+     return c
+diff --git a/exllamav3/modules/attention_fn/dsa_triton.py b/exllamav3/modules/attention_fn/dsa_triton.py
+index fcb725ce..4a700c12 100644
+--- a/exllamav3/modules/attention_fn/dsa_triton.py
++++ b/exllamav3/modules/attention_fn/dsa_triton.py
+@@ -1146,7 +1146,7 @@ def dsa_attn(
+             with torch.cuda.device(q.device):
+                 grid = (R * (H // mqa[0]) * ((D_c + D_r) // mqa[1]),)
+                 dsa_mqa._dsa_prefill_mqa_kernel[grid](
+-                    *m_args, **dsa_mqa.prefill_consts(c, mqa), num_warps = dsa_mqa.PREFILL_WARPS, num_stages = 1,
++                    *m_args, **dsa_mqa.prefill_consts(c, mqa), num_warps = mqa[5], num_stages = 1,
+                 )
+             return out
+ 
+diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
+index 9c42c942..1634029a 100644
+--- a/exllamav3/modules/block_sparse_mlp.py
++++ b/exllamav3/modules/block_sparse_mlp.py
+@@ -46,6 +46,7 @@ FUSED_ROWS_WIDE = int(os.environ.get("EXL3_MOE_FUSED_ROWS_WIDE", 256))
+ FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"
+ MAX_BSZN = 8
+ _rocm_ergo_moe = os.environ.get("EXL3_ROCM_ERGO_MOE", "1") != "0"  # must match MAX_BSZN in exllamav3_ext/libtorch/blocksparse_mlp.h
++_moe_mixed_fused = os.environ.get("EXL3_MOE_MIXED_FUSED", "1") != "0"
+ 
+ @dataclass
+ class FusedBuffers:
+@@ -519,6 +520,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         self.mtile_ok = False
+         self.fused_rows = TEMP_ROWS_FUSED
+         self.batch_recon = None
++        self.mixed_fused_groups = None
+         self._cpu_init_state()
+ 
+     @override
+@@ -602,6 +604,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                     self.support_bc_bszn = False
+                     self.multi_gate = self.multi_up = self.multi_down = None
+ 
++        support_mixed_fused = False
+         if (self.support_quant_paths or self.support_bc_bszn) and self.multi_up is not None and not self.config.infer_params.no_reconstruct:
+             # Enable fully fused kernel if possible (uniform K and uniform mcg or mul1 codebook across
+             # gate/up/down, and an activation the fused kernel implements)
+@@ -610,11 +613,19 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 self.multi_up.q_cb(),
+                 self.multi_down.q_cb(),
+             )
++            cb_ok = cbs[0] == cbs[1] == cbs[2] and cbs[0] in ((True, False), (False, True))
+             self.support_fused = (
+                 not self.mixed_K and
+-                cbs[0] == cbs[1] == cbs[2] and cbs[0] in ((True, False), (False, True)) and
++                cb_ok and
+                 self.support_quant_paths
+             )
++            support_mixed_fused = (
++                _moe_mixed_fused and
++                self.mixed_K and
++                cb_ok and
++                self.support_quant_paths and
++                self.expert_output_norm is None
++            )
+ 
+         # Temp buffers for graph, dq and fused-bsz1 paths
+         numex = self.num_experts_per_tok
+@@ -801,12 +812,35 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 self.expert_output_norm is None
+                 or (not self.gated and self.activation_fn == "relu2" and os.environ.get("EXL3_ERGO_FUSED_MOE", "1") != "0")
+             )
+-            if self.support_fused and ergo_fused_ok:
+-                self.mtile_ok = MTILE and bool(self.multi_up.mul1)
+-                if self.expert_output_norm is not None:
+-                    self.fused_rows = int(os.environ.get("EXL3_ERGO_FUSED_ROWS", "256"))
++            if (self.support_fused or support_mixed_fused) and ergo_fused_ok:
++                if support_mixed_fused:
++                    from collections import defaultdict
++                    k_buckets = defaultdict(list)
++                    for e_i in range(len(self.ups)):
++                        k_g = self.gates[e_i].inner.K if self.gated else self.ups[e_i].inner.K
++                        k_u = self.ups[e_i].inner.K
++                        k_d = self.downs[e_i].inner.K
++                        k_buckets[(k_g, k_u, k_d)].append(e_i)
++                    mg_groups = []
++                    n_loc = len(self.ups)
++                    for kt, eids in sorted(k_buckets.items(), key = lambda kv: -len(kv[1])):
++                        mu_g = MultiLinear(device, [self.ups[e_i] for e_i in eids], allow_bias = True)
++                        mg_g = MultiLinear(device, [self.gates[e_i] for e_i in eids], allow_bias = True) if self.gated else mu_g
++                        md_g = MultiLinear(device, [self.downs[e_i] for e_i in eids], allow_bias = True)
++                        eids_t = torch.tensor(eids, dtype = torch.long, device = device)
++                        gid_map = torch.full((n_loc + 1,), -1, dtype = torch.long, device = device)
++                        for li, e_i in enumerate(eids):
++                            gid_map[e_i] = li
++                        mg_groups.append((eids, eids_t, mg_g, mu_g, md_g, gid_map))
++                    self.mixed_fused_groups = mg_groups
++                    self.mtile_ok = False
++                    self.fused_rows = TEMP_ROWS_FUSED
+                 else:
+-                    self.fused_rows = FUSED_ROWS_WIDE if self.mtile_ok else TEMP_ROWS_FUSED
++                    self.mtile_ok = MTILE and bool(self.multi_up.mul1)
++                    if self.expert_output_norm is not None:
++                        self.fused_rows = int(os.environ.get("EXL3_ERGO_FUSED_ROWS", "256"))
++                    else:
++                        self.fused_rows = FUSED_ROWS_WIDE if self.mtile_ok else TEMP_ROWS_FUSED
+                 R = self.fused_rows
+                 C = ext.exl3_moe_max_concurrency(torch.device(device).index)
+                 self.fused_mode_buffers = FusedBuffers(
+@@ -1103,6 +1137,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         self.bc = None
+         self.fused_mode_buffers = None
+         self.batch_recon = None
++        if self.mixed_fused_groups is not None:
++            for _, _, mg_g, mu_g, md_g, _ in self.mixed_fused_groups:
++                if mg_g is not mu_g:
++                    mg_g.unload()
++                mu_g.unload()
++                md_g.unload()
++            self.mixed_fused_groups = None
+         if self.multi_gate is not None:
+             self.multi_gate.unload()
+             self.multi_gate = None
+@@ -1549,7 +1590,62 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+ 
+                 # num_active -1 = unknown (all fused), kernel launches at max concurrency
+                 if self.fused_mode_buffers is not None:
+-                    if expert_count_list is None:
++                    if self.mixed_fused_groups is not None:
++                        flat_sorted = flat_expert_local[order]
++                        act_fn_idx = 4 if ergo_fused else self.activation_fn_idx
++                        zero1 = expert_count.new_zeros(1)
++                        for eids, eids_t, mg_g, mu_g, md_g, gid_map in self.mixed_fused_groups:
++                            if expert_count_list is not None:
++                                n_act_g = sum(1 for e_i in eids if 0 < expert_count_list[e_i] <= self.fused_rows)
++                                if n_act_g == 0:
++                                    continue
++                            else:
++                                n_act_g = -1
++                            sel_mask = gid_map[flat_sorted] >= 0
++                            tok_g = token_sorted[sel_mask]
++                            if tok_g.numel() == 0:
++                                continue
++                            w_g = weight_sorted[sel_mask]
++                            ec_g = torch.cat((expert_count[eids_t], zero1))
++                            base_g = tables[0, eids_t] if tables is not None else None
++                            ext.exl3_moe(
++                                y,
++                                final_hidden_states,
++                                ec_g,
++                                tok_g,
++                                w_g,
++                                self.fused_mode_buffers.temp_state_g,
++                                self.fused_mode_buffers.temp_state_u,
++                                self.fused_mode_buffers.temp_intermediate_g,
++                                self.fused_mode_buffers.temp_intermediate_u,
++                                act_fn_idx,
++                                mg_g.K,
++                                mu_g.K,
++                                md_g.K,
++                                mg_g.ptrs_trellis,
++                                mg_g.ptrs_suh,
++                                mg_g.ptrs_svh,
++                                mu_g.ptrs_trellis,
++                                mu_g.ptrs_suh,
++                                mu_g.ptrs_svh,
++                                md_g.ptrs_trellis,
++                                md_g.ptrs_suh,
++                                md_g.ptrs_svh,
++                                mg_g.mcg,
++                                mg_g.mul1,
++                                mu_g.mcg,
++                                mu_g.mul1,
++                                md_g.mcg,
++                                md_g.mul1,
++                                self.act_limit,
++                                n_act_g,
++                                scratch,
++                                base_g,
++                                1,
++                                self.fused_rows,
++                                16,
++                            )
++                    elif expert_count_list is None:
+                         run_fused(-1)
+                     else:
+                         counts = [c for c in expert_count_list[:num_ex] if 0 < c <= self.fused_rows]
+-- 
+2.56.0
+

@@ -50,6 +50,7 @@ export MKL_NUM_THREADS=${MKL_NUM_THREADS:-8}
 export OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-8}
 export EXL3_TP_SPIN_RECV=${EXL3_TP_SPIN_RECV:-15}
 export EXL3_TP_ODL_AR3=${EXL3_TP_ODL_AR3:-1}
+export EXL3_TP_ODL_AR3_BIG=${EXL3_TP_ODL_AR3_BIG:-1}
 # Conversation cache: 12 slots share the one 512K pool, a returning
 # conversation is matched by its prompt prefix, and when all slots are hot the least-recently-
 # used one spills to a per-rank NVMe image. The session count, the pool geometry and the disk
