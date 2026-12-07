@@ -548,17 +548,27 @@ class SessionManager:
         _, evicted = session.px.reserve(protect=protect)
         return self.next_key(), evicted
 
-    def finish(self, session: Session, *, prompt_len: int | None) -> None:
+    def finish(self, session: Session, *, prompt_len: int | None) -> int | None:
         """Settle the session record after a request (the engine already updated px).
         `prompt_len` is None for failed requests: their prompt never committed, so the
         header position (which the next turn's match tolerates) stays where it was.
 
-        Pages are grow-only within a session's life (documented Stage-1 policy): rows past
-        the committed length are dead and get rewritten by the next turn of the session,
-        and whole-page freedom comes back with whole-session eviction."""
+        Any trailing unused `max_tokens` reservation pages strictly past the session's
+        committed tokens (and checkpoints) are released back to the shared pool immediately
+        so idle sessions never hoard empty pages or trigger multi-GiB empty NVMe spills.
+        Returns `keep_pages` if trailing pages were trimmed, else None."""
         session.active = False
         if prompt_len is not None:
             session.last_prompt_len = int(prompt_len)
+        if not session.pages:
+            return None
+        high_tok = max([session.committed] + [c.pos for c in session.px.ckpts])
+        keep = max(1, -(-high_tok // self.page_size))
+        if len(session.pages) > keep:
+            self.pool.release(session.pages[keep:])
+            session.pages = session.pages[:keep]
+            return keep
+        return None
 
     def release_ephemeral(self, session: Session) -> list:
         """Drop an ephemeral warm-up session (its generated ids can never match).

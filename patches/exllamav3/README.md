@@ -1,6 +1,6 @@
 # patches/exllamav3 — the `multi-node-rocm` branch of ExLlamaV3
 
-Twenty-eight commits on top of the PR #449 (`dsv41f`) base of ExLlamaV3 that add the
+Twenty-nine commits on top of the PR #449 (`dsv41f`) base of ExLlamaV3 that add the
 cross-host tensor-parallel runtime this deployment runs on and its decode
 performance work. Generated with:
 
@@ -105,6 +105,10 @@ Commits (in order):
     paged-decode tile + `BLOCK_ROWS=64` single-pass KV verify/draft + WGP-to-CU split sizing
     (`attn_cu_count`), `EXL3_DSPARK_WINDOW` runtime drafter sliding-window cap, and per-session
     drafter KV rings (`mp_dspark_tp_clear_ring`)
+29. `0029` Cache: bound `HostPool` to `512 MiB` (`EXL3_HOST_POOL_MAX_MIB`) with FIFO eviction
+    and `malloc_trim` byte accounting, and route `DSV4LayerState.stash()` `idx_ovl` through
+    `host_copy` to prevent unbounded RAM growth across multi-session cold reloads and
+    variable-length ring stashes
 
 Apply with `git am` to preserve authorship and commit identity:
 

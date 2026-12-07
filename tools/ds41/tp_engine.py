@@ -1386,13 +1386,15 @@ class TPModelBackend:
         return out
 
     def trim_memory(self) -> None:
-        """Return the caching allocator's unused reserved segments to the GTT pool (both ranks).
-
-        A long prompt's transient activations grow the reserved pool past the load-time
-        reservation (fragmentation: differently-shaped blocks do not fit the freed holes), and
-        the growth STAYS after the request -- on the 512K-cache deployment that cost ~1.2 GiB
-        of system-available memory per box until the next reboot. Local-only, no collectives,
-        so rank 0 (request end) and rank 1 (end frame) can each run it independently."""
+        """Return the caching allocator's unused reserved segments to the GTT pool and
+        release idle HostPool checkpoint buffers on both ranks."""
+        try:
+            from exllamav3.cache.recurrent import host_pool, mp_host_pool_release
+            host_pool.release()
+            if getattr(self.model, "loaded_tp", False):
+                self.model.tp_dispatch_all(mp_host_pool_release, ())
+        except Exception:                                                   # noqa: BLE001
+            pass
         try:
             import torch
             torch.cuda.empty_cache()
@@ -1779,7 +1781,16 @@ def _record_to_tensor(rec):
         t = torch.load(io.BytesIO(rec["data"]), weights_only=True)
     except TypeError:                                                   # older torch signature
         t = torch.load(io.BytesIO(rec["data"]))
-    return t.view(rec["shape"]) if rec.get("shape") else t.reshape(())
+    t = t.view(rec["shape"]) if rec.get("shape") else t.reshape(())
+    if t.device.type == "cpu":
+        try:
+            from exllamav3.cache.recurrent import host_pool
+            dst = host_pool.take(t.shape, t.dtype)
+            dst.copy_(t)
+            return dst
+        except Exception:                                               # noqa: BLE001
+            pass
+    return t
 
 
 def _pack_host(obj):
@@ -2147,6 +2158,22 @@ class Rank1Worker:
             clear_draft = getattr(self.backend, "clear_draft_ring", None)
             if clear_draft is not None:
                 clear_draft(sid)
+
+    def _trim_session_pages(self, sid: int, keep: int) -> None:
+        """Release trailing unused reservation pages of session `sid` beyond `keep`."""
+        sid = int(sid)
+        rec = self.sess.get(sid)
+        if rec is None:
+            raise ProtocolError(f"rank 1: keep_pages on unknown session {sid}")
+        keep = int(keep)
+        if not 1 <= keep <= len(rec["pages"]):
+            raise ProtocolError(
+                f"rank 1: keep_pages {keep} outside 1..{len(rec['pages'])} for session {sid}")
+        for p in rec["pages"][keep:]:
+            if self.claimed.get(p) != sid:
+                raise ProtocolError(f"rank 1: page {p} claim mismatch while trimming session {sid}")
+            del self.claimed[p]
+        rec["pages"] = rec["pages"][:keep]
 
     def _running_in(self, sid: int):
         """Proto 6: the running request that owns session `sid`, or None."""
@@ -2647,8 +2674,11 @@ class Rank1Worker:
             # whole sessions freed at the settled end of their request (ephemeral warm-up
             # slots; the drops above already emptied their stashes)
             self._drop_sessions(msg.get("evict"))
+            if msg.get("keep_pages") is not None and job["sid"] in self.sess:
+                self._trim_session_pages(job["sid"], int(msg["keep_pages"]))
         trim = getattr(self.backend, "trim_memory", None)
-        if trim is not None and job["prompt_len"] > getattr(self.backend, "span", 0):
+        if trim is not None and (job["prompt_len"] > getattr(self.backend, "span", 0)
+                                 or (not self.jobs and self.requests_served % 32 == 0)):
             trim()
 
     def _step(self, msg: dict) -> None:
@@ -2762,8 +2792,11 @@ class Rank1Worker:
             # whole sessions freed at the settled end of their request (ephemeral warm-up
             # slots; the drops above already emptied their stashes)
             self._drop_sessions(msg.get("evict"))
+            if not msg.get("drop_all") and msg.get("keep_pages") is not None and self.sid in self.sess:
+                self._trim_session_pages(self.sid, int(msg["keep_pages"]))
         trim = getattr(self.backend, "trim_memory", None)    # rank 0 trims on long requests;
-        if trim is not None and self.prompt_len > getattr(self.backend, "span", 0):
+        if trim is not None and (self.prompt_len > getattr(self.backend, "span", 0)
+                                 or self.requests_served % 32 == 0):
             trim()                                           # rank 1 mirrors at end (local-only op)
         self.prompt_len = 0
         self.alloc = None
@@ -3853,7 +3886,9 @@ class TPEngine:
                     pl = len(committed) if ctx.session.last_prompt_len == 0 else None
                 else:
                     pl = ctx.prompt_len
-                self.mgr.finish(ctx.session, prompt_len=pl)
+                keep_pages = self.mgr.finish(ctx.session, prompt_len=pl)
+                if keep_pages is not None:
+                    frame["keep_pages"] = keep_pages
         if keys:
             frame["drop"] = keys
         if PREFIX_LOG:
@@ -4079,8 +4114,10 @@ class TPEngine:
                 self.backend.release_state(state)
             except Exception as exc:                                    # noqa: BLE001
                 self.log(f"tp: releasing request state failed: {type(exc).__name__}: {exc}")
-        if n_ids - start > getattr(self.backend, "span", 0) and hasattr(self.backend, "trim_memory"):
-            self.backend.trim_memory()          # a chunked prompt grew the reserved pool; return it
+        if hasattr(self.backend, "trim_memory") and (
+                n_ids - start > getattr(self.backend, "span", 0)
+                or (len(self._active) <= 1 and self.requests % 32 == 0)):
+            self.backend.trim_memory()          # return allocator + idle HostPool memory
         try:
             self.channel.send(end)
         except OSError as exc:                                          # noqa: BLE001  (the request is failing anyway)
@@ -4136,7 +4173,7 @@ class TPEngine:
                     except Exception:                                   # noqa: BLE001
                         pass
                 self.mgr.evict(sess, reason="reset")
-            for k in ("save", "rewind", "drop", "evict"):
+            for k in ("save", "rewind", "drop", "evict", "keep_pages"):
                 end.pop(k, None)
             end["reset"] = True
             return
@@ -4158,6 +4195,7 @@ class TPEngine:
             end.pop("rewind", None)
             end.pop("drop", None)
             end.pop("evict", None)      # drop_all below clears every session record too
+            end.pop("keep_pages", None)
             end["drop_all"] = True
             return
         px = self.prefix
@@ -4782,6 +4820,11 @@ class TPEngine:
             raise ValueError("speculative decoding is not enabled on this server (start both ranks with EXL3_TP_DSPARK=1)")
         if spec and float(temperature) > 0.0 and not SPEC_SAMPLED:
             spec = False
+        if spec and cache_cap and self.ctx <= cache_cap:
+            import tp_sessions
+            slack = tp_sessions.spill_slack(True, getattr(self.backend, "dspark_block", 5))
+            if len(ids) + slack < cache_cap:
+                max_tokens = max(1, min(max_tokens, cache_cap - len(ids) - slack))
         if spec and spec_k is not None:
             if not isinstance(spec_k, int) or isinstance(spec_k, bool) or spec_k < 1:
                 raise ValueError("spec_k must be a positive integer")

@@ -50,20 +50,20 @@ export MKL_NUM_THREADS=${MKL_NUM_THREADS:-8}
 export OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-8}
 export EXL3_TP_SPIN_RECV=${EXL3_TP_SPIN_RECV:-15}
 export EXL3_TP_ODL_AR3=${EXL3_TP_ODL_AR3:-1}
-# Conversation cache as on TP=2 (exl3ds4.sh): 4 slots share the one 512K pool, a returning
+# Conversation cache: 12 slots share the one 512K pool, a returning
 # conversation is matched by its prompt prefix, and when all slots are hot the least-recently-
 # used one spills to a per-rank NVMe image. The session count, the pool geometry and the disk
 # knobs must match on every rank (tp3_start.sh forwards overrides; the handshake refuses a
 # mismatch). EXL3_TP_SESSIONS=1 is the single-conversation engine.
-export EXL3_TP_SESSIONS=${EXL3_TP_SESSIONS:-4}
+export EXL3_TP_SESSIONS=${EXL3_TP_SESSIONS:-12}
 # Interleaved requests (proto 6): up to EXL3_TP_CONCURRENCY requests in flight at once, each in
 # its own session with its own live cache slot, taking turns one model step at a time (fair
-# share by GPU time). Default 4 (run on the rig 2026-11-10), or EXL3_TP_SESSIONS if that is
+# share by GPU time). Default 8 (updated 2026-12-06; SESSIONS=12), or EXL3_TP_SESSIONS if that is
 # smaller; 1 = one request at a time, the proto-5 engine (the rollback). Must match on every
 # rank (it sizes each rank's cache slots; the handshake refuses a mismatch; tp3_worker.sh has
 # the same default) and may not exceed EXL3_TP_SESSIONS. EXL3_TP_INTERLEAVE_CHUNK (rank 0,
 # default 512) = prefill rows per step while other requests run.
-export EXL3_TP_CONCURRENCY=${EXL3_TP_CONCURRENCY:-$(( EXL3_TP_SESSIONS < 4 ? EXL3_TP_SESSIONS : 4 ))}
+export EXL3_TP_CONCURRENCY=${EXL3_TP_CONCURRENCY:-$(( EXL3_TP_SESSIONS < 8 ? EXL3_TP_SESSIONS : 8 ))}
 # Image input: rank 0 loads the vision tower + aligner (~0.7 GiB) beside its shard and ships
 # the rows of the images a request reads past its restore point (workers never load it).
 export EXL3_TP_VISION=${EXL3_TP_VISION:-1}
@@ -129,10 +129,15 @@ fi
 export PYTHONPATH="$SRC_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
 cd "$SRC_DIR"
+export EXL3_DEFAULT_MAX_TOKENS=${EXL3_DEFAULT_MAX_TOKENS:-262144}
 MODEL_ID_ARGS=()
 if [ -n "${EXL3_TP_MODEL_ID:-}" ]; then
     MODEL_ID_ARGS=(--model-id "$EXL3_TP_MODEL_ID")
 fi
+MAX_TOK_ARGS=()
+if [ -n "${EXL3_DEFAULT_MAX_TOKENS:-}" ] && [ "${EXL3_DEFAULT_MAX_TOKENS}" != "0" ]; then
+    MAX_TOK_ARGS=(--default-max-tokens "$EXL3_DEFAULT_MAX_TOKENS")
+fi
 exec "$ROOT/.venv/bin/python" "$ROOT/tools/ds41/tp3_serve.py" \
     --host 0.0.0.0 --port "$HTTP_PORT" --control-port "$CONTROL_PORT" \
-    --control-host "$EXLLAMA_MASTER_ADDR" "${MODEL_ID_ARGS[@]}"
+    --control-host "$EXLLAMA_MASTER_ADDR" "${MODEL_ID_ARGS[@]}" "${MAX_TOK_ARGS[@]}"

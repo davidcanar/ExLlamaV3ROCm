@@ -95,7 +95,7 @@ All numbers below were measured end-to-end over HTTP (`:1234`, single stream) on
 
 ### Step 1 — Clone and build the software stack (on every box)
 
-Run on **all boxes** at the same path (`~/exl3ds4`). `setup.sh` is idempotent and installs the Python 3.12 venv, ROCm 10.1 / PyTorch wheels, patched ExLlamaV3 (`patches/exllamav3/0001..0028`), OdinLink userspace/RCCL plugin, `odl_ar2`/`odl_ar3`, and the native `gfx1151` C++/HIP extension:
+Run on **all boxes** at the same path (`~/exl3ds4`). `setup.sh` is idempotent and installs the Python 3.12 venv, ROCm 10.1 / PyTorch wheels, patched ExLlamaV3 (`patches/exllamav3/0001..0029`), OdinLink userspace/RCCL plugin, `odl_ar2`/`odl_ar3`, and the native `gfx1151` C++/HIP extension:
 
 ```bash
 git clone https://github.com/davidcanar/ExLlamaV3ROCm.git ~/exl3ds4
@@ -265,7 +265,7 @@ curl http://localhost:1234/v1/chat/completions \
 | `"chat_template_kwargs"` | DS4.1: `{"thinking": false}` (or `"reasoning_effort"`); Ergo-1.1T: `{"enable_thinking": false}` |
 
 - **Vision (DS4.1 TP=2 / TP=3):** Send standard OpenAI `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` parts; DSpark, prefix caching, and SSE streaming all compose with vision.
-- **Multi-session KV cache & NVMe spill:** Independent conversations share the KV pool (`EXL3_TP_SESSIONS=4` on DS4.1, `8` on Ergo-1.1T) and are matched automatically by prompt prefix. When more conversations arrive, the LRU session spills to per-rank NVMe images (with `POSIX_FADV_DONTNEED` page-cache release and `malloc_trim(0)`) and reloads transparently on its next turn instead of re-prefilling. On Ergo-1.1T, each of the 8 hot sessions owns an isolated GPU drafter KV ring (`8 × 20` pages = `300 MiB` at `4K` window) so multi-agent tool workflows avoid spill churn and keep speculative acceptance intact.
+- **Multi-session KV cache & NVMe spill:** Independent conversations share the KV pool (`EXL3_TP_SESSIONS=12` / `EXL3_TP_CONCURRENCY=8` / `EXL3_DEFAULT_MAX_TOKENS=262144` on DS4.1 with post-turn unused KV page trimming and bounded `512 MiB` `HostPool`; `8` / `1` on Ergo-1.1T) and are matched automatically by prompt prefix. When more conversations arrive, the LRU session spills to per-rank NVMe images (with `POSIX_FADV_DONTNEED` page-cache release and `malloc_trim(0)`) and reloads transparently on its next turn instead of re-prefilling. On Ergo-1.1T, each of the 8 hot sessions owns an isolated GPU drafter KV ring (`8 × 20` pages = `300 MiB` at `4K` window) so multi-agent tool workflows avoid spill churn and keep speculative acceptance intact.
 
 ---
 
@@ -294,7 +294,8 @@ curl http://localhost:1234/v1/chat/completions \
 | `EXL3_TP_DSPARK` | `1` | `1` | Enable TP-split DSpark speculative decoding (`0` disables) |
 | `EXL3_DSPARK_CONF` | `0.5` | `0.58` | Drafter confidence cutoff threshold |
 | `EXL3_DSPARK_WINDOW` | Full | `4096` | Runtime drafter attention sliding window cap |
-| `EXL3_TP_SESSIONS` / `CONCURRENCY` | `4` / `4` | `8` / `1` | Cached conversation slots / interleaved concurrent requests |
+| `EXL3_TP_SESSIONS` / `CONCURRENCY` | `12` / `8` | `8` / `1` | Cached conversation slots / interleaved concurrent requests |
+| `EXL3_DEFAULT_MAX_TOKENS` | `262144` | `262144` | Default reply token budget when omitted (unused KV pages trim at turn end) |
 | `EXL3_TP_DISK_CACHE` | `1` (`100 GiB`) | `1` (`100 GiB`) | Per-rank NVMe conversation spill tier |
 | `EXL3_TP_ODL_AR3` / `ODL_AR3_BIG` | `1` / `0` | `1` / `1` | 1-hop OdinLink mesh all-reduces (decode + big prefill path) |
 | `EXL3_TP_INPROC_WORKER` | `0` | `1` | Run TP worker in-process on each box (`+1.75 GiB` VRAM saved) |
@@ -305,7 +306,7 @@ Full knob reference: [tools/ds41/README.md](tools/ds41/README.md#knobs-and-defau
 
 ---
 
-## Key Engineering Highlights (`patches/exllamav3/0001..0028`)
+## Key Engineering Highlights (`patches/exllamav3/0001..0029`)
 
 - **Transport (`0008`, `0014`, `0025`, `0026`):** `odl_ar2` / `odl_ar3` 1-hop OdinLink mesh collectives (~28 µs vs. ~140 µs RCCL), multi-chunk `odl_ar3` up to `512 KiB` for `D=8192` decode/verify, and stream-ordered mesh reduce-scatter + all-gather for prefill (`EXL3_TP_ODL_AR3_BIG=1`).
 - **DeepSeek-V4.1 ROCm Decode (`0012`–`0020`):** Native mixed 3/4-bit MoE (`0020`), shared-expert TP split + hybrid fold (`0016`), serialized Engram prefetch + RAM-resident scale table (`0017`), TP-split DSpark drafter with 24-byte exact FP32 `odl_ar3` Markov argmax (`0018`), folded `D=5120` HyperConnection RMSNorm, and `BC_DSV4Attention` C++ AOT fastpath (`0019`).

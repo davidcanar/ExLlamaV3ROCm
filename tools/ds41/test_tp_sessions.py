@@ -1050,3 +1050,35 @@ def test_backend_params_block_table_mode_vs_legacy():
     q = be.model.forward_params[-1]
     assert "past_len" not in q and "batch_shape" not in q
     assert q["block_table"] is alloc.bt() and int(q["cache_seqlens"][0]) == 61
+
+
+
+def test_unused_max_tokens_pages_trimmed_at_end():
+    """Requests with a large max_tokens budget that finish early on stop/EOS release
+    their trailing unused reservation pages at `end` (mirrored on rank 1 via keep_pages)
+    while preserving committed prefix pages for follow-up turns."""
+    a = prompt(201, 32)
+    b = prompt(202, 32)
+    probe = SessionRanks(sessions=4, pool_pages=32)
+    try:
+        sample_reply, _ = probe.run(a, max_tokens=3)
+    finally:
+        probe.stop()
+
+    r = SessionRanks(sessions=4, pool_pages=32)
+    try:
+        # 240 tokens reserves ~18 pages out of 32; stopping early trims back to <=4 pages
+        r.run(a, max_tokens=240, stop=[sample_reply[:2]])
+        s1 = r.sid_of(1)
+        assert 1 <= len(s1.pages) <= 4, s1.pages
+        assert r.worker.sess[1]["pages"] == s1.pages
+        # Second conversation with huge max_tokens=240 now fits without evicting session 1
+        r.run(b, max_tokens=240, stop=[sample_reply[:1]] if sample_reply[:1] else [])
+        assert r.engine.mgr.counters["session_evictions"] == 0
+        # Follow-up turn on session 1 still hits its prefix checkpoint cleanly
+        a2 = a + prompt(203, 16)
+        _, st2 = r.run(a2, max_tokens=4)
+        assert st2["session"] == 1 and st2["cached_tokens"] == 31
+        r.check()
+    finally:
+        r.stop()
