@@ -1,48 +1,23 @@
 // odl_ar3.hip -- N-rank (full-mesh, N <= 4) SUM all-reduce over the OdinLink (odl_tb5) stream API
-// for the decode-sized collectives of the exllamav3 cross-host TP backend at world size >= 3
-// (model_tp_odl.py, EXL3_TP_ODL_AR3=1). The 2-rank odl_ar2.hip generalised to a mesh in ONE hop:
+// for the decode- and prefill-sized collectives of the exllamav3 cross-host TP backend at world
+// size >= 3 (model_tp_odl.py, EXL3_TP_ODL_AR3=1, EXL3_TP_ODL_AR3_BIG=1).
 //
+// Small (decode) path (stream ODL3_SID, default 243):
 //   stream:  [stage src -> pinned send slot + doorbell] -> [wait for every peer + canonical sum]
 //   CPU:     one progress thread per peer cable: doorbell -> stream_send of the send slot to that
 //            peer; nonblocking stream_recv of that peer's message into its pinned receive slot,
 //            published with a release store to the slot flag the GPU kernel spins on
 //
-// Every rank sends its WHOLE contribution to every peer over the direct cable to that peer (the
-// 3-box mesh is a triangle: one cable per peer), so an all-reduce is one network hop instead of
-// RCCL's 2(N-1) ring steps, and both directions of every cable carry traffic at the same time.
-// Each rank then sums all N contributions in canonical rank order (r = 0, 1, ..., N-1) with fp32
-// accumulation; every rank adds the same bits in the same order, so the reduced tensors are
-// bit-identical across ranks, which the replicated MoE routing relies on.
+// Big (prefill) path (stream ODL3_BIG_SID, default 244):
+//   stream:  [stage fp32->bf16] [door rs] [wait rs + sum own shard -> bown + dst] [door ag] [wait ag -> dst]
+//   CPU:     one sender and one receiver thread per peer cable. Every chunk message carries a
+//            self-describing header (op, phase, chunk, nchunks, payload_len); dropped frames
+//            (RX CRC / fragment gap) are recovered via instant gap NACKs and timeout NACKs without
+//            desynchronizing the stream.
 //
-// Fully stream-ordered: nothing here blocks the host, so the caller needs no device sync after an
-// all-reduce (consumers on the same stream are ordered behind the wait+sum kernel).
-//
-// Transport: OdinLink streams in latency mode (messages <= 64 KiB; the driver fragments them at
-// ~4 KiB inside the ioctl and submits without waiting for TX completion). Streams deliver complete
-// messages in order, so message k on a cable is round k. The same stream id (ODL3_SID, default
-// 243) is opened on both ends of every cable: stream ids are per device, and each stream has
-// exactly one sender (the peer at the other end of that cable).
-//
-// Peer discovery: odl3_open() opens the stream on every /dev/odl_tb5_N whose link is up;
-// odl3_handshake() (called after a barrier, so every rank has its streams open before anything
-// is sent -- the driver drops messages for streams that are not open) sends one ping carrying the
-// rank on every cable and reads the peer's ping back, which yields the cable -> peer-rank map at
-// run time. No per-boot device map is needed (device indices follow XDomain probe order and
-// change across reloads).
-//
-// Slot reuse (NSLOTS = 2, same argument as odl_ar2 extended to N ranks): a peer only sends round
-// R + 2 after its wait+sum(R + 1), which needs our round R + 1, which (stream order) is staged
-// after our wait+sum(R) finished reading receive slot R % 2 of every peer. Our stage(R + 2)
-// overwrites send slot R % 2 only after our wait+sum(R + 1), which needs every peer's R + 1,
-// which each peer sends only after receiving our R -- so every progress thread has posted R.
-// A progress thread may see the doorbell advance by two rounds at once; the per-slot byte counts
-// keep both sizes.
-//
-// dtype 3 (fp32 in / fp32 out over a bf16 wire): contributions are rounded to bf16 (own one too,
-// since the peers only ever see the bf16 version), summed in fp32 in rank order, and the result is
-// rounded to bf16 and widened back -- the same rounding contract as the RCCL path it replaces
-// (bf16 all-reduce of the bf16-cast tensor), with one rounding of the sum instead of one per ring
-// step.
+// Fail-fast abort: any fatal transport error or GPU wait timeout (ODL3_WAIT_MS, default 30000 ms)
+// latches a sticky system-scope `abort` flag in pinned shared memory so all remaining queued GPU
+// kernels and progress threads exit immediately instead of spinning at 100% GPU.
 //
 // Build: odl_ar3/build.sh (hipcc from the project venv, -lodl_tb5 from ~/.cache/odinlink).
 
@@ -67,21 +42,54 @@
 #define ODL3_MAX_BYTES (64u << 10)            /* latency path of the driver */
 #define ODL3_NSLOTS 3                         /* 3: a slot is never written while the GPU may read it */
 #define ODL3_HDR 64                           /* per-message header ahead of the payload */
-#define ODL3_SLOT (ODL3_MAX_BYTES + ODL3_HDR)  /* slot stride (send and receive) */
+#define ODL3_SLOT (ODL3_MAX_BYTES + ODL3_HDR) /* slot stride (send and receive) */
 #define ODL3_MSG_DATA 1u
 #define ODL3_MSG_NACK 2u
-#define ODL3_MSG_MAGIC 0x4f443344u          /* "OD3D" */
-#define ODL3_PING_MAGIC 0x4f444c34u          /* "ODL4" */
+#define ODL3_MSG_MAGIC 0x4f443344u            /* "OD3D" */
+#define ODL3_PING_MAGIC 0x4f444c34u           /* "ODL4" */
+
+/* Big-path chunked message protocol */
+#define ODL3_BIG_MSG (1u << 20)               /* 1 MiB max payload per chunk (fits 2 MiB rx_asm_max) */
+#define ODL3_BIG_HDR 64u                      /* cache-line aligned header before chunk payload */
+#define ODL3_BIG_BUF (ODL3_BIG_HDR + ODL3_BIG_MSG)
+#define ODL3_BIG_MAX_CHUNKS 64u               /* 64-bit chunk bitmap => up to 64 MiB per shard */
+#define ODL3_BIG_MAGIC 0x4f444c42u            /* "ODLB" */
+#define ODL3_BIG_DATA 1u
+#define ODL3_BIG_NACK 2u
 
 struct odl3_ping { uint32_t magic, rank, world, max_bytes, nslots, pad; };
 struct odl3_msg_hdr { uint32_t magic, type; uint64_t round; };   /* DATA: payload follows at ODL3_HDR */
+
+struct odl3_big_msg_hdr {
+    uint32_t magic;
+    uint32_t type;        /* ODL3_BIG_DATA or ODL3_BIG_NACK */
+    uint64_t op;          /* collective sequence number (1, 2, ...) */
+    uint64_t n;           /* total fp32 elements of op (DATA), or 0 (NACK) */
+    uint64_t mask;        /* NACK: bitmask of missing chunks (~0ull = all); DATA: 0 */
+    uint32_t phase;       /* 0 = reduce-scatter, 1 = all-gather */
+    uint32_t chunk;       /* DATA: chunk index 0..nchunks-1 */
+    uint32_t nchunks;     /* DATA: total chunks for this (op, phase) (1..64) */
+    uint32_t payload_len; /* DATA: payload bytes following ODL3_BIG_HDR */
+};
+
+static_assert(sizeof(struct odl3_msg_hdr) <= ODL3_HDR, "small header exceeds ODL3_HDR");
+static_assert(sizeof(struct odl3_big_msg_hdr) <= ODL3_BIG_HDR, "big header exceeds ODL3_BIG_HDR");
+
+struct odl3_big_nack_slot {
+    int pending;
+    int is_gap;
+    uint64_t op;
+    uint64_t mask;
+};
 
 struct odl3_shared {
     uint64_t doorbell;                         /* last staged round, GPU release-store */
     uint32_t slot_nbytes[ODL3_NSLOTS];         /* wire bytes of the round staged in each slot */
     int kernel_err;                            /* wait timeout latch (GPU writes) */
     int thread_err;                            /* progress-thread error latch */
-    uint64_t pad[4];
+    int abort;                                 /* sticky fatal abort latch (host or GPU writes) */
+    int pad0;
+    uint64_t pad[3];
     uint64_t recv_flag[ODL3_MAX_PEERS][ODL3_NSLOTS * 8];   /* [peer][slot * 8]: own cache line */
 };
 
@@ -90,7 +98,7 @@ struct odl3_peer {
     int dev;
     int rank;                                  /* peer rank on this cable (-1 = none found) */
     uint8_t sid;
-    char *recv_buf, *recv_buf_dev;             /* NSLOTS * MAX_BYTES, pinned */
+    char *recv_buf, *recv_buf_dev;             /* NSLOTS * SLOT, pinned */
     pthread_t tid;
     int started;
     /* big (prefill-sized) path: a second, BLOCKING handle on the same cable with its own stream */
@@ -98,6 +106,13 @@ struct odl3_peer {
     uint8_t bsid;
     char *brs, *brs_dev;                       /* reduce-scatter: our shard as this peer sent it */
     char *bag, *bag_dev;                       /* all-gather: this peer's reduced shard */
+    char *btx_buf;                             /* host TX chunk staging buffer (ODL3_BIG_BUF) */
+    char *brx_buf;                             /* host RX chunk staging buffer (ODL3_BIG_BUF) */
+    pthread_mutex_t bnack_mu;
+    int bnack_mu_init;
+    int bnack_flag;                            /* fast-path atomic hint: any tx_nack/rx_nack pending */
+    struct odl3_big_nack_slot tx_nack[2];      /* outbound NACKs to send to peer (phase 0/1) */
+    struct odl3_big_nack_slot rx_nack[2];      /* inbound NACKs from peer requesting resends (phase 0/1) */
     pthread_t stid, rtid;
     int bstarted;
 };
@@ -113,15 +128,37 @@ static int inited_, opened_;
 static uint64_t hot_ns_ = 50000000ull;          /* ODL3_HOT_US: hot-spin window after activity */
 static volatile int progress_exit_;
 static uint8_t sid_ = 243;
-static uint64_t nack_ns_ = 10000000ull;          /* ODL3_NACK_US: re-request a missing round after this */
-static uint64_t test_drop_;                       /* ODL3_TEST_DROP=N: skip the FIRST send of every Nth round (recovery test) */
-static uint64_t st_nacks_, st_resends_, st_dups_, st_aheads_;   /* recovery counters (all peers) */
+static uint64_t nack_ns_ = 10000000ull;         /* ODL3_NACK_US: small-path timeout NACK */
+static uint64_t big_nack_ns_ = 50000000ull;     /* ODL3_BIG_NACK_US: big-path idle timeout NACK (50 ms) */
+static uint64_t big_partial_ns_ = 20000000ull;  /* ODL3_BIG_PARTIAL_US: big-path partial-phase stall NACK (20 ms) */
+static uint64_t wait_ms_ = 30000ull;            /* ODL3_WAIT_MS: GPU wait wall-clock timeout (30 s) */
+static uint64_t wait_ticks_ = 3000000000ull;    /* wait_ms_ * wall_clock_khz */
+static uint64_t test_drop_;                     /* ODL3_TEST_DROP=N: skip first send of every Nth small round */
+static uint64_t big_test_drop_;                 /* ODL3_BIG_TEST_DROP=N: skip first send of every Nth big chunk */
+static uint64_t big_tx_seq_;                    /* monotonic counter for big_test_drop_ */
+static uint64_t st_nacks_, st_resends_, st_dups_, st_aheads_;           /* small-path recovery counters */
+static uint64_t st_big_nacks_, st_big_resends_, st_big_dups_, st_big_gaps_; /* big-path recovery counters */
+
+static inline void latch_fatal_error(void) {
+    if (shr_) {
+        __atomic_store_n(&shr_->thread_err, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&shr_->abort, 1, __ATOMIC_RELEASE);
+    }
+}
+
+static inline int is_aborted(void) {
+    return progress_exit_ || (shr_ && __atomic_load_n(&shr_->abort, __ATOMIC_ACQUIRE));
+}
 
 extern "C" {
 uint32_t odl3_max_bytes(void) { return ODL3_MAX_BYTES; }
 int odl3_last_error(void) {
-    int e = shr_ ? (shr_->kernel_err | shr_->thread_err) : 0;
-    if (shr_) { shr_->kernel_err = 0; shr_->thread_err = 0; }
+    if (!shr_) return 0;
+    int e = __atomic_load_n(&shr_->kernel_err, __ATOMIC_ACQUIRE) |
+            __atomic_load_n(&shr_->thread_err, __ATOMIC_ACQUIRE) |
+            __atomic_load_n(&shr_->abort, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&shr_->kernel_err, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&shr_->thread_err, 0, __ATOMIC_RELAXED);
     return e;
 }
 uint64_t odl3_seq(void) { return host_seq_; }
@@ -130,8 +167,17 @@ int odl3_dev_index(int i) { return (i >= 0 && i < ndevs_) ? devs_[i].dev : -1; }
 int odl3_num_devs(void) { return ndevs_; }
 /* recovery counters: NACKs sent, rounds resent, duplicates dropped, rounds received ahead of a gap */
 void odl3_stats(uint64_t *out4) {
-    out4[0] = __atomic_load_n(&st_nacks_, __ATOMIC_RELAXED); out4[1] = __atomic_load_n(&st_resends_, __ATOMIC_RELAXED);
-    out4[2] = __atomic_load_n(&st_dups_, __ATOMIC_RELAXED); out4[3] = __atomic_load_n(&st_aheads_, __ATOMIC_RELAXED);
+    out4[0] = __atomic_load_n(&st_nacks_, __ATOMIC_RELAXED);
+    out4[1] = __atomic_load_n(&st_resends_, __ATOMIC_RELAXED);
+    out4[2] = __atomic_load_n(&st_dups_, __ATOMIC_RELAXED);
+    out4[3] = __atomic_load_n(&st_aheads_, __ATOMIC_RELAXED);
+}
+/* big-path recovery counters: NACKs sent, chunks resent, duplicate chunks dropped, gaps detected */
+void odl3_big_stats(uint64_t *out4) {
+    out4[0] = __atomic_load_n(&st_big_nacks_, __ATOMIC_RELAXED);
+    out4[1] = __atomic_load_n(&st_big_resends_, __ATOMIC_RELAXED);
+    out4[2] = __atomic_load_n(&st_big_dups_, __ATOMIC_RELAXED);
+    out4[3] = __atomic_load_n(&st_big_gaps_, __ATOMIC_RELAXED);
 }
 }
 
@@ -141,7 +187,7 @@ static uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
 
-/* ---- progress: one thread per peer cable ----
+/* ---- small-path progress: one thread per peer cable ----
  *
  * Loss recovery. The raw DMA path can drop a frame (RX CRC error, or a frame lost with no error
  * flag); the driver then discards the whole message (fragment gap) and nothing retransmits it.
@@ -151,20 +197,23 @@ static uint64_t now_ns(void) {
  * The sender resends round k from its send slot, which is provably intact: slot k % 3 is only
  * rewritten by stage(k + 3), which needs every peer's round k + 2, which no peer can send before
  * receiving our round k. Duplicates (a resend racing a late original) are dropped by round number.
- * Receiving straight into slot (rcvd + 1) % 3 is always safe: with 3 slots the GPU can only be
- * reading rounds rcvd - 1 and rcvd. A round that arrives ahead of a gap (at most one: round
- * rcvd + 3 cannot be sent before our wait+sum(rcvd + 1)) is moved to its own slot and published
- * right after the missing one. NACK and DATA share the cable's stream; this thread is the only
- * sender on our side of it, as the driver's per-stream reassembly requires. */
+ */
 static int send_msg(struct odl3_peer *p, const void *buf, uint32_t len) {
     uint64_t t0 = now_ns();
     for (;;) {
+        if (is_aborted()) return -1;
         int ret = odl_tb5_stream_send(p->h, p->sid, sid_, buf, len);
         if (ret == 0) return 0;
-        /* -EINTR: a signal or ptrace stop (profiler, debugger) interrupted the ioctl; the receiver
-         * resets its reassembly at the next MSG_START, so resending the whole message is safe */
-        if (ret != -EAGAIN && ret != -EINTR) { fprintf(stderr, "odl_ar3: stream_send to rank %d failed: %d\n", p->rank, ret); return -1; }
-        if (now_ns() - t0 > 2000000000ull) { fprintf(stderr, "odl_ar3: stream_send to rank %d starved\n", p->rank); return -1; }
+        if (ret != -EAGAIN && ret != -EINTR) {
+            if (!progress_exit_)
+                fprintf(stderr, "odl_ar3: stream_send to rank %d failed: %d\n", p->rank, ret);
+            return -1;
+        }
+        if (now_ns() - t0 > 2000000000ull) {
+            if (!progress_exit_)
+                fprintf(stderr, "odl_ar3: stream_send to rank %d starved\n", p->rank);
+            return -1;
+        }
     }
 }
 
@@ -192,13 +241,15 @@ static void *progress_main(void *arg) {
     int pidx = ((struct thread_arg *)arg)->pidx;
     uint64_t posted = 0, rcvd = 0, ahead = 0, last_act = now_ns();
     uint64_t wait_since = 0, last_nack = 0;
-    while (!progress_exit_) {
+    while (!is_aborted()) {
         uint64_t s = __atomic_load_n(&shr_->doorbell, __ATOMIC_ACQUIRE);
         if (s > posted) {
+            int fail = 0;
             while (posted < s) {
                 posted++;
-                if (post_round(p, posted, 0)) { shr_->thread_err = 1; break; }
+                if (post_round(p, posted, 0)) { latch_fatal_error(); fail = 1; break; }
             }
+            if (fail) break;
             last_act = now_ns();
         }
         /* receive whatever comes next into the slot of the next expected round */
@@ -213,13 +264,12 @@ static void *progress_main(void *arg) {
             last_act = now_ns();
             if (src_id != sid_ || actual < sizeof h || h.magic != ODL3_MSG_MAGIC) {
                 fprintf(stderr, "odl_ar3: malformed message from rank %d (src %u, %u bytes)\n", p->rank, src_id, actual);
-                shr_->thread_err = 1;
+                latch_fatal_error();
+                break;
             } else if (h.type == ODL3_MSG_NACK) {
-                /* resend if staged and still in its slot; a round not staged yet goes out when it
-                 * is, and one older than the slot window the peer provably has already */
                 if (h.round >= 1 && h.round <= posted && h.round + ODL3_NSLOTS > posted) {
                     __atomic_add_fetch(&st_resends_, 1, __ATOMIC_RELAXED);
-                    if (post_round(p, h.round, 1)) shr_->thread_err = 1;
+                    if (post_round(p, h.round, 1)) { latch_fatal_error(); break; }
                 }
             } else if (h.round == rcvd + 1) {
                 __atomic_store_n(&shr_->recv_flag[pidx][slot * 8], rcvd + 1, __ATOMIC_RELEASE);
@@ -237,18 +287,21 @@ static void *progress_main(void *arg) {
                 memcpy(p->recv_buf + (uint64_t)as * ODL3_SLOT, dst, actual);
                 ahead = h.round;
                 __atomic_add_fetch(&st_aheads_, 1, __ATOMIC_RELAXED);
-                if (send_nack(p, rcvd + 1)) shr_->thread_err = 1;
+                if (send_nack(p, rcvd + 1)) { latch_fatal_error(); break; }
                 last_nack = now_ns();
             } else if (h.round <= rcvd || h.round == ahead) {
-                __atomic_add_fetch(&st_dups_, 1, __ATOMIC_RELAXED);    /* a resend racing a late original */
+                __atomic_add_fetch(&st_dups_, 1, __ATOMIC_RELAXED);
             } else {
                 fprintf(stderr, "odl_ar3: round %llu from rank %d while expecting %llu\n",
                         (unsigned long long)h.round, p->rank, (unsigned long long)(rcvd + 1));
-                shr_->thread_err = 1;
+                latch_fatal_error();
+                break;
             }
         } else if (ret != -EAGAIN && ret != -EINTR) {
-            fprintf(stderr, "odl_ar3: stream_recv from rank %d failed: %d\n", p->rank, ret);
-            shr_->thread_err = 1;
+            if (!progress_exit_)
+                fprintf(stderr, "odl_ar3: stream_recv from rank %d failed: %d\n", p->rank, ret);
+            latch_fatal_error();
+            break;
         }
         /* timeout NACK: our GPU needs round rcvd + 1 (we staged it) and it has not come */
         uint64_t now = now_ns();
@@ -256,7 +309,7 @@ static void *progress_main(void *arg) {
             if (!wait_since) wait_since = now;
             uint64_t since = last_nack > wait_since ? last_nack : wait_since;
             if (now - since > nack_ns_) {
-                if (send_nack(p, rcvd + 1)) shr_->thread_err = 1;
+                if (send_nack(p, rcvd + 1)) { latch_fatal_error(); break; }
                 last_nack = now;
             }
         } else {
@@ -274,6 +327,7 @@ struct odl3_srcs { const void *p[ODL3_MAX_RANKS]; };   /* per rank: receive slot
 template <int DT>
 __global__ void odl3_stage_kernel(char *__restrict__ slot_buf, const void *__restrict__ src, uint32_t n,
                                   struct odl3_shared *sh, uint32_t slot, uint64_t seq) {
+    if (__hip_atomic_load(&sh->abort, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) return;
     if (DT == 3) {
         __hip_bfloat16 *o = (__hip_bfloat16 *)slot_buf;
         const float *s = (const float *)src;
@@ -296,13 +350,39 @@ __global__ void odl3_stage_kernel(char *__restrict__ slot_buf, const void *__res
     }
 }
 
-__device__ __forceinline__ bool odl3_wait(uint64_t *flag, uint64_t seq, int *err) {
-    long iters = 0;
-    for (;;) {
-        uint64_t v = __hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-        if (v >= seq) return true;
-        if (++iters > (2L << 30)) { *err = 1; return false; }
+__device__ __forceinline__ bool odl3_wait(uint64_t *flag, uint64_t seq, int *err,
+                                          int *abort_flag, uint64_t timeout_ticks) {
+    if (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) >= seq)
+        return true;
+    if (__hip_atomic_load(abort_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) {
+        __hip_atomic_store(err, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        return false;
+    }
+    /* Fast path (~50 us): tight poll, zero wall_clock64 / abort traffic */
+    for (int i = 0; i < 1024; i++) {
         __builtin_amdgcn_s_sleep(2);
+        if (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) >= seq)
+            return true;
+    }
+    /* Slow path: check abort_flag + real wall-clock timeout with progressive backoff */
+    uint64_t t0 = wall_clock64();
+    uint64_t iters = 0;
+    for (;;) {
+        if (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) >= seq)
+            return true;
+        if (__hip_atomic_load(abort_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) {
+            __hip_atomic_store(err, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            return false;
+        }
+        if ((iters & 63ull) == 0 && (wall_clock64() - t0) >= timeout_ticks) {
+            __hip_atomic_store(err, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(abort_flag, 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            return false;
+        }
+        iters++;
+        if (iters < 4096) __builtin_amdgcn_s_sleep(2);
+        else if (iters < 32768) __builtin_amdgcn_s_sleep(16);
+        else __builtin_amdgcn_s_sleep(64);
     }
 }
 
@@ -322,12 +402,17 @@ template <int DT> __device__ __forceinline__ float odl3_own(const void *src, uin
  * in canonical rank order into dst (in place allowed: each element is read before it is written) */
 template <int DT>
 __global__ void odl3_wait_sum_kernel(void *dst, const void *src, struct odl3_srcs rs, int world,
-                                     uint32_t n, uint64_t *flags, int npeers, uint64_t seq, int *err) {
+                                     uint32_t n, uint64_t *flags, int npeers, uint64_t seq,
+                                     int *err, int *abort_flag, uint64_t timeout_ticks) {
+    __shared__ int s_abort;
     if (threadIdx.x == 0) {
+        int ok = 1;
         for (int p = 0; p < npeers; p++)
-            if (!odl3_wait(flags + p * (ODL3_NSLOTS * 8), seq, err)) break;
+            if (!odl3_wait(flags + p * (ODL3_NSLOTS * 8), seq, err, abort_flag, timeout_ticks)) { ok = 0; break; }
+        s_abort = !ok;
     }
     __syncthreads();
+    if (s_abort) return;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
         float acc = 0.0f;
         for (int r = 0; r < world; r++)
@@ -342,31 +427,24 @@ __global__ void odl3_wait_sum_kernel(void *dst, const void *src, struct odl3_src
 /* ======================================================================================
  * Big (prefill-sized) path: mesh reduce-scatter + all-gather, fp32 in/out over a bf16 wire
  *
- * The tensor is cut into `world` contiguous shards; rank r owns shard r. Reduce-scatter: every
- * rank sends shard p of its bf16-staged tensor to rank p over the cable to p and sums the
- * world contributions of its own shard in canonical rank order. All-gather: every rank sends
- * its reduced shard to every peer. Per cable and direction that is 2/world of the tensor,
- * against 2(world-1)/world for RCCL's ring on one direction of each cable, and both directions
- * of all cables carry traffic at once. Stream-ordered like the small path:
- *   [stage fp32->bf16] [door rs] [wait rs + sum own shard -> bag + dst] [door ag] [wait ag -> dst]
- * One sender and one receiver thread per peer (blocking handle, stream ODL3_BIG_SID, default
- * 244); the receiver learns each op's size from a header message.
- *
- * Buffer reuse (single-buffered except the reduced shard, double-buffered by op parity): our
- * stage(k+1) follows our final(k), which needs every peer's all-gather(k), which each peer
- * sends after its reduce(k), which needs our reduce-scatter(k) -- so our senders are done
- * with the staged tensor. A peer's reduce-scatter(k+1) into brs follows its final(k), which
- * needs our all-gather(k), sent after our reduce(k) finished reading brs. A peer's
- * all-gather(k+1) into bag follows its reduce(k+1), which needs our reduce-scatter(k+1),
- * sent after our stage(k+1), which follows our final(k) (the last reader of bag). Our reduced
- * shard of op k+2 overwrites bown[k & 1] after our final(k+1), which needs the peers'
- * all-gather(k+1), which each peer sends only after its final(k) -- after receiving our
- * all-gather(k) completely.
+ * Self-healing chunked transport on stream ODL3_BIG_SID (default 244):
+ *   - Every DATA message is ODL3_BIG_HDR + <= 1 MiB payload, carrying (op, phase, chunk,
+ *     nchunks, n, payload_len). Every NACK message carries (op, phase, missing_mask).
+ *   - big_send_main is the SOLE sender on stream 244 (no concurrent TX on one stream).
+ *     big_recv_main posts outbound NACKs (tx_nack) and inbound resend requests (rx_nack)
+ *     into tiny mutex-guarded mailboxes (20 ns critical section, never held across I/O).
+ *   - Both bsend_[2] and bown_[2] are double-buffered by op parity (op & 1).
+ *     * Phase-0 NACK for op k is honored iff k == rs_sent: bsend_[k & 1] cannot be
+ *       overwritten until stage(k + 2), which requires final(k + 1) -> peer's ag(k + 1)
+ *       -> peer receiving our rs(k + 1), impossible while rs_sent == k.
+ *     * Phase-1 NACK for op k is honored iff k == ag_sent: bown_[k & 1] cannot be
+ *       overwritten until reduce(k + 2), which requires peer's rs(k + 2) -> peer's
+ *       final(k + 1) -> peer receiving our ag(k + 1), impossible while ag_sent == k.
+ *   - Receive buffers (p->brs, p->bag) allow phase 0 of op k+1 to land in p->brs while
+ *     a lost chunk of phase 1 of op k is still being recovered in p->bag (and vice versa
+ *     for ag(k) landing in p->bag while rs(k) recovers in p->brs): in both cases the peer
+ *     could only transmit the later phase after we completed reading the earlier buffer.
  * ====================================================================================== */
-#define ODL3_BIG_MSG (1u << 20)
-#define ODL3_BIG_MAGIC 0x4f444c42u                /* "ODLB" */
-struct odl3_big_hdr { uint32_t magic, phase; uint64_t op, n; };
-
 struct odl3_big_shared {
     uint64_t door_rs;                          /* last op whose bf16 tensor is staged */
     uint64_t door_ag;                          /* last op whose reduced own shard is in bown */
@@ -379,8 +457,8 @@ struct odl3_big_shared {
 static int big_req_, big_on_;
 static uint64_t big_max_n_ = 2048ull * 5120ull;   /* ODL3_BIG_MAX_ELEMS */
 static uint64_t big_shard_max_;
-static char *bsend_, *bsend_dev_;              /* the staged bf16 tensor */
-static char *bown_[2], *bown_dev_[2];          /* our reduced shard, by op parity */
+static char *bsend_[2], *bsend_dev_[2];           /* staged bf16 tensor, double-buffered by op parity */
+static char *bown_[2], *bown_dev_[2];             /* our reduced shard, by op parity */
 static struct odl3_big_shared *bsh_, *bsh_dev_;
 static uint64_t big_seq_;
 static uint8_t big_sid_ = 244;
@@ -394,28 +472,163 @@ __host__ __device__ static inline void odl3_shard(uint64_t n, int world, int r, 
     *off = o; *len = e - o;
 }
 
-static int big_send(struct odl3_peer *p, const void *buf, uint64_t len) {
-    const char *c = (const char *)buf;
-    while (len) {
-        uint32_t m = len > ODL3_BIG_MSG ? ODL3_BIG_MSG : (uint32_t)len;
-        int ret = odl_tb5_stream_send(p->bh, p->bsid, big_sid_, c, m);
-        if (ret == -EINTR || ret == -EAGAIN) continue;      /* receiver resets at the next MSG_START */
-        if (ret < 0) { fprintf(stderr, "odl_ar3: big send to rank %d failed: %d\n", p->rank, ret); return -1; }
-        c += m; len -= m;
-    }
-    return 0;
+static inline uint64_t big_full_mask(uint32_t nchunks) {
+    return (nchunks >= 64u) ? ~0ull : ((1ull << nchunks) - 1ull);
 }
 
-static int big_recv(struct odl3_peer *p, void *buf, uint64_t len) {
-    char *c = (char *)buf;
-    while (len) {
-        uint8_t src = 0; uint32_t got = 0;
-        uint32_t want = len > ODL3_BIG_MSG ? ODL3_BIG_MSG : (uint32_t)len;
-        int ret = odl_tb5_stream_recv(p->bh, p->bsid, c, want, &src, &got);
-        if (ret == -EINTR || ret == -EAGAIN) continue;      /* nothing dequeued */
-        if (ret < 0) return ret;
-        if (got == 0 || got > want) { fprintf(stderr, "odl_ar3: big recv from rank %d: bad length %u\n", p->rank, got); return -1; }
-        c += got; len -= got;
+static inline uint32_t big_num_chunks(uint64_t total_bytes) {
+    return total_bytes ? (uint32_t)((total_bytes + ODL3_BIG_MSG - 1ull) / ODL3_BIG_MSG) : 1u;
+}
+
+static void big_post_nack(struct odl3_peer *p, struct odl3_big_nack_slot *slots,
+                          uint64_t op, uint32_t phase, uint64_t mask, int is_gap) {
+    pthread_mutex_lock(&p->bnack_mu);
+    struct odl3_big_nack_slot *s = &slots[phase & 1u];
+    if (s->pending && s->op == op) {
+        s->mask |= mask;
+        s->is_gap |= is_gap;
+    } else if (!s->pending || op >= s->op) {
+        s->pending = 1;
+        s->is_gap = is_gap;
+        s->op = op;
+        s->mask = mask;
+    }
+    __atomic_store_n(&p->bnack_flag, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&p->bnack_mu);
+}
+
+static int big_send_raw(struct odl3_peer *p, uint8_t bsid, const void *buf, uint32_t len) {
+    uint64_t t0 = now_ns();
+    for (;;) {
+        if (is_aborted()) return -1;
+        int ret = odl_tb5_stream_send(p->bh, bsid, big_sid_, buf, len);
+        if (ret == 0) return 0;
+        if (ret != -EINTR && ret != -EAGAIN) {
+            if (!progress_exit_)
+                fprintf(stderr, "odl_ar3: big send to rank %d failed: %d\n", p->rank, ret);
+            latch_fatal_error();
+            return -1;
+        }
+        if (now_ns() - t0 > 5000000000ull) {
+            if (!progress_exit_)
+                fprintf(stderr, "odl_ar3: big send to rank %d starved\n", p->rank);
+            latch_fatal_error();
+            return -1;
+        }
+        usleep(50);
+    }
+}
+
+static int big_send_chunk(struct odl3_peer *p, uint8_t bsid, uint64_t op, uint32_t phase, uint64_t n,
+                          uint32_t chunk, uint32_t nchunks, const char *base_buf,
+                          uint64_t total_bytes, int is_resend) {
+    uint64_t chunk_off = (uint64_t)chunk * ODL3_BIG_MSG;
+    uint32_t plen = 0;
+    if (total_bytes > chunk_off) {
+        uint64_t rem = total_bytes - chunk_off;
+        plen = rem > ODL3_BIG_MSG ? ODL3_BIG_MSG : (uint32_t)rem;
+    }
+    if (!is_resend && big_test_drop_) {
+        uint64_t seq = __atomic_add_fetch(&big_tx_seq_, 1, __ATOMIC_RELAXED);
+        if (seq % big_test_drop_ == 0) return 0;   /* simulated drop for recovery testing */
+    }
+    struct odl3_big_msg_hdr h;
+    memset(&h, 0, sizeof h);
+    h.magic = ODL3_BIG_MAGIC;
+    h.type = ODL3_BIG_DATA;
+    h.op = op;
+    h.n = n;
+    h.mask = 0;
+    h.phase = phase;
+    h.chunk = chunk;
+    h.nchunks = nchunks;
+    h.payload_len = plen;
+    memcpy(p->btx_buf, &h, sizeof h);
+    if (plen) memcpy(p->btx_buf + ODL3_BIG_HDR, base_buf + chunk_off, plen);
+    return big_send_raw(p, bsid, p->btx_buf, ODL3_BIG_HDR + plen);
+}
+
+static int big_send_nack(struct odl3_peer *p, uint8_t bsid, uint64_t op, uint32_t phase, uint64_t mask, int is_gap) {
+    struct odl3_big_msg_hdr h;
+    memset(&h, 0, sizeof h);
+    h.magic = ODL3_BIG_MAGIC;
+    h.type = ODL3_BIG_NACK;
+    h.op = op;
+    h.n = 0;
+    h.mask = mask;
+    h.phase = phase;
+    h.chunk = is_gap ? 1u : 0u;
+    h.nchunks = 0;
+    h.payload_len = 0;
+    uint64_t k = __atomic_add_fetch(&st_big_nacks_, 1, __ATOMIC_RELAXED);
+    if (!big_test_drop_ && (k <= 5 || (k % 100) == 0)) {
+        fprintf(stderr, "odl_ar3: rank%d big NACK -> rank %d (op %llu phase %u mask 0x%llx; total %llu)\n",
+                my_rank_, p->rank, (unsigned long long)op, phase,
+                (unsigned long long)mask, (unsigned long long)k);
+    }
+    return big_send_raw(p, bsid, &h, sizeof h);
+}
+
+static int service_big_nacks(struct odl3_peer *p, uint8_t bsid,
+                             uint64_t rs_sent, uint64_t rs_n, uint32_t rs_chunks_sent, uint64_t rs_start_ns,
+                             uint64_t ag_sent, uint64_t ag_n, uint32_t ag_chunks_sent, uint64_t ag_start_ns) {
+    struct odl3_big_nack_slot tx[2], rx[2];
+    pthread_mutex_lock(&p->bnack_mu);
+    __atomic_store_n(&p->bnack_flag, 0, __ATOMIC_RELEASE);
+    for (int ph = 0; ph < 2; ph++) {
+        tx[ph] = p->tx_nack[ph];
+        rx[ph] = p->rx_nack[ph];
+        p->tx_nack[ph].pending = 0;
+        p->rx_nack[ph].pending = 0;
+    }
+    pthread_mutex_unlock(&p->bnack_mu);
+
+    for (int ph = 0; ph < 2; ph++) {
+        if (tx[ph].pending && tx[ph].mask) {
+            if (big_send_nack(p, bsid, tx[ph].op, (uint32_t)ph, tx[ph].mask, tx[ph].is_gap) < 0)
+                return -1;
+        }
+    }
+
+    uint64_t fresh_guard = big_nack_ns_ / 2;
+    if (fresh_guard > 10000000ull) fresh_guard = 10000000ull;
+
+    /* Inbound NACK for phase 0 (reduce-scatter): bsend_[op & 1] is provably intact iff op == rs_sent */
+    if (rx[0].pending && rx[0].op == rs_sent && rs_chunks_sent > 0) {
+        if (!(rx[0].mask == ~0ull && !rx[0].is_gap && (now_ns() - rs_start_ns) < fresh_guard)) {
+            uint64_t off, len;
+            odl3_shard(rs_n, world_, p->rank, &off, &len);
+            uint64_t total_bytes = len * 2;
+            uint32_t nchunks = big_num_chunks(total_bytes);
+            uint32_t lim = rs_chunks_sent < nchunks ? rs_chunks_sent : nchunks;
+            for (uint32_t c = 0; c < lim; c++) {
+                if (rx[0].mask & (1ull << c)) {
+                    __atomic_add_fetch(&st_big_resends_, 1, __ATOMIC_RELAXED);
+                    if (big_send_chunk(p, bsid, rs_sent, 0, rs_n, c, nchunks,
+                                       bsend_[rs_sent & 1] + off * 2, total_bytes, 1) < 0)
+                        return -1;
+                }
+            }
+        }
+    }
+
+    /* Inbound NACK for phase 1 (all-gather): bown_[op & 1] is provably intact iff op == ag_sent */
+    if (rx[1].pending && rx[1].op == ag_sent && ag_chunks_sent > 0) {
+        if (!(rx[1].mask == ~0ull && !rx[1].is_gap && (now_ns() - ag_start_ns) < fresh_guard)) {
+            uint64_t moff, mlen;
+            odl3_shard(ag_n, world_, my_rank_, &moff, &mlen);
+            uint64_t total_bytes = mlen * 2;
+            uint32_t nchunks = big_num_chunks(total_bytes);
+            uint32_t lim = ag_chunks_sent < nchunks ? ag_chunks_sent : nchunks;
+            for (uint32_t c = 0; c < lim; c++) {
+                if (rx[1].mask & (1ull << c)) {
+                    __atomic_add_fetch(&st_big_resends_, 1, __ATOMIC_RELAXED);
+                    if (big_send_chunk(p, bsid, ag_sent, 1, ag_n, c, nchunks,
+                                       bown_[ag_sent & 1], total_bytes, 1) < 0)
+                        return -1;
+                }
+            }
+        }
     }
     return 0;
 }
@@ -425,59 +638,344 @@ static struct big_arg bargs_[ODL3_MAX_PEERS];
 
 static void *big_send_main(void *arg) {
     struct odl3_peer *p = ((struct big_arg *)arg)->p;
-    uint64_t done = 0;
-    while (!progress_exit_) {
-        if (__atomic_load_n(&bsh_->door_rs, __ATOMIC_ACQUIRE) <= done) { usleep(20); continue; }
-        uint64_t op = done + 1;
-        uint64_t n = __atomic_load_n(&bsh_->n[op & 1], __ATOMIC_ACQUIRE);
-        uint64_t off, len, moff, mlen;
-        odl3_shard(n, world_, p->rank, &off, &len);
-        odl3_shard(n, world_, my_rank_, &moff, &mlen);
-        struct odl3_big_hdr h = { ODL3_BIG_MAGIC, 0, op, n };
-        if (big_send(p, &h, sizeof h) || (len && big_send(p, bsend_ + off * 2, len * 2))) { shr_->thread_err = 1; break; }
-        while (!progress_exit_ && __atomic_load_n(&bsh_->door_ag, __ATOMIC_ACQUIRE) < op) usleep(10);
-        if (progress_exit_) break;
-        h.phase = 1;
-        if (big_send(p, &h, sizeof h) || (mlen && big_send(p, bown_[op & 1], mlen * 2))) { shr_->thread_err = 1; break; }
-        done = op;
+    uint8_t bsid = p->bsid;
+    uint64_t rs_sent = 0, rs_n = 0, rs_start_ns = 0;
+    uint32_t rs_chunks_sent = 0;
+    uint64_t ag_sent = 0, ag_n = 0, ag_start_ns = 0;
+    uint32_t ag_chunks_sent = 0;
+    uint64_t last_act = now_ns();
+
+    while (!is_aborted()) {
+        if (__atomic_load_n(&p->bnack_flag, __ATOMIC_ACQUIRE)) {
+            if (service_big_nacks(p, bsid, rs_sent, rs_n, rs_chunks_sent, rs_start_ns,
+                                  ag_sent, ag_n, ag_chunks_sent, ag_start_ns) < 0)
+                break;
+            last_act = now_ns();
+        }
+
+        /* Priority: finish ag(rs_sent) before starting rs(rs_sent + 1) so rs_sent - ag_sent <= 1 */
+        if (ag_sent < rs_sent) {
+            if (__atomic_load_n(&bsh_->door_ag, __ATOMIC_ACQUIRE) >= rs_sent) {
+                uint64_t op = rs_sent;
+                uint64_t n = rs_n;
+                uint64_t moff, mlen;
+                odl3_shard(n, world_, my_rank_, &moff, &mlen);
+                uint64_t total_bytes = mlen * 2;
+                uint32_t nchunks = big_num_chunks(total_bytes);
+                ag_sent = op;
+                ag_n = n;
+                ag_chunks_sent = 0;
+                ag_start_ns = now_ns();
+                int fail = 0;
+                for (uint32_t c = 0; c < nchunks; c++) {
+                    if (big_send_chunk(p, bsid, op, 1, n, c, nchunks, bown_[op & 1], total_bytes, 0) < 0) {
+                        fail = 1; break;
+                    }
+                    ag_chunks_sent = c + 1;
+                    if (__atomic_load_n(&p->bnack_flag, __ATOMIC_ACQUIRE)) {
+                        if (service_big_nacks(p, bsid, rs_sent, rs_n, rs_chunks_sent, rs_start_ns,
+                                              ag_sent, ag_n, ag_chunks_sent, ag_start_ns) < 0) {
+                            fail = 1; break;
+                        }
+                    }
+                }
+                if (fail) break;
+                last_act = now_ns();
+                continue;
+            }
+            usleep(10);
+            continue;
+        }
+
+        /* ag_sent == rs_sent: check if GPU staged the next collective */
+        if (__atomic_load_n(&bsh_->door_rs, __ATOMIC_ACQUIRE) > rs_sent) {
+            uint64_t op = rs_sent + 1;
+            uint64_t n = __atomic_load_n(&bsh_->n[op & 1], __ATOMIC_ACQUIRE);
+            uint64_t off, len;
+            odl3_shard(n, world_, p->rank, &off, &len);
+            uint64_t total_bytes = len * 2;
+            uint32_t nchunks = big_num_chunks(total_bytes);
+            rs_sent = op;
+            rs_n = n;
+            rs_chunks_sent = 0;
+            rs_start_ns = now_ns();
+            int fail = 0;
+            for (uint32_t c = 0; c < nchunks; c++) {
+                if (big_send_chunk(p, bsid, op, 0, n, c, nchunks, bsend_[op & 1] + off * 2, total_bytes, 0) < 0) {
+                    fail = 1; break;
+                }
+                rs_chunks_sent = c + 1;
+                if (__atomic_load_n(&p->bnack_flag, __ATOMIC_ACQUIRE)) {
+                    if (service_big_nacks(p, bsid, rs_sent, rs_n, rs_chunks_sent, rs_start_ns,
+                                          ag_sent, ag_n, ag_chunks_sent, ag_start_ns) < 0) {
+                        fail = 1; break;
+                    }
+                }
+            }
+            if (fail) break;
+            last_act = now_ns();
+            continue;
+        }
+
+        usleep((now_ns() - last_act > hot_ns_) ? 200 : 10);
     }
     return NULL;
 }
+
+struct big_rx_phase {
+    uint64_t n;
+    uint64_t got_mask;
+    uint64_t nacked_mask;
+    uint32_t nchunks;
+};
 
 static void *big_recv_main(void *arg) {
     struct odl3_peer *p = ((struct big_arg *)arg)->p;
     int pidx = ((struct big_arg *)arg)->pidx;
-    uint64_t expect = 1;
-    while (!progress_exit_) {
-        for (uint32_t phase = 0; phase < 2; phase++) {
-            struct odl3_big_hdr h;
-            int ret = big_recv(p, &h, sizeof h);
-            if (ret < 0) { if (!progress_exit_) { fprintf(stderr, "odl_ar3: big recv from rank %d failed: %d\n", p->rank, ret); shr_->thread_err = 1; } return NULL; }
-            if (h.magic != ODL3_BIG_MAGIC || h.phase != phase || h.op != expect || h.n > big_max_n_) {
-                fprintf(stderr, "odl_ar3: big header from rank %d out of sequence (op %llu/%llu phase %u)\n",
-                        p->rank, (unsigned long long)h.op, (unsigned long long)expect, h.phase);
-                shr_->thread_err = 1; return NULL;
+    uint8_t bsid = p->bsid;
+    uint64_t rx_rs_op = 1, rx_ag_op = 1;
+    struct big_rx_phase rs, ag;
+    memset(&rs, 0, sizeof rs);
+    memset(&ag, 0, sizeof ag);
+    uint64_t rs_wait_since = 0, rs_last_rx = 0, rs_last_nack = 0;
+    uint64_t ag_wait_since = 0, ag_last_rx = 0, ag_last_nack = 0;
+
+    while (!is_aborted()) {
+        uint64_t drs = __atomic_load_n(&bsh_->door_rs, __ATOMIC_ACQUIRE);
+        uint64_t dag = __atomic_load_n(&bsh_->door_ag, __ATOMIC_ACQUIRE);
+        int active = (rs.got_mask != 0) || (ag.got_mask != 0) || (drs >= rx_rs_op) || (dag >= rx_ag_op);
+        int wret = odl_tb5_stream_wait_rx(p->bh, bsid, active ? 5u : 10u);
+
+        if (wret == 0) {
+            uint8_t src = 0;
+            uint32_t got = 0;
+            int rret = odl_tb5_stream_recv(p->bh, bsid, p->brx_buf, ODL3_BIG_BUF, &src, &got);
+            if (rret == -EINTR || rret == -EAGAIN) continue;
+            if (rret == -ESHUTDOWN && progress_exit_) break;
+            if (rret < 0) {
+                if (!progress_exit_)
+                    fprintf(stderr, "odl_ar3: big recv from rank %d failed: %d\n", p->rank, rret);
+                latch_fatal_error();
+                break;
             }
-            uint64_t off, len;
-            odl3_shard(h.n, world_, phase == 0 ? my_rank_ : p->rank, &off, &len);
-            if (len && big_recv(p, phase == 0 ? p->brs : p->bag, len * 2) < 0) {
-                if (!progress_exit_) { fprintf(stderr, "odl_ar3: big payload from rank %d failed\n", p->rank); shr_->thread_err = 1; }
-                return NULL;
+            if (src != big_sid_ || got < sizeof(struct odl3_big_msg_hdr)) {
+                fprintf(stderr, "odl_ar3: malformed big msg from rank %d (src %u, %u bytes)\n",
+                        p->rank, src, got);
+                latch_fatal_error();
+                break;
             }
-            __atomic_store_n(phase == 0 ? &bsh_->rs_flag[pidx * 8] : &bsh_->ag_flag[pidx * 8], expect, __ATOMIC_RELEASE);
+            struct odl3_big_msg_hdr h;
+            memcpy(&h, p->brx_buf, sizeof h);
+            if (h.magic != ODL3_BIG_MAGIC || h.phase > 1u || h.op == 0) {
+                fprintf(stderr, "odl_ar3: corrupt big header from rank %d (magic 0x%x op %llu phase %u)\n",
+                        p->rank, h.magic, (unsigned long long)h.op, h.phase);
+                latch_fatal_error();
+                break;
+            }
+            uint64_t now = now_ns();
+            if (h.type == ODL3_BIG_NACK) {
+                if (h.mask) big_post_nack(p, p->rx_nack, h.op, h.phase, h.mask, h.chunk != 0);
+            } else if (h.type == ODL3_BIG_DATA) {
+                if (h.n == 0 || h.n > big_max_n_ || h.nchunks == 0 || h.nchunks > ODL3_BIG_MAX_CHUNKS ||
+                    h.chunk >= h.nchunks || got != ODL3_BIG_HDR + h.payload_len) {
+                    fprintf(stderr, "odl_ar3: bad big data hdr from rank %d (op %llu ph %u n %llu c %u/%u plen %u got %u)\n",
+                            p->rank, (unsigned long long)h.op, h.phase, (unsigned long long)h.n,
+                            h.chunk, h.nchunks, h.payload_len, got);
+                    latch_fatal_error();
+                    break;
+                }
+                uint64_t off, len;
+                odl3_shard(h.n, world_, h.phase == 0 ? my_rank_ : p->rank, &off, &len);
+                uint64_t total_bytes = len * 2;
+                uint32_t exp_nchunks = big_num_chunks(total_bytes);
+                uint64_t chunk_off = (uint64_t)h.chunk * ODL3_BIG_MSG;
+                uint32_t exp_plen = 0;
+                if (total_bytes > chunk_off) {
+                    uint64_t rem = total_bytes - chunk_off;
+                    exp_plen = rem > ODL3_BIG_MSG ? ODL3_BIG_MSG : (uint32_t)rem;
+                }
+                if (h.nchunks != exp_nchunks || h.payload_len != exp_plen) {
+                    fprintf(stderr, "odl_ar3: big chunk geometry mismatch from rank %d (op %llu ph %u c %u/%u vs %u, plen %u vs %u)\n",
+                            p->rank, (unsigned long long)h.op, h.phase, h.chunk, h.nchunks, exp_nchunks, h.payload_len, exp_plen);
+                    latch_fatal_error();
+                    break;
+                }
+
+                if (h.phase == 0) {
+                    /* Cross-op gap detection: peer sent rs(op) so peer already finished sending ag(op - 1) */
+                    if (h.op == rx_ag_op + 1) {
+                        uint64_t miss = ag.nchunks ? (big_full_mask(ag.nchunks) & ~ag.got_mask) : ~0ull;
+                        uint64_t todo = miss & ~ag.nacked_mask;
+                        if (todo) {
+                            __atomic_add_fetch(&st_big_gaps_, 1, __ATOMIC_RELAXED);
+                            big_post_nack(p, p->tx_nack, rx_ag_op, 1, todo, 1);
+                            ag.nacked_mask |= todo;
+                            ag_last_nack = now;
+                        }
+                    }
+                    if (h.op < rx_rs_op) {
+                        __atomic_add_fetch(&st_big_dups_, 1, __ATOMIC_RELAXED);
+                    } else if (h.op > rx_rs_op) {
+                        fprintf(stderr, "odl_ar3: big rs op %llu from rank %d while expecting %llu\n",
+                                (unsigned long long)h.op, p->rank, (unsigned long long)rx_rs_op);
+                        latch_fatal_error();
+                        break;
+                    } else {
+                        if (rs.nchunks == 0) {
+                            rs.n = h.n;
+                            rs.nchunks = h.nchunks;
+                        } else if (h.n != rs.n || h.nchunks != rs.nchunks) {
+                            fprintf(stderr, "odl_ar3: big rs size mismatch from rank %d (op %llu)\n",
+                                    p->rank, (unsigned long long)h.op);
+                            latch_fatal_error();
+                            break;
+                        }
+                        uint64_t bit = 1ull << h.chunk;
+                        if (rs.got_mask & bit) {
+                            __atomic_add_fetch(&st_big_dups_, 1, __ATOMIC_RELAXED);
+                        } else {
+                            if (h.payload_len)
+                                memcpy(p->brs + chunk_off, p->brx_buf + ODL3_BIG_HDR, h.payload_len);
+                            rs.got_mask |= bit;
+                            rs_last_rx = now;
+                            if (rs.got_mask == big_full_mask(rs.nchunks)) {
+                                __atomic_store_n(&bsh_->rs_flag[pidx * 8], rx_rs_op, __ATOMIC_RELEASE);
+                                rx_rs_op++;
+                                memset(&rs, 0, sizeof rs);
+                                rs_wait_since = rs_last_rx = rs_last_nack = 0;
+                            } else {
+                                uint64_t gap = ((1ull << h.chunk) - 1ull) & ~rs.got_mask;
+                                uint64_t todo = gap & ~rs.nacked_mask;
+                                if (todo) {
+                                    __atomic_add_fetch(&st_big_gaps_, 1, __ATOMIC_RELAXED);
+                                    big_post_nack(p, p->tx_nack, rx_rs_op, 0, todo, 1);
+                                    rs.nacked_mask |= todo;
+                                    rs_last_nack = now;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    /* Cross-phase gap detection: peer sent ag(op) so peer already finished sending rs(op) */
+                    if (h.op == rx_rs_op) {
+                        uint64_t miss = rs.nchunks ? (big_full_mask(rs.nchunks) & ~rs.got_mask) : ~0ull;
+                        uint64_t todo = miss & ~rs.nacked_mask;
+                        if (todo) {
+                            __atomic_add_fetch(&st_big_gaps_, 1, __ATOMIC_RELAXED);
+                            big_post_nack(p, p->tx_nack, rx_rs_op, 0, todo, 1);
+                            rs.nacked_mask |= todo;
+                            rs_last_nack = now;
+                        }
+                    }
+                    if (h.op < rx_ag_op) {
+                        __atomic_add_fetch(&st_big_dups_, 1, __ATOMIC_RELAXED);
+                    } else if (h.op > rx_ag_op) {
+                        fprintf(stderr, "odl_ar3: big ag op %llu from rank %d while expecting %llu\n",
+                                (unsigned long long)h.op, p->rank, (unsigned long long)rx_ag_op);
+                        latch_fatal_error();
+                        break;
+                    } else {
+                        if (ag.nchunks == 0) {
+                            ag.n = h.n;
+                            ag.nchunks = h.nchunks;
+                        } else if (h.n != ag.n || h.nchunks != ag.nchunks) {
+                            fprintf(stderr, "odl_ar3: big ag size mismatch from rank %d (op %llu)\n",
+                                    p->rank, (unsigned long long)h.op);
+                            latch_fatal_error();
+                            break;
+                        }
+                        uint64_t bit = 1ull << h.chunk;
+                        if (ag.got_mask & bit) {
+                            __atomic_add_fetch(&st_big_dups_, 1, __ATOMIC_RELAXED);
+                        } else {
+                            if (h.payload_len)
+                                memcpy(p->bag + chunk_off, p->brx_buf + ODL3_BIG_HDR, h.payload_len);
+                            ag.got_mask |= bit;
+                            ag_last_rx = now;
+                            if (ag.got_mask == big_full_mask(ag.nchunks)) {
+                                __atomic_store_n(&bsh_->ag_flag[pidx * 8], rx_ag_op, __ATOMIC_RELEASE);
+                                rx_ag_op++;
+                                memset(&ag, 0, sizeof ag);
+                                ag_wait_since = ag_last_rx = ag_last_nack = 0;
+                            } else {
+                                uint64_t gap = ((1ull << h.chunk) - 1ull) & ~ag.got_mask;
+                                uint64_t todo = gap & ~ag.nacked_mask;
+                                if (todo) {
+                                    __atomic_add_fetch(&st_big_gaps_, 1, __ATOMIC_RELAXED);
+                                    big_post_nack(p, p->tx_nack, rx_ag_op, 1, todo, 1);
+                                    ag.nacked_mask |= todo;
+                                    ag_last_nack = now;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                fprintf(stderr, "odl_ar3: unknown big msg type %u from rank %d\n", h.type, p->rank);
+                latch_fatal_error();
+                break;
+            }
+        } else if (wret == -ESHUTDOWN && progress_exit_) {
+            break;
+        } else if (wret != -ETIMEDOUT && wret != -EINTR) {
+            if (!progress_exit_)
+                fprintf(stderr, "odl_ar3: big wait_rx from rank %d failed: %d\n", p->rank, wret);
+            latch_fatal_error();
+            break;
         }
-        expect++;
+
+        /* Timeout NACK check (recovers trailing/single-chunk/bidirectional/lost-NACK drops) */
+        uint64_t now = now_ns();
+        drs = __atomic_load_n(&bsh_->door_rs, __ATOMIC_ACQUIRE);
+        dag = __atomic_load_n(&bsh_->door_ag, __ATOMIC_ACQUIRE);
+
+        int rs_partial = (rs.got_mask != 0);
+        if (rs_partial || drs >= rx_rs_op) {
+            if (!rs_wait_since) rs_wait_since = now;
+            uint64_t thr = rs_partial ? big_partial_ns_ : big_nack_ns_;
+            uint64_t ref = rs_last_rx > rs_wait_since ? rs_last_rx : rs_wait_since;
+            uint64_t since = rs_last_nack > ref ? rs_last_nack : ref;
+            if (now - since >= thr) {
+                uint64_t miss = rs.nchunks ? (big_full_mask(rs.nchunks) & ~rs.got_mask) : ~0ull;
+                if (miss) {
+                    big_post_nack(p, p->tx_nack, rx_rs_op, 0, miss, 0);
+                    rs_last_nack = now;
+                }
+            }
+        } else {
+            rs_wait_since = 0;
+        }
+
+        int ag_partial = (ag.got_mask != 0);
+        if (ag_partial || dag >= rx_ag_op) {
+            if (!ag_wait_since) ag_wait_since = now;
+            uint64_t thr = ag_partial ? big_partial_ns_ : big_nack_ns_;
+            uint64_t ref = ag_last_rx > ag_wait_since ? ag_last_rx : ag_wait_since;
+            uint64_t since = ag_last_nack > ref ? ag_last_nack : ref;
+            if (now - since >= thr) {
+                uint64_t miss = ag.nchunks ? (big_full_mask(ag.nchunks) & ~ag.got_mask) : ~0ull;
+                if (miss) {
+                    big_post_nack(p, p->tx_nack, rx_ag_op, 1, miss, 0);
+                    ag_last_nack = now;
+                }
+            }
+        } else {
+            ag_wait_since = 0;
+        }
     }
     return NULL;
 }
 
-__global__ void odl3_big_stage_kernel(__hip_bfloat16 *__restrict__ out, const float *__restrict__ src, uint64_t n) {
+__global__ void odl3_big_stage_kernel(__hip_bfloat16 *__restrict__ out, const float *__restrict__ src,
+                                      uint64_t n, int *abort_flag) {
+    if (__hip_atomic_load(abort_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) return;
     for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (uint64_t)gridDim.x * blockDim.x)
         out[i] = __float2bfloat16(src[i]);
     __threadfence_system();
 }
 
-__global__ void odl3_big_door_kernel(uint64_t *door, uint64_t *nslot, uint64_t n, uint64_t op) {
+__global__ void odl3_big_door_kernel(uint64_t *door, uint64_t *nslot, uint64_t n, uint64_t op, int *abort_flag) {
+    if (__hip_atomic_load(abort_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) return;
     __threadfence_system();
     if (nslot) __hip_atomic_store(nslot, n, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     __hip_atomic_store(door, op, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -486,11 +984,16 @@ __global__ void odl3_big_door_kernel(uint64_t *door, uint64_t *nslot, uint64_t n
 /* own shard: canonical-order sum of every rank's bf16 contribution -> bf16 bown + fp32 dst */
 __global__ void odl3_big_reduce_kernel(float *dst, const float *src, __hip_bfloat16 *bown, struct odl3_srcs rs,
                                        int world, uint64_t off, uint64_t len, uint64_t *rs_flags, int npeers,
-                                       uint64_t op, int *err) {
-    if (threadIdx.x == 0)
+                                       uint64_t op, int *err, int *abort_flag, uint64_t timeout_ticks) {
+    __shared__ int s_abort;
+    if (threadIdx.x == 0) {
+        int ok = 1;
         for (int p = 0; p < npeers; p++)
-            if (!odl3_wait(rs_flags + p * 8, op, err)) break;
+            if (!odl3_wait(rs_flags + p * 8, op, err, abort_flag, timeout_ticks)) { ok = 0; break; }
+        s_abort = !ok;
+    }
     __syncthreads();
+    if (s_abort) return;
     for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < len; i += (uint64_t)gridDim.x * blockDim.x) {
         float acc = 0.0f;
         for (int r = 0; r < world; r++)
@@ -505,11 +1008,17 @@ __global__ void odl3_big_reduce_kernel(float *dst, const float *src, __hip_bfloa
 
 struct odl3_big_ag { const __hip_bfloat16 *p[ODL3_MAX_PEERS]; uint64_t off[ODL3_MAX_PEERS], len[ODL3_MAX_PEERS]; };
 
-__global__ void odl3_big_final_kernel(float *dst, struct odl3_big_ag ag, int npeers, uint64_t *ag_flags, uint64_t op, int *err) {
-    if (threadIdx.x == 0)
+__global__ void odl3_big_final_kernel(float *dst, struct odl3_big_ag ag, int npeers, uint64_t *ag_flags,
+                                      uint64_t op, int *err, int *abort_flag, uint64_t timeout_ticks) {
+    __shared__ int s_abort;
+    if (threadIdx.x == 0) {
+        int ok = 1;
         for (int p = 0; p < npeers; p++)
-            if (!odl3_wait(ag_flags + p * 8, op, err)) break;
+            if (!odl3_wait(ag_flags + p * 8, op, err, abort_flag, timeout_ticks)) { ok = 0; break; }
+        s_abort = !ok;
+    }
     __syncthreads();
+    if (s_abort) return;
     for (int p = 0; p < npeers; p++)
         for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < ag.len[p]; i += (uint64_t)gridDim.x * blockDim.x)
             dst[ag.off[p] + i] = __bfloat162float(ag.p[p][i]);
@@ -526,6 +1035,15 @@ static int odl3_big_open_dev(struct odl3_peer *p) {
         hipHostGetDevicePointer((void **)&p->brs_dev, p->brs, 0) != hipSuccess ||
         hipHostGetDevicePointer((void **)&p->bag_dev, p->bag, 0) != hipSuccess)
         { fprintf(stderr, "odl_ar3: big pinned receive buffers failed\n"); return -1; }
+    if (posix_memalign((void **)&p->btx_buf, 64, ODL3_BIG_BUF) != 0 ||
+        posix_memalign((void **)&p->brx_buf, 64, ODL3_BIG_BUF) != 0)
+        { fprintf(stderr, "odl_ar3: big staging buffers failed\n"); return -1; }
+    if (pthread_mutex_init(&p->bnack_mu, NULL) != 0)
+        { fprintf(stderr, "odl_ar3: big mutex init failed\n"); return -1; }
+    p->bnack_mu_init = 1;
+    p->bnack_flag = 0;
+    memset(p->tx_nack, 0, sizeof p->tx_nack);
+    memset(p->rx_nack, 0, sizeof p->rx_nack);
     return 0;
 }
 
@@ -533,11 +1051,19 @@ static int odl3_big_alloc(void) {
     uint64_t off, len;
     odl3_shard(big_max_n_, world_, 0, &off, &len);
     big_shard_max_ = len;
-    if (hipHostMalloc((void **)&bsend_, big_max_n_ * 2, hipHostMallocDefault) != hipSuccess ||
+    uint64_t max_chunks = big_num_chunks(big_shard_max_ * 2);
+    if (max_chunks > ODL3_BIG_MAX_CHUNKS) {
+        fprintf(stderr, "odl_ar3: big shard %llu bytes exceeds %u chunk limit\n",
+                (unsigned long long)(big_shard_max_ * 2), ODL3_BIG_MAX_CHUNKS);
+        return -1;
+    }
+    if (hipHostMalloc((void **)&bsend_[0], big_max_n_ * 2, hipHostMallocDefault) != hipSuccess ||
+        hipHostMalloc((void **)&bsend_[1], big_max_n_ * 2, hipHostMallocDefault) != hipSuccess ||
         hipHostMalloc((void **)&bown_[0], big_shard_max_ * 2, hipHostMallocDefault) != hipSuccess ||
         hipHostMalloc((void **)&bown_[1], big_shard_max_ * 2, hipHostMallocDefault) != hipSuccess ||
         hipHostMalloc((void **)&bsh_, sizeof *bsh_, hipHostMallocDefault) != hipSuccess ||
-        hipHostGetDevicePointer((void **)&bsend_dev_, bsend_, 0) != hipSuccess ||
+        hipHostGetDevicePointer((void **)&bsend_dev_[0], bsend_[0], 0) != hipSuccess ||
+        hipHostGetDevicePointer((void **)&bsend_dev_[1], bsend_[1], 0) != hipSuccess ||
         hipHostGetDevicePointer((void **)&bown_dev_[0], bown_[0], 0) != hipSuccess ||
         hipHostGetDevicePointer((void **)&bown_dev_[1], bown_[1], 0) != hipSuccess ||
         hipHostGetDevicePointer((void **)&bsh_dev_, (void *)bsh_, 0) != hipSuccess)
@@ -565,12 +1091,27 @@ extern "C" int odl3_open(int rank, int world, int wait_ms) {
     if ((e = getenv("ODL3_SID"))) sid_ = (uint8_t)atoi(e);
     if ((e = getenv("ODL3_HOT_US"))) hot_ns_ = (uint64_t)atoll(e) * 1000ull;
     if ((e = getenv("ODL3_NACK_US")) && atoll(e) > 0) nack_ns_ = (uint64_t)atoll(e) * 1000ull;
+    if ((e = getenv("ODL3_BIG_NACK_US")) && atoll(e) > 0) big_nack_ns_ = (uint64_t)atoll(e) * 1000ull;
+    if ((e = getenv("ODL3_BIG_PARTIAL_US")) && atoll(e) > 0) big_partial_ns_ = (uint64_t)atoll(e) * 1000ull;
+    if ((e = getenv("ODL3_WAIT_MS")) && atoll(e) > 0) wait_ms_ = (uint64_t)atoll(e);
     if ((e = getenv("ODL3_TEST_DROP")) && atoll(e) > 0) test_drop_ = (uint64_t)atoll(e);
-    if (test_drop_ && (e = getenv("ODL3_TEST_DROP_RANK")) && atoi(e) != rank) test_drop_ = 0;   /* drop on one rank only */
+    if (test_drop_ && (e = getenv("ODL3_TEST_DROP_RANK")) && atoi(e) != rank) test_drop_ = 0;
+    if ((e = getenv("ODL3_BIG_TEST_DROP")) && atoll(e) > 0) big_test_drop_ = (uint64_t)atoll(e);
+    if (big_test_drop_) {
+        const char *dr = getenv("ODL3_BIG_TEST_DROP_RANK");
+        if (!dr) dr = getenv("ODL3_TEST_DROP_RANK");
+        if (dr && atoi(dr) != rank) big_test_drop_ = 0;
+    }
     if ((e = getenv("ODL3_BIG"))) big_req_ = atoi(e) != 0;
     if ((e = getenv("ODL3_BIG_SID"))) big_sid_ = (uint8_t)atoi(e);
     if ((e = getenv("ODL3_BIG_MAX_ELEMS")) && atoll(e) > 0) big_max_n_ = (uint64_t)atoll(e);
     my_rank_ = rank; world_ = world; ndevs_ = 0;
+
+    int cur_dev = 0, wall_khz = 100000;
+    if (hipGetDevice(&cur_dev) != hipSuccess) cur_dev = 0;
+    if (hipDeviceGetAttribute(&wall_khz, hipDeviceAttributeWallClockRate, cur_dev) != hipSuccess || wall_khz <= 0)
+        wall_khz = 100000;
+    wait_ticks_ = wait_ms_ * (uint64_t)wall_khz;
 
     /* candidate devices: ODL3_DEVS="0,1" or every /dev/odl_tb5_N */
     int cand[ODL3_MAX_DEVS], ncand = 0;
@@ -659,7 +1200,13 @@ extern "C" int odl3_start(void) {
     if (!opened_) return -1;
     if (inited_) return 0;
     host_seq_ = 0;
+    big_seq_ = 0;
+    big_tx_seq_ = 0;
+    st_nacks_ = st_resends_ = st_dups_ = st_aheads_ = 0;
+    st_big_nacks_ = st_big_resends_ = st_big_dups_ = st_big_gaps_ = 0;
     progress_exit_ = 0;
+    memset(shr_, 0, sizeof *shr_);
+    if (bsh_) memset(bsh_, 0, sizeof *bsh_);
     npeers_ = 0;
     for (int r = 0; r < world_; r++) {
         if (r == my_rank_) continue;
@@ -674,6 +1221,9 @@ extern "C" int odl3_start(void) {
     if (big_on_) {
         for (int i = 0; i < npeers_; i++) {
             struct odl3_peer *p = targs_[i].p;
+            p->bnack_flag = 0;
+            memset(p->tx_nack, 0, sizeof p->tx_nack);
+            memset(p->rx_nack, 0, sizeof p->rx_nack);
             bargs_[i].p = p;
             bargs_[i].pidx = i;
             if (pthread_create(&p->stid, NULL, big_send_main, &bargs_[i]) ||
@@ -683,8 +1233,9 @@ extern "C" int odl3_start(void) {
         }
     }
     inited_ = 1;
-    fprintf(stderr, "odl_ar3: rank%d ready, world %d, sid %u, hot %llu us, big %s; peers:", my_rank_, world_, sid_,
-            (unsigned long long)(hot_ns_ / 1000), big_on_ ? "on" : "off");
+    fprintf(stderr, "odl_ar3: rank%d ready, world %d, sid %u, hot %llu us, wait %llu ms, big %s; peers:",
+            my_rank_, world_, sid_, (unsigned long long)(hot_ns_ / 1000),
+            (unsigned long long)wait_ms_, big_on_ ? "on" : "off");
     for (int i = 0; i < npeers_; i++) fprintf(stderr, " rank%d@dev%d", targs_[i].p->rank, targs_[i].p->dev);
     fprintf(stderr, "\n");
     return 0;
@@ -693,7 +1244,7 @@ extern "C" int odl3_start(void) {
 /* Enqueue one all-reduce on `stream`: dst = sum over ranks of src, stream-ordered, in place allowed.
  * dtype: 0 bf16, 1 fp16, 2 fp32, 3 fp32 over a bf16 wire. nbytes is the size of src. */
 extern "C" int odl3_enqueue(void *stream, void *dst, const void *src, uint32_t nbytes, int dtype) {
-    if (!inited_) return -1;
+    if (!inited_ || __atomic_load_n(&shr_->abort, __ATOMIC_ACQUIRE)) return -1;
     uint32_t elt = (dtype == 2 || dtype == 3) ? 4u : 2u;
     uint32_t n = nbytes / elt;
     uint32_t wire = n * (dtype == 2 ? 4u : 2u);
@@ -709,25 +1260,26 @@ extern "C" int odl3_enqueue(void *stream, void *dst, const void *src, uint32_t n
         rs.p[targs_[i].p->rank] = targs_[i].p->recv_buf_dev + (uint64_t)slot * ODL3_SLOT + ODL3_HDR;
     uint64_t *flags = &shr_dev_->recv_flag[0][slot * 8];
     int *err = &shr_dev_->kernel_err;
+    int *abort_flag = &shr_dev_->abort;
     uint32_t blocks = (n + 8191) / 8192;
     if (blocks < 1) blocks = 1;
     if (blocks > 8) blocks = 8;
     switch (dtype) {
     case 0:
         hipLaunchKernelGGL(odl3_stage_kernel<0>, dim3(1), dim3(1024), 0, hs, send_slot, src, n, shr_dev_, slot, s);
-        hipLaunchKernelGGL(odl3_wait_sum_kernel<0>, dim3(blocks), dim3(1024), 0, hs, dst, src, rs, world_, n, flags, npeers_, s, err);
+        hipLaunchKernelGGL(odl3_wait_sum_kernel<0>, dim3(blocks), dim3(1024), 0, hs, dst, src, rs, world_, n, flags, npeers_, s, err, abort_flag, wait_ticks_);
         break;
     case 1:
         hipLaunchKernelGGL(odl3_stage_kernel<1>, dim3(1), dim3(1024), 0, hs, send_slot, src, n, shr_dev_, slot, s);
-        hipLaunchKernelGGL(odl3_wait_sum_kernel<1>, dim3(blocks), dim3(1024), 0, hs, dst, src, rs, world_, n, flags, npeers_, s, err);
+        hipLaunchKernelGGL(odl3_wait_sum_kernel<1>, dim3(blocks), dim3(1024), 0, hs, dst, src, rs, world_, n, flags, npeers_, s, err, abort_flag, wait_ticks_);
         break;
     case 2:
         hipLaunchKernelGGL(odl3_stage_kernel<2>, dim3(1), dim3(1024), 0, hs, send_slot, src, n, shr_dev_, slot, s);
-        hipLaunchKernelGGL(odl3_wait_sum_kernel<2>, dim3(blocks), dim3(1024), 0, hs, dst, src, rs, world_, n, flags, npeers_, s, err);
+        hipLaunchKernelGGL(odl3_wait_sum_kernel<2>, dim3(blocks), dim3(1024), 0, hs, dst, src, rs, world_, n, flags, npeers_, s, err, abort_flag, wait_ticks_);
         break;
     case 3:
         hipLaunchKernelGGL(odl3_stage_kernel<3>, dim3(1), dim3(1024), 0, hs, send_slot, src, n, shr_dev_, slot, s);
-        hipLaunchKernelGGL(odl3_wait_sum_kernel<3>, dim3(blocks), dim3(1024), 0, hs, dst, src, rs, world_, n, flags, npeers_, s, err);
+        hipLaunchKernelGGL(odl3_wait_sum_kernel<3>, dim3(blocks), dim3(1024), 0, hs, dst, src, rs, world_, n, flags, npeers_, s, err, abort_flag, wait_ticks_);
         break;
     default:
         return -1;
@@ -738,7 +1290,7 @@ extern "C" int odl3_enqueue(void *stream, void *dst, const void *src, uint32_t n
 /* Enqueue one big all-reduce (fp32 in/out over a bf16 wire, dtype 3 only) on `stream`: mesh
  * reduce-scatter + all-gather, stream-ordered, in place allowed. nbytes is the size of src. */
 extern "C" int odl3_enqueue_big(void *stream, void *dst, const void *src, uint64_t nbytes, int dtype) {
-    if (!inited_ || !big_on_ || dtype != 3) return -1;
+    if (!inited_ || !big_on_ || dtype != 3 || __atomic_load_n(&shr_->abort, __ATOMIC_ACQUIRE)) return -1;
     uint64_t n = nbytes / 4;
     if (n == 0 || n > big_max_n_) return -1;
     big_seq_++;
@@ -756,14 +1308,20 @@ extern "C" int odl3_enqueue_big(void *stream, void *dst, const void *src, uint64
         odl3_shard(n, world_, p->rank, &ag.off[i], &ag.len[i]);
     }
     int *err = &shr_dev_->kernel_err;
+    int *abort_flag = &shr_dev_->abort;
     uint32_t gs = (uint32_t)((n + 1023) / 1024); if (gs > 240) gs = 240;
     uint32_t gr = (uint32_t)((len + 1023) / 1024); if (gr < 1) gr = 1; if (gr > 120) gr = 120;
-    hipLaunchKernelGGL(odl3_big_stage_kernel, dim3(gs), dim3(1024), 0, hs, (__hip_bfloat16 *)bsend_dev_, (const float *)src, n);
-    hipLaunchKernelGGL(odl3_big_door_kernel, dim3(1), dim3(1), 0, hs, &bsh_dev_->door_rs, &bsh_dev_->n[op & 1], n, op);
+    hipLaunchKernelGGL(odl3_big_stage_kernel, dim3(gs), dim3(1024), 0, hs,
+                       (__hip_bfloat16 *)bsend_dev_[op & 1], (const float *)src, n, abort_flag);
+    hipLaunchKernelGGL(odl3_big_door_kernel, dim3(1), dim3(1), 0, hs,
+                       &bsh_dev_->door_rs, &bsh_dev_->n[op & 1], n, op, abort_flag);
     hipLaunchKernelGGL(odl3_big_reduce_kernel, dim3(gr), dim3(1024), 0, hs, (float *)dst, (const float *)src,
-                       (__hip_bfloat16 *)bown_dev_[op & 1], rs, world_, off, len, bsh_dev_->rs_flag, npeers_, op, err);
-    hipLaunchKernelGGL(odl3_big_door_kernel, dim3(1), dim3(1), 0, hs, &bsh_dev_->door_ag, (uint64_t *)NULL, (uint64_t)0, op);
-    hipLaunchKernelGGL(odl3_big_final_kernel, dim3(gr), dim3(1024), 0, hs, (float *)dst, ag, npeers_, bsh_dev_->ag_flag, op, err);
+                       (__hip_bfloat16 *)bown_dev_[op & 1], rs, world_, off, len, bsh_dev_->rs_flag,
+                       npeers_, op, err, abort_flag, wait_ticks_);
+    hipLaunchKernelGGL(odl3_big_door_kernel, dim3(1), dim3(1), 0, hs,
+                       &bsh_dev_->door_ag, (uint64_t *)NULL, (uint64_t)0, op, abort_flag);
+    hipLaunchKernelGGL(odl3_big_final_kernel, dim3(gr), dim3(1024), 0, hs, (float *)dst, ag, npeers_,
+                       bsh_dev_->ag_flag, op, err, abort_flag, wait_ticks_);
     return (hipGetLastError() == hipSuccess) ? 0 : -1;
 }
 
@@ -774,16 +1332,21 @@ extern "C" void odl3_shutdown(void) {
                 "%llu duplicates dropped, %llu early rounds held\n", my_rank_,
                 (unsigned long long)st_nacks_, (unsigned long long)st_resends_,
                 (unsigned long long)st_dups_, (unsigned long long)st_aheads_);
+    if (inited_ && (st_big_nacks_ | st_big_resends_ | st_big_dups_ | st_big_gaps_))
+        fprintf(stderr, "odl_ar3: rank%d recovered big losses: %llu NACKs sent, %llu chunks resent, "
+                "%llu duplicates dropped, %llu gaps detected\n", my_rank_,
+                (unsigned long long)st_big_nacks_, (unsigned long long)st_big_resends_,
+                (unsigned long long)st_big_dups_, (unsigned long long)st_big_gaps_);
     if (inited_) {
         progress_exit_ = 1;
+        if (shr_) __atomic_store_n(&shr_->abort, 1, __ATOMIC_RELEASE);
         for (int i = 0; i < npeers_; i++)
             if (targs_[i].p->started) { pthread_join(targs_[i].p->tid, NULL); targs_[i].p->started = 0; }
         for (int i = 0; i < npeers_; i++) {
             struct odl3_peer *p = targs_[i].p;
             if (!p->bstarted) continue;
-            /* the receiver blocks in stream_recv: closing the stream wakes it with -ESHUTDOWN */
-            odl_tb5_stream_close(p->bh, p->bsid);
-            p->bsid = 0;
+            /* closing the stream wakes wait_rx / stream_recv with -ESHUTDOWN */
+            if (p->bsid) { odl_tb5_stream_close(p->bh, p->bsid); p->bsid = 0; }
             pthread_join(p->stid, NULL);
             pthread_join(p->rtid, NULL);
             p->bstarted = 0;
@@ -799,6 +1362,9 @@ extern "C" void odl3_shutdown(void) {
                 odl_tb5_close(devs_[i].bh);
                 devs_[i].bh = NULL;
             }
+            if (devs_[i].btx_buf) { free(devs_[i].btx_buf); devs_[i].btx_buf = NULL; }
+            if (devs_[i].brx_buf) { free(devs_[i].brx_buf); devs_[i].brx_buf = NULL; }
+            if (devs_[i].bnack_mu_init) { pthread_mutex_destroy(&devs_[i].bnack_mu); devs_[i].bnack_mu_init = 0; }
         }
         for (int r = 0; r < ODL3_MAX_RANKS; r++) peer_of_rank_[r] = NULL;
         ndevs_ = 0;

@@ -324,7 +324,7 @@ Details on every patch: [patches/exllamav3/README.md](patches/exllamav3/README.m
 - **Security:** The HTTP server binds `0.0.0.0:1234` with **no authentication** — keep it on a trusted LAN or behind a reverse proxy.
 - **Unified memory is tight:** GPU allocations come from system RAM (especially on TP=2 and Ergo-1.1T TP=3); avoid running other memory-heavy jobs on the nodes while serving.
 - **Fault recovery:** If a rank dies mid-request, all ranks must restart (`tp3_start.sh` watchdog handles this automatically on TP=3); in-flight requests and the volatile session/NVMe cache reset on restart.
-- **OdinLink CRC drops:** `odl_ar3` detects and retransmits dropped decode frames, whereas large RCCL transfers have no retransmit (using `EXL3_TP_ODL_AR3_BIG=1` keeps Ergo prefill collectives on `odl_ar3` as well).
+- **OdinLink CRC drops:** `odl_ar3` detects and retransmits dropped frames on both the decode (stream `243`) and big prefill (`EXL3_TP_ODL_AR3_BIG=1`, stream `244`) paths via instant gap NACKs + timeout NACKs, and latches a fail-fast GPU wait timeout (`ODL3_WAIT_MS`, default `30000` ms) so unrecoverable peer failures exit cleanly for the watchdog instead of spinning.
 
 ---
 
