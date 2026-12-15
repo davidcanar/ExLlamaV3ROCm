@@ -1,27 +1,27 @@
 # ExLlamaV3ROCm
 
-Serve **DeepSeek-V4.1-Flash** (TP=2 or TP=3) and **Ergo-1.1T** (TP=3) across **two or three AMD Strix Halo (`gfx1151`, 128 GB) machines** linked over Thunderbolt / USB4 cables.
+Serve **DeepSeek-V4.1-Flash-1214** (native full-precision `MXFP4 + FP8`, TP=3), **DeepSeek-V4.1-Flash-1017** (EXL3 `2.9 / 3.84 bpw`, TP=2 or TP=3), and **Ergo-1.1T** (TP=3) across **two or three AMD Strix Halo (`gfx1151`, 128 GB) machines** linked over Thunderbolt / USB4 cables.
 
-This repository packages the full working stack: a one-shot installer (`setup.sh`), 28 ExLlamaV3 ROCm & multi-node tensor-parallel patches, OdinLink-Five multi-cable Thunderbolt transport (`odl_ar2` / `odl_ar3` 1-hop collectives), and an OpenAI-compatible HTTP server with **DSpark speculative decoding**, **multi-session KV prefix caching**, **NVMe disk spill**, and **vision input** (DS4.1).
+This repository packages the full working stack: a one-shot installer (`setup.sh`), 31 ExLlamaV3 ROCm & multi-node tensor-parallel patches, OdinLink-Five multi-cable Thunderbolt transport (`odl_ar2` / `odl_ar3` 1-hop collectives), and an OpenAI-compatible HTTP server with **DSpark speculative decoding**, **multi-session KV prefix caching**, **NVMe disk spill**, and **vision input** (DS4.1).
 
 ---
 
 ## Supported Configurations
 
-| | DeepSeek-V4.1-Flash (TP=2) | DeepSeek-V4.1-Flash (TP=3) | Ergo-1.1T (TP=3) |
-| --- | --- | --- | --- |
-| **Model** | DeepSeek-V4.1-Flash-1017 | DeepSeek-V4.1-Flash-1017 | `Amazon-FMR/Ergo` (1.1T total / 55B active MoE) |
-| **Hardware** | 2 × 128 GB Strix Halo, 1 USB4 cable | 3 × 128 GB Strix Halo, 3-cable triangle | 3 × 128 GB Strix Halo, 3-cable triangle |
-| **Quantization** | `2.9 bpw` EXL3 (`196 GiB`) + Engram (`189 GiB`) | `3.84 bpw` mixed 3/4-bit (`256 GiB`) or `3.5 bpw` (`240 GiB`) + Engram (`189 GiB`) | `ergo-k6`: `2/3`-bit routed MoE + 6-bit dense (`331 GiB` GTT + `8 GiB` NVMe-streamed embeddings) |
-| **Speculative Drafter** | DSpark MTP (built-in 4-bit) | TP-split DSpark MTP (`dspark-k6` 6-bit or built-in) | TP-split `ergo-dspark-k6` (6-bit, `2.42 GiB`, `4K` window) |
-| **Context Window** | **512K** tokens | **1M** tokens | **1M** tokens (`k2v2` quantized global KV, FP16 SWA) |
-| **Prefix Cache & Spill** | 4 sessions + per-rank NVMe spill | 4 sessions + per-rank NVMe spill | 8 sessions + per-rank NVMe spill + 8 isolated GPU drafter rings |
-| **Concurrency** | 1 active stream | Up to 4 interleaved streams | 1 active stream |
-| **Vision (Images)** | Supported (up to 16 images/req) | Supported (up to 100 images/req) | Text-only model |
-| **Reasoning & Tools** | `reasoning_content` + DSML tool calls | `reasoning_content` + DSML tool calls | `<ctrl1>/<ctrl2>` reasoning + `<ctrl3>/<ctrl4>` JSON tool calls |
-| **Decode Collective** | `odl_ar2` (1-hop, 1 cable) | `odl_ar3` (1-hop mesh) + big-path mesh prefill | Multi-chunk `odl_ar3` + mesh reduce-scatter/all-gather prefill |
-| **Controller (Box1)** | `./exl3ds4.sh` | `./tools/ds41/tp3_start.sh` | `./tools/ds41/ergo_start.sh` |
-| **OpenAI `model` ID** | `deepseek-v4.1-flash` | `deepseek-v4.1-flash` | `ergo-1.1t` |
+| | DeepSeek-V4.1-Flash-1214 (TP=3) | DeepSeek-V4.1-Flash-1017 (TP=3) | DeepSeek-V4.1-Flash-1017 (TP=2) | Ergo-1.1T (TP=3) |
+| --- | --- | --- | --- | --- |
+| **Model** | [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) or [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8) | DeepSeek-V4.1-Flash-1017 | DeepSeek-V4.1-Flash-1017 | `Amazon-FMR/Ergo` (1.1T total / 55B active MoE) |
+| **Hardware** | 3 × 128 GB Strix Halo, 3-cable triangle | 3 × 128 GB Strix Halo, 3-cable triangle | 2 × 128 GB Strix Halo, 1 USB4 cable | 3 × 128 GB Strix Halo, 3-cable triangle |
+| **Quantization** | **Native HF checkpoint** (`475.25 GiB` total: `286 GiB` `MXFP4` routed MoE + `[32,32]` UE8M0 `FP8` dense/shared + `189.2 GiB` NVMe-streamed Engrams — zero re-quantization) | `3.84 bpw` mixed 3/4-bit (`256 GiB`) or `3.5 bpw` (`240 GiB`) + Engram (`189 GiB`) | `2.9 bpw` EXL3 (`196 GiB`) + Engram (`189 GiB`) | `ergo-k6`: `2/3`-bit routed MoE + 6-bit dense (`331 GiB` GTT + `8 GiB` NVMe-streamed embeddings) |
+| **Speculative Drafter** | TP-split native `1214` DSpark MTP (`MXFP4 + FP8`, built-in) | TP-split DSpark MTP (`dspark-k6` 6-bit or built-in) | DSpark MTP (built-in 4-bit) | TP-split `ergo-dspark-k6` (6-bit, `2.42 GiB`, `4K` window) |
+| **Context Window** | **1M** tokens | **1M** tokens | **512K** tokens | **1M** tokens (`k2v2` quantized global KV, FP16 SWA) |
+| **Prefix Cache & Spill** | 12 sessions + per-rank NVMe spill | 12 sessions + per-rank NVMe spill | 4 sessions + per-rank NVMe spill | 8 sessions + per-rank NVMe spill + 8 isolated GPU drafter rings |
+| **Concurrency** | Up to 8 interleaved streams | Up to 8 interleaved streams | 1 active stream | 1 active stream |
+| **Vision (Images)** | Supported (up to 100 images/req) | Supported (up to 100 images/req) | Supported (up to 16 images/req) | Text-only model |
+| **Reasoning & Tools** | `reasoning_content` + DSML tool calls | `reasoning_content` + DSML tool calls | `reasoning_content` + DSML tool calls | `<ctrl1>/<ctrl2>` reasoning + `<ctrl3>/<ctrl4>` JSON tool calls |
+| **Decode Collective** | `odl_ar3` (1-hop mesh) + big-path mesh prefill | `odl_ar3` (1-hop mesh) + big-path mesh prefill | `odl_ar2` (1-hop, 1 cable) | Multi-chunk `odl_ar3` + mesh reduce-scatter/all-gather prefill |
+| **Controller (Box1)** | `./tools/ds41/ds41_1214_start.sh` | `./tools/ds41/tp3_start.sh` | `./exl3ds4.sh` | `./tools/ds41/ergo_start.sh` |
+| **OpenAI `model` ID** | `deepseek-v4.1-flash` | `deepseek-v4.1-flash` | `deepseek-v4.1-flash` | `ergo-1.1t` |
 
 ---
 
@@ -29,7 +29,23 @@ This repository packages the full working stack: a one-shot installer (`setup.sh
 
 All numbers below were measured end-to-end over HTTP (`:1234`, single stream) on Strix Halo (`gfx1151`) machines running Fedora 44 (kernel `7.2.14`) with OdinLink Thunderbolt collectives enabled.
 
-### 1. DeepSeek-V4.1-Flash — TP=2 (`2.9 bpw`, 512K context)
+### 1. DeepSeek-V4.1-Flash-1214 — TP=3 (Native `MXFP4 + Block FP8`, 475 GiB, 1M context)
+
+Measured on [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8) (identical tensor layout and sizes to [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)) running directly from the native 48-shard Hugging Face checkpoint with zero EXL3 conversion:
+
+| Workload | Throughput | Latency / Round | DSpark Stats |
+| --- | ---: | ---: | ---: |
+| Plain decode (`speculative: false`, `T=0`) | **25.4 tok/s** | 39.4 ms/tok | — |
+| DSpark, short prose (`T=0`, 192 tok) | **35.0 tok/s** | 68.6 ms/rd | 2.40 tok/rd |
+| DSpark, thinking + math reasoning (`T=0.6`, 512 tok) | **47.1 tok/s** | 77.6 ms/rd | 70.7% acc (3.66 tok/rd) |
+| DSpark, sustained coding (`T=0`, 512 tok) | **47.6–50.1 tok/s** | **75.7–78.0 ms/rd** | **77.1–81.4% acc** (3.71–3.79 tok/rd) |
+| DSpark, 12.6K context coding (`T=0`, top-k regime) | **42.1 tok/s** | **75.0 ms/rd** | 70.4% acc (3.16 tok/rd) |
+| Cold prefill (11.8K / 28.5K tokens) | **415.5–425.4 tok/s** | 28.1 s / 67.1 s | Tail-only drafter priming |
+| Prefix-cached 11.8K follow-up TTFT | — | **0.93 s** | 99.83% cache hit |
+
+- **Cold boot & headroom:** Boots to `/health` HTTP 200 in **~207–217 s**, leaving **~13.4 / 14.2 / 15.7 GiB `MemAvailable`** across `Box1 / Box2 / Box3` (`EXL3_TP_BUDGETS=107.5,108.5,105.0`, `EXL3_TP_INPROC_WORKER=1`, glibc `64 KiB` `M_MMAP_THRESHOLD` keeping `RssAnon` at `~5.1–5.7 GiB/box`).
+
+### 2. DeepSeek-V4.1-Flash-1017 — TP=2 (`2.9 bpw`, 512K context)
 
 | Prompt Length | DSpark (greedy) | DSpark (sampled T=1.0) | Plain Decode |
 | --- | ---: | ---: | ---: |
@@ -40,7 +56,7 @@ All numbers below were measured end-to-end over HTTP (`:1234`, single stream) on
 - **Prefill:** ~300 tok/s cold; cached 19.8K follow-up answers in **0.47 s** TTFT (vs. 65 s cold).
 - **Headroom:** ~3.6 GiB free RAM on Box1, ~2.0 GiB on Box2.
 
-### 2. DeepSeek-V4.1-Flash — TP=3 (`3.84 bpw` + `dspark-k6` / `3.5 bpw`, 1M context)
+### 3. DeepSeek-V4.1-Flash-1017 — TP=3 (`3.84 bpw` + `dspark-k6` / `3.5 bpw`, 1M context)
 
 | Workload | Throughput | Latency / Round | DSpark Acceptance |
 | --- | ---: | ---: | ---: |
@@ -53,7 +69,7 @@ All numbers below were measured end-to-end over HTTP (`:1234`, single stream) on
 - **6-bit vs. 4-bit drafter (`model-3.84bpw`):** Using the extracted 6-bit drafter (`~/exl3ds4/dspark-k6`, default when present) improves sustained code from 55.8 -> **59.6–60.8 tok/s** and short prose acceptance from 65.0% -> **78.9%**.
 - **Headroom:** **~24–30 GiB free VRAM** on Box1 (after DSpark + Vision) and **~19–23 GiB available RAM** per box.
 
-### 3. Ergo-1.1T — TP=3 (`ergo-k6` + `ergo-dspark-k6`, 1M `k2v2` context)
+### 4. Ergo-1.1T — TP=3 (`ergo-k6` + `ergo-dspark-k6`, 1M `k2v2` context)
 
 | Workload | Context | Throughput | Latency | DSpark Stats |
 | --- | ---: | ---: | ---: | --- |
@@ -85,8 +101,9 @@ All numbers below were measured end-to-end over HTTP (`:1234`, single stream) on
 | **Box3** | `10.0.2.3` | Rank 2 worker (TP=3 only) |
 
 - **Disk space per box:**
-  - DeepSeek-V4.1 TP=2 (`2.9 bpw`): ~385 GiB (`196 GiB` model + `189 GiB` Engram) + optional spill cache
-  - DeepSeek-V4.1 TP=3 (`3.84 bpw`): ~456 GiB (`256 GiB` model + `189 GiB` Engram + `11 GiB` `dspark-k6`)
+  - DeepSeek-V4.1-Flash-1214 TP=3 (native `MXFP4 + FP8`): ~475.3 GiB (`286 GiB` GPU weights + `189.2 GiB` NVMe-streamed Engrams in 48 shards) + optional spill cache
+  - DeepSeek-V4.1-Flash-1017 TP=2 (`2.9 bpw`): ~385 GiB (`196 GiB` model + `189 GiB` Engram) + optional spill cache
+  - DeepSeek-V4.1-Flash-1017 TP=3 (`3.84 bpw`): ~456 GiB (`256 GiB` model + `189 GiB` Engram + `11 GiB` `dspark-k6`)
   - Ergo-1.1T TP=3 (`ergo-k6`): ~342 GiB (`339 GiB` model + `2.4 GiB` `ergo-dspark-k6`)
 
 ---
@@ -95,7 +112,7 @@ All numbers below were measured end-to-end over HTTP (`:1234`, single stream) on
 
 ### Step 1 — Clone and build the software stack (on every box)
 
-Run on **all boxes** at the same path (`~/exl3ds4`). `setup.sh` is idempotent and installs the Python 3.12 venv, ROCm 10.1 / PyTorch wheels, patched ExLlamaV3 (`patches/exllamav3/0001..0029`), OdinLink userspace/RCCL plugin, `odl_ar2`/`odl_ar3`, and the native `gfx1151` C++/HIP extension:
+Run on **all boxes** at the same path (`~/exl3ds4`). `setup.sh` is idempotent and installs the Python 3.12 venv, ROCm 10.1 / PyTorch wheels, patched ExLlamaV3 (`patches/exllamav3/0001..0031`), OdinLink userspace/RCCL plugin, `odl_ar2`/`odl_ar3`, and the native `gfx1151` C++/HIP extension:
 
 ```bash
 git clone https://github.com/davidcanar/ExLlamaV3ROCm.git ~/exl3ds4
@@ -134,7 +151,23 @@ If a box boots late and `odl-state` shows an unready link, run `sudo systemctl r
 
 Download on one box and copy to peers over Thunderbolt (`rsync` or `scripts/sync_model_to_box1.sh`) so every box has the same folder path.
 
-#### Option A — DeepSeek-V4.1-Flash (TP=2, `2.9 bpw`)
+#### Option A — DeepSeek-V4.1-Flash-1214 (TP=3, Native `MXFP4 + FP8` — recommended, zero quantization needed)
+
+Patch `0031` loads `DeepSeek-V4.1-Flash-1214` **directly from its native 48-shard Hugging Face checkpoint** (`MXFP4` routed experts + `[32, 32]` UE8M0 `FP8` dense/shared + built-in `1214` DSpark MTP drafter + NVMe-streamed `model-00047/00048` Engram shards + Vision tower) with **no EXL3 conversion step**. Download **either** the official checkpoint or the derisked/abliterated release we currently serve into `~/exl3ds4/model-1214-fp8` and mirror that folder to all 3 boxes:
+
+```bash
+# Either 1) Official DeepSeek-V4.1-Flash-1214 release (475.25 GiB, 48 shards):
+~/exl3ds4/.venv/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+    --local-dir ~/exl3ds4/model-1214-fp8
+
+# Or 2) Derisked / abliterated release currently used in our live TP=3 deployment (475.25 GiB, 48 shards):
+~/exl3ds4/.venv/bin/hf download Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8 \
+    --local-dir ~/exl3ds4/model-1214-fp8
+```
+
+- Shards `model-00047-of-00048.safetensors` and `model-00048-of-00048.safetensors` (`189.2 GiB`) inside `model-1214-fp8` hold the `1214` Engram tables and are streamed automatically from NVMe (`tp_engine.py` detects them in place; no separate `engram-src-1214` copy is required).
+
+#### Option B — DeepSeek-V4.1-Flash-1017 (TP=2, `2.9 bpw`)
 
 If you ran `./setup.sh` without `--no-model`, both folders are already downloaded and SHA-verified. Otherwise:
 
@@ -146,7 +179,7 @@ If you ran `./setup.sh` without `--no-model`, both folders are already downloade
     --local-dir ~/exl3ds4/engram-src-1017
 ```
 
-#### Option B — DeepSeek-V4.1-Flash (TP=3, `3.84 bpw` recommended, or `3.5 bpw`)
+#### Option C — DeepSeek-V4.1-Flash-1017 (TP=3, `3.84 bpw` or `3.5 bpw`)
 
 ```bash
 # Recommended 3.84 bpw (mixed 3/4-bit per-expert MoE, supported natively by patch 0020):
@@ -162,7 +195,7 @@ If you ran `./setup.sh` without `--no-model`, both folders are already downloade
 - `tp3_start.sh` auto-selects `~/exl3ds4/model-3.84bpw` -> `model-3.5bpw` -> `model` in that order.
 - *(Optional)* To use the 6-bit MTP drafter alongside `model-3.84bpw`, place the extracted 6-bit MTP checkpoint in `~/exl3ds4/dspark-k6` on all 3 boxes (`tp3_start.sh` enables it automatically when present; pass `EXL3_TP_DSPARK_MODEL_DIR=none` to use the built-in 4-bit drafter).
 
-#### Option C — Ergo-1.1T (TP=3, `ergo-k6` + `ergo-dspark-k6`)
+#### Option D — Ergo-1.1T (TP=3, `ergo-k6` + `ergo-dspark-k6`)
 
 Ergo-1.1T fits inside `3 × 128 GB` by pairing `2/3`-bit routed MoE experts (`315.75 GiB`) with calibrated 6-bit EXL3 dense layers (`15.29 GiB`, replacing `39.5 GiB` BF16 dense weights) plus NVMe-streamed FP32 `tok_embeddings` (`8.00 GiB`, `0 GiB` RAM) and a 6-bit EXL3 drafter (`2.42 GiB`):
 
@@ -186,7 +219,20 @@ Always manage the cluster from **Box1**. Run **one stack at a time** (all three 
 ~/exl3ds4/exl3ds4.sh probe      # print live cable map (when stopped)
 ```
 
-### DeepSeek-V4.1-Flash — TP=3 (Box1 + Box2 + Box3)
+### DeepSeek-V4.1-Flash-1214 — TP=3 Native `MXFP4 + FP8` (Box1 + Box2 + Box3)
+
+```bash
+~/exl3ds4/tools/ds41/ds41_1214_start.sh start     # serves ~/exl3ds4/model-1214-fp8 (~3.5 min load) + watchdog
+~/exl3ds4/tools/ds41/ds41_1214_start.sh status    # checks HTTP /health, workers, and watchdog
+~/exl3ds4/tools/ds41/ds41_1214_start.sh logs      # follow rank 0 log
+~/exl3ds4/tools/ds41/ds41_1214_start.sh restart   # clean stop + start preserving 1214 defaults
+~/exl3ds4/tools/ds41/ds41_1214_start.sh stop      # stops watchdog and all 3 boxes
+~/exl3ds4/tools/ds41/ds41_1214_start.sh probe     # print 3-box cable map (when stopped)
+```
+
+- To serve a custom checkpoint path, pass `EXL3_TP_MODEL_DIR=/path/to/checkpoint ~/exl3ds4/tools/ds41/ds41_1214_start.sh start`.
+
+### DeepSeek-V4.1-Flash-1017 — TP=3 EXL3 `3.84 bpw` (Box1 + Box2 + Box3)
 
 ```bash
 ~/exl3ds4/tools/ds41/tp3_start.sh start     # probes cables, starts ranks 1 & 2, rank 0, + watchdog
@@ -206,16 +252,19 @@ Always manage the cluster from **Box1**. Run **one stack at a time** (all three 
 ~/exl3ds4/tools/ds41/ergo_start.sh stop     # stops watchdog and all 3 boxes (cleans /dev/shm)
 ```
 
-### Switching between Ergo-1.1T and DeepSeek-V4.1 (TP=3)
+### Switching between DeepSeek-V4.1-1214, DeepSeek-V4.1-1017, and Ergo-1.1T (TP=3)
 
-If both checkpoints reside on all 3 boxes, switching requires zero code changes:
+If multiple checkpoints reside on all 3 boxes, switching requires zero code changes:
 
 ```bash
-# Ergo-1.1T -> DeepSeek-V4.1
-~/exl3ds4/tools/ds41/ergo_start.sh stop && ~/exl3ds4/tools/ds41/tp3_start.sh start
+# Ergo-1.1T -> DeepSeek-V4.1-Flash-1214 (native MXFP4 + FP8)
+~/exl3ds4/tools/ds41/ergo_start.sh stop && ~/exl3ds4/tools/ds41/ds41_1214_start.sh start
 
-# DeepSeek-V4.1 -> Ergo-1.1T
-~/exl3ds4/tools/ds41/tp3_start.sh stop && ~/exl3ds4/tools/ds41/ergo_start.sh start
+# DeepSeek-V4.1-Flash-1214 -> Ergo-1.1T
+~/exl3ds4/tools/ds41/ds41_1214_start.sh stop && ~/exl3ds4/tools/ds41/ergo_start.sh start
+
+# Ergo-1.1T -> DeepSeek-V4.1-Flash-1017 (EXL3 3.84bpw)
+~/exl3ds4/tools/ds41/ergo_start.sh stop && ~/exl3ds4/tools/ds41/tp3_start.sh start
 ```
 
 > **Watchdog note:** Both TP=3 launchers start a watchdog on Box1 (`~/exl3ds4/logs/tp3-watchdog.log`) that restarts all three ranks cleanly if any rank exits or hits an unrecoverable worker error (never judging by HTTP, so long prefills are never mistaken for hangs). Always stop TP=3 via `tp3_start.sh stop` or `ergo_start.sh stop` (or disable with `EXL3_TP3_WATCHDOG=0`).
@@ -287,7 +336,8 @@ curl http://localhost:1234/v1/chat/completions \
 
 | Variable | DS4.1 TP=3 Default | Ergo-1.1T TP=3 Default | Purpose |
 | --- | --- | --- | --- |
-| `EXL3_TP_BUDGETS` | `101,101,98` | `109.8,111.7,112.3` | Per-rank weight budget (GiB) |
+| `EXL3_TP_BUDGETS` | `107.5,108.5,105.0` (`1214`) / `101,101,98` (`1017`) | `109.8,111.7,112.3` | Per-rank weight budget (GiB) |
+| `EXL3_NATIVE_FP8_FP4` | `1` (`1214`) | `1` | Load native `MXFP4` + `[32,32]` UE8M0 `FP8` weights without dequantizing to FP16 |
 | `EXL3_TP_COMPUTE_WEIGHTS` | Uniform | `1.06,1.06,0.88` | Asymmetric head/channel split (`3/3/2` KV heads on Ergo to keep Box3 light) |
 | `EXL3_TP_CACHE_TOKENS` / `SAFE_CTX` | `1048576` | `1048576` | Shared KV pool & advertised max context |
 | `EXL3_TP_KV_BITS` | `fp16` (DSA) | `k2v2` | Quantized global KV cache (`3.75/3.75/2.50 GiB` on Ergo) |
@@ -306,7 +356,9 @@ Full knob reference: [tools/ds41/README.md](tools/ds41/README.md#knobs-and-defau
 
 ---
 
-## Key Engineering Highlights (`patches/exllamav3/0001..0029`)
+## Key Engineering Highlights (`patches/exllamav3/0001..0031`)
+
+- **DeepSeek-V4.1-Flash-1214 Native `MXFP4 + Block FP8` (`0031`):** Zero-conversion TP-split `LinearMXFP4` (`286 GiB` e2m1 + UE8M0) and `LinearFP8` (`[32, 32]` E4M3FN + UE8M0) loaders; channel-swizzled RDNA 3.5 `v_perm_b32` + `v_dot2_f32_f16` `rocm_fp8_gemv` / `rocm_fp8_grouped_gemv` (`180–206 GB/s` cold DRAM), `rocm_fp8_gated_mlp`, and zero-barrier `M=1` / deduplicated `M>=2` `rocm_mxfp4_moe_decode` (`200–220 GB/s`); zero-sync on-the-fly `BM=64` RDNA 3.5 WMMA (`v_wmma_f32_16x16x16_f16_w32`) `rocm_mxfp4_moe_prefill` (`30.3 ms/layer`); `BC_DSV4Attention::set_fp8` C++ AOT whole-attention fastpath on 36/40 FP8 trunk layers; fused 3-layer MTP `update_kv` + HIP Markov argmax; and `64 KiB` glibc `M_MMAP_THRESHOLD` pinning (`13–16 GiB` free RAM/box).
 
 - **Transport (`0008`, `0014`, `0025`, `0026`):** `odl_ar2` / `odl_ar3` 1-hop OdinLink mesh collectives (~28 µs vs. ~140 µs RCCL), multi-chunk `odl_ar3` up to `512 KiB` for `D=8192` decode/verify, and stream-ordered mesh reduce-scatter + all-gather for prefill (`EXL3_TP_ODL_AR3_BIG=1`).
 - **DeepSeek-V4.1 ROCm Decode (`0012`–`0020`):** Native mixed 3/4-bit MoE (`0020`), shared-expert TP split + hybrid fold (`0016`), serialized Engram prefetch + RAM-resident scale table (`0017`), TP-split DSpark drafter with 24-byte exact FP32 `odl_ar3` Markov argmax (`0018`), folded `D=5120` HyperConnection RMSNorm, and `BC_DSV4Attention` C++ AOT fastpath (`0019`).
@@ -334,14 +386,15 @@ Details on every patch: [patches/exllamav3/README.md](patches/exllamav3/README.m
 setup.sh, env.sh              One-shot installer and shared ROCm/HIP environment
 exl3ds4.sh                    TP=2 controller (DeepSeek-V4.1): start | stop | restart | status | logs | probe
 tools/ds41/                   OpenAI HTTP server, TP engine, launchers, and 685+ CPU unit tests
-  tp3_start.sh                TP=3 controller + watchdog (DeepSeek-V4.1)
+  ds41_1214_start.sh          TP=3 controller + watchdog (DeepSeek-V4.1-Flash-1214 native MXFP4+FP8)
+  tp3_start.sh                TP=3 controller + watchdog (DeepSeek-V4.1-Flash-1017 EXL3)
   ergo_start.sh               TP=3 controller + watchdog (Ergo-1.1T)
   tp3_serve.py / tp3_worker.py  TP=3 rank 0 server & rank 1..N-1 workers
   tp_serve.py / tp_rank1.py   TP=2 rank 0 server & rank 1 worker
   tp_engine.py                Lockstep TP runtime, DSpark loop, prefix caching, session & disk managers
   ergo_chat.py, ergo_parse.py Ergo chat template and streaming reasoning/tool-call parser
   odl_peer_probe.py           Per-boot OdinLink cable-map prober
-patches/exllamav3/            28 ExLlamaV3 patches (git am) on PR #449 (d45e8961)
+patches/exllamav3/            31 ExLlamaV3 patches (git am) on PR #449 (d45e8961)
 patches/odinlink/             12 OdinLink-Five patches (driver fixes, multi-cable demux, RCCL plugin)
 patches/linux/                Linux thunderbolt core source-XDomain protocol patch
 odinlink-multilink/           Kernel module build/install scripts and RUNBOOK

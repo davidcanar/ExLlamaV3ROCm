@@ -1,6 +1,6 @@
 # patches/exllamav3 — the `multi-node-rocm` branch of ExLlamaV3
 
-Twenty-nine commits on top of the PR #449 (`dsv41f`) base of ExLlamaV3 that add the
+Thirty-one commits on top of the PR #449 (`dsv41f`) base of ExLlamaV3 that add the
 cross-host tensor-parallel runtime this deployment runs on and its decode
 performance work. Generated with:
 
@@ -114,6 +114,15 @@ Commits (in order):
     into the shared deterministic scratch + `exl3_moe_gather` path) and per-head-count
     `dsa_mqa` prefill tiling for `D=512, QC=0` (`EXL3_DSA_MQA_TUNE=1`: `H=16`
     `BD=256/BN=64/KC=64/warps=4`, `H=32` `BD=512/BN=32/KC=32/warps=8`)
+31. `0031` DS4.1-1214 native `MXFP4` & `[32,32]` UE8M0 `FP8` support + RDNA 3.5 (`gfx1151`)
+    HIP kernels: `LinearMXFP4` and `LinearFP8` TP-split loaders (zero conversion step);
+    channel-swizzled `v_perm_b32` + `v_dot2_f32_f16` `rocm_fp8_gemv`, `rocm_fp8_grouped_gemv`,
+    `rocm_fp8_gated_mlp`, `rocm_mxfp4_gemv`, and zero-barrier `M=1` / deduplicated `M>=2`
+    `rocm_mxfp4_moe_decode`; zero-sync on-the-fly `BM=64` RDNA 3.5 WMMA
+    (`v_wmma_f32_16x16x16_f16_w32`) `rocm_mxfp4_moe_prefill`; `BC_DSV4Attention::set_fp8`
+    C++ AOT fastpath across 36/40 FP8 trunk attention layers; fused 3-layer MTP `update_kv`
+    with 64-slot pinned DMA ring + HIP Markov argmax (`rocm_dspark_markov_max`/`pick`); and
+    `64 KiB` glibc `M_MMAP_THRESHOLD` pinning for unified-memory TP loads
 
 Apply with `git am` to preserve authorship and commit identity:
 

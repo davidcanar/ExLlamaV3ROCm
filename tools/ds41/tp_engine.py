@@ -870,8 +870,16 @@ class TPModelBackend:
         from exllamav3 import Cache, Config, Model, Tokenizer          # heavy: only when really loading
         from exllamav3.constants import PAGE_SIZE
 
+        explicit_engram_dir = engram_dir is not None or bool(os.environ.get("EXL3_TP_ENGRAM_DIR"))
         model_dir = model_dir or os.environ.get("EXL3_TP_MODEL_DIR", DEFAULT_MODEL_DIR)
-        engram_dir = engram_dir or os.environ.get("EXL3_TP_ENGRAM_DIR", DEFAULT_ENGRAM_DIR)
+        if engram_dir is None:
+            if os.environ.get("EXL3_TP_ENGRAM_DIR"):
+                engram_dir = os.environ["EXL3_TP_ENGRAM_DIR"]
+            elif "1214" in os.path.basename(os.path.normpath(model_dir)).lower() and \
+                    os.path.isdir(os.path.join(_ROOT, "engram-src-1214")):
+                engram_dir = os.path.join(_ROOT, "engram-src-1214")
+            else:
+                engram_dir = DEFAULT_ENGRAM_DIR
         cache_tokens = cache_tokens if cache_tokens is not None else env_int("EXL3_TP_CACHE_TOKENS", 2048)
         span = span if span is not None else env_int("EXL3_TP_SPAN", 2048)
         if dspark is None:
@@ -919,14 +927,24 @@ class TPModelBackend:
             config.infer_params.embed_stream_from_disk = env_truthy("EXL3_TP_EMBED_STREAM_FROM_DISK", True)
             log(f"tp: rank {rank} ErgoForCausalLM detected (embed_stream_from_disk={config.infer_params.embed_stream_from_disk})")
         else:
-            for filename in ENGRAM_SHARDS:
-                config.stc.add_tensor_files(os.path.join(engram_dir, filename))
-            with open(os.path.join(model_dir, "model.safetensors.index.json")) as handle:
-                weight_map = json.load(handle)["weight_map"]
-            for layer in (1, 14):
-                for name in ("q_weight", "k_weight"):
-                    key = f"layers.{layer}.engram.{name}"
-                    config.stc.tensor_file_map[key] = os.path.join(model_dir, weight_map[key])
+            has_builtin_engram = (
+                not explicit_engram_dir and
+                callable(getattr(config.stc, "has_tensor", None)) and
+                config.stc.has_tensor("layers.1.engram.embed.weight") and
+                config.stc.has_tensor("layers.14.engram.embed.weight")
+            )
+            if not has_builtin_engram:
+                for filename in ENGRAM_SHARDS:
+                    config.stc.add_tensor_files(os.path.join(engram_dir, filename))
+                with open(os.path.join(model_dir, "model.safetensors.index.json")) as handle:
+                    weight_map = json.load(handle)["weight_map"]
+                for layer in (1, 14):
+                    for name in ("q_weight", "k_weight"):
+                        key = f"layers.{layer}.engram.{name}"
+                        if key in weight_map:
+                            cand = os.path.join(model_dir, weight_map[key])
+                            if weight_map[key] not in ENGRAM_SHARDS or os.path.isfile(cand):
+                                config.stc.tensor_file_map[key] = cand
 
         overlay_spec = os.environ.get("EXL3_TP_OVERLAY", "") if overlay is None else overlay
         for ov_path in resolve_overlay_paths(overlay_spec):
