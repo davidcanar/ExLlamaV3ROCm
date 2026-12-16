@@ -77,6 +77,8 @@ export EXL3_TP_DISK_CACHE_DIR=${EXL3_TP_DISK_CACHE_DIR:-$ROOT/diskcache}
 # or a few hundred 100K ones survive on NVMe. Images last until the server restarts.
 export EXL3_TP_DISK_CACHE_GIB=${EXL3_TP_DISK_CACHE_GIB:-100}
 export EXL3_TP_DISK_TIMEOUT=${EXL3_TP_DISK_TIMEOUT:-300}
+# Prefix cache diagnostics: log cache hits, cold reloads, evictions, and miss divergence offsets.
+export EXL3_TP_PREFIX_LOG=${EXL3_TP_PREFIX_LOG:-1}
 # SSE keep-alive: a long prefill (100K tokens is minutes) sends no data, and clients with a read
 # timeout drop the stream (which cancels the job). Rank 0 only: it is the HTTP layer.
 export KYOJIN_SSE_PING_S=${KYOJIN_SSE_PING_S:-30}

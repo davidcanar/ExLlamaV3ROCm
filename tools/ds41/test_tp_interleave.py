@@ -1451,3 +1451,129 @@ def test_cancel_mid_prefill_cache_prompt_false_rolls_back_cleanly():
         assert len(r.ops("chunk")) < (len(long_nc) - 1) // 16 + 4
     finally:
         r.stop()
+
+
+class _AsyncPrefillBackend(IlvBackend):
+    """Test double modeling async GPU prefill streams: prefill() returns immediately while
+    leaving `prefill_delay` queued on the simulated GPU stream; forward() (like logits D2H
+    copy / argmax) and sync() (like torch.cuda.synchronize) drain the queued backlog."""
+
+    def __init__(self, pool_pages, page_size=PAGE, *, slots=2, delay=0.0):
+        super().__init__(pool_pages, page_size, slots=slots, delay=0.0)
+        self.prefill_gpu_s = float(delay)
+        self.prefill_launch_s = 0.002 if delay else 0.0
+        self.decode_gpu_s = 0.001
+        self.pending_gpu_s = 0.0
+        self.pending_owner: int | None = None
+        self.sync_calls = 0
+        self.cross_job_drained_s = 0.0
+        self.on_prefill_chunk = None
+
+    def _drain(self, caller_serial: int | None = None) -> float:
+        d = self.pending_gpu_s
+        owner = self.pending_owner
+        if d > 0:
+            self.pending_gpu_s = 0.0
+            self.pending_owner = None
+            if caller_serial is not None and owner is not None and owner != caller_serial:
+                self.cross_job_drained_s += d
+            time.sleep(d)
+        return d
+
+    def sync(self):
+        self.sync_calls += 1
+        self._drain()
+
+    def prefill(self, ids, state, spec=False, start=0, embeddings=None, alloc=None):
+        out = super().prefill(ids, state, spec=spec, start=start, embeddings=embeddings, alloc=alloc)
+        if self.prefill_launch_s > 0:
+            time.sleep(self.prefill_launch_s)
+        if self.prefill_gpu_s > 0:
+            self.pending_gpu_s += self.prefill_gpu_s
+            self.pending_owner = state["serial"]
+        if self.on_prefill_chunk is not None:
+            self.on_prefill_chunk(state["serial"])
+        return out
+
+    def forward(self, token, position, state, embeddings=None, alloc=None):
+        self._drain(caller_serial=state["serial"])
+        if self.decode_gpu_s > 0:
+            time.sleep(self.decode_gpu_s)
+        return super().forward(token, position, state, embeddings=embeddings, alloc=alloc)
+
+
+def test_async_prefill_syncs_vtime_and_does_not_starve_concurrent_decode():
+    """An interleaved prefill chunk must sync before yielding (and a solo prefill must drain
+    when a second job is admitted) so queued async GPU work is billed to the prefilling job's
+    vtime instead of draining inside a concurrent decode job's logits sync and starving it."""
+    solo_p = prompt(630, 80)
+    long_p = prompt(631, 200)
+    short_p = prompt(632, 12)
+    r = IlvRanks(concurrency=2, span=16, chunk=16, delay=0.035, pool_pages=96,
+                 backend_cls=_AsyncPrefillBackend)
+    try:
+        # 1. Solo prefill does NOT pay per-chunk sync overhead
+        r.run(solo_p, 4)
+        assert r.be0.sync_calls == 0
+
+        # 2. Concurrent heavy async prefill + fast decode: long_p launches chunk 1 solo, then
+        #    short_p arrives immediately -> _try_admit drains chunk 1 and bills it to long_p,
+        #    and every interleaved chunk syncs before yielding, so decode never absorbs another
+        #    job's prefill GPU time and finishes well before long_p completes prefill.
+        r.be0.sync_calls = 0
+        r.be0.cross_job_drained_s = 0.0
+        r.done_order.clear()
+
+        async def go():
+            loop = asyncio.get_running_loop()
+            chunk1 = asyncio.Event()
+            r.be0.on_prefill_chunk = lambda _serial: loop.call_soon_threadsafe(chunk1.set)
+            try:
+                return await asyncio.gather(
+                    r.one("long", long_p, 4),
+                    r.one("short", short_p, 20, after=chunk1),
+                )
+            finally:
+                r.be0.on_prefill_chunk = None
+
+        (tl, _), (ts, _) = asyncio.run(go())
+        r.sync()
+        r.check()
+        assert r.be0.sync_calls >= 1
+        assert r.be0.cross_job_drained_s == 0.0, (
+            f"decode forward() absorbed {r.be0.cross_job_drained_s:.3f}s of another job's prefill")
+        assert r.done_order[0] == "short", f"short decode starved behind long prefill: {r.done_order}"
+        want_l, want_s = serial_replies([(long_p, 4), (short_p, 20)], pool_pages=96)
+        assert tl == want_l and ts == want_s
+    finally:
+        r.stop()
+
+
+def test_prefix_log_reports_hit_and_miss_divergence(monkeypatch):
+    """With EXL3_TP_PREFIX_LOG enabled, cache hits log the restored token count immediately and
+    long-prompt misses log the closest existing session and exact divergence token index."""
+    monkeypatch.setattr(tp_engine, "PREFIX_LOG", True)
+    logs: list[str] = []
+    p1 = prompt(640, 40)
+    r = IlvRanks(concurrency=2, span=32, delay=0.0, pool_pages=64)
+    r.engine.log = logs.append
+    try:
+        t1, s1 = r.run(p1, 6)
+        assert s1["session"] == 1
+        # Turn 2 continues p1 -> must log prefix hit
+        p2 = p1[:-1] + [7] + ids_of(t1) + prompt(641, 10)
+        _, s2 = r.run(p2, 4)
+        assert s2["session"] == 1 and s2["cached_tokens"] >= len(p1) - 1
+        assert any("tp: prefix hit (session 1):" in line for line in logs), logs
+
+        # Turn 3 shares first 20 tokens with session 1, then diverges at token 20 (< last_prompt_len - 1)
+        logs.clear()
+        p_div = p1[:20] + [p1[20] ^ 1] + prompt(642, 25)
+        _, s3 = r.run(p_div, 4)
+        assert s3["session"] == 2 and s3["cached_tokens"] == 0
+        miss_lines = [line for line in logs if "tp: prefix miss:" in line]
+        assert miss_lines, logs
+        assert "diverged at token 20" in miss_lines[0], miss_lines
+        assert "hot session 1" in miss_lines[0], miss_lines
+    finally:
+        r.stop()

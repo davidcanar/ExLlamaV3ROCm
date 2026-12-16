@@ -1429,6 +1429,23 @@ class TPModelBackend:
         except Exception:                                                   # noqa: BLE001  (non-glibc hosts)
             pass
 
+    def sync(self) -> None:
+        """Wait for queued GPU work on this rank's local device(s) (no cross-host collectives).
+        Used by the interleaved scheduler on prefill chunk boundaries so asynchronous prefill
+        kernels are billed to the prefilling job's vtime instead of draining inside a concurrent
+        decode job's host sync."""
+        if getattr(self.model, "loaded_tp", False):
+            devs = self.model.tp_localize_devices(self.model.active_devices)
+            if devs:
+                self.model.tp_worker_dispatch_wait_multi(devs, mp_device_sync, ())
+            return
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+        except Exception:                                                   # noqa: BLE001  (CPU tests, no GPU)
+            pass
+
     def prefill(self, ids: list[int], state, spec: bool = False, start: int = 0, embeddings=None,
                 alloc: "SessionAlloc | None" = None):
         """Cached prefill of all but the last prompt token (the decode loop feeds that one),
@@ -1909,6 +1926,19 @@ def mp_disk_unpack(local_context: dict, cache_id: int, cp_handle: int, part):
     exactly where mp_cache_recurrent_unstash will look for it. `part` is plain data; the
     tensors are rebuilt here, worker-side."""
     local_context["recurrent_cache"][cp_handle] = _unpack_host(part)
+
+
+def mp_device_sync(local_context: dict):
+    """(worker side) Synchronize this worker's CUDA/HIP device so queued async prefill kernels
+    finish before the interleaved scheduler updates vtime and switches to another request."""
+    import torch
+    if torch.cuda.is_available():
+        dev = local_context.get("device")
+        if dev is not None:
+            torch.cuda.synchronize(dev)
+        else:
+            torch.cuda.synchronize()
+    return None
 
 
 # ---- rank 1: the persistent mirror -------------------------------------------------------------------------
@@ -3519,6 +3549,9 @@ class TPEngine:
             else:
                 self._disk_load(plan)   # success or clean fallback; either way, re-plan
                 return self._session_replan(plan, frame, tried | {cold.img})
+        miss_diag = None
+        if PREFIX_LOG and plan["is_new"] and not plan["ephemeral"] and len(plan["ids"]) >= self.mgr.min_tokens:
+            miss_diag = self._prefix_miss_diag(plan["ids"])
         evicted = self._apply_victims(plan)
         rt = self.mgr.commit(plan)
         sess = rt["session"]
@@ -3538,12 +3571,49 @@ class TPEngine:
             if self._drop_images:
                 frame["drop_images"] = list(self._drop_images)
                 self._drop_images = []
+        if PREFIX_LOG and miss_diag is not None:
+            self.log(f"tp: prefix miss: request {self._rid} ({len(plan['ids'])} tok) -> "
+                     f"new session {sess.sid}; {miss_diag}")
         if PREFIX_LOG and all_evicted:
             st = self.mgr.status()
             self.log(f"tp: sessions: request {self._rid} evicted sessions "
                      f"{[sid for sid, _ in all_evicted]} for {len(sess.pages)} pages; "
                      f"pool {st['pages_used']}/{st['pool_pages']} pages")
         return alloc
+
+    def _prefix_miss_diag(self, ids: array) -> str:
+        """Describe the closest existing hot/cold session when a long prompt opens a fresh
+        session (EXL3_TP_PREFIX_LOG=1): reports the exact token index where the prefix diverged
+        and the threshold (`last_prompt_len - 1`) that was needed to match."""
+        best_desc = None
+        best_m = 0
+        best_need = 0
+        n_hot = 0
+        for s in self.mgr.sessions.values():
+            if getattr(s, "ephemeral", False):
+                continue
+            n_hot += 1
+            if not len(s.seq):
+                continue
+            m = _common_prefix(s.seq, ids)
+            if m > best_m:
+                best_m = m
+                best_need = max(1, s.last_prompt_len - 1)
+                best_desc = (f"hot session {s.sid} (committed {len(s.seq)}, "
+                             f"last_prompt {s.last_prompt_len}, active={s.active})")
+        n_cold = len(self.mgr.cold)
+        for c in self.mgr.cold.values():
+            if not len(c.seq):
+                continue
+            m = _common_prefix(c.seq, ids)
+            if m > best_m:
+                best_m = m
+                best_need = max(1, c.last_prompt_len - 1)
+                best_desc = (f"cold image {c.img} (session {c.sid}, committed {len(c.seq)}, "
+                             f"last_prompt {c.last_prompt_len})")
+        if best_desc is not None and best_m > 0:
+            return f"closest {best_desc} diverged at token {best_m} (needed >= {best_need})"
+        return f"no prefix overlap with {n_hot} hot / {n_cold} cold sessions"
 
     # each matching cold conversation is reloaded at most once per request; beyond that
     # (pathological prefix-twin storms) the request serves fresh instead of thrashing
@@ -3644,6 +3714,7 @@ class TPEngine:
         reheat the record. Returns True on success; on any failure both sides discard the
         image and the request falls back to a fresh session (full re-prefill)."""
         import tp_disk
+        t_load = time.perf_counter()
         cold = plan["load_cold"]
         if self.tier is None or not self.tier.enabled:
             self.mgr.discard_cold(cold.img)
@@ -3732,6 +3803,10 @@ class TPEngine:
             c.stash = self.backend.disk_stash_unpack(stashes[c.key][1])
         self.tier.drop(cold.img)                  # images are one-shot (no restart persistence)
         self.mgr.counters["cold_loads"] += 1      # only a fully-acked reload counts
+        if PREFIX_LOG:
+            self.log(f"tp: prefix reload: request {self._rid} reloaded cold image {cold.img} -> "
+                     f"session {session.sid} (committed {cold.committed}, checkpoints "
+                     f"{sorted(p for _, p in cold.ckpt_meta)}) in {time.perf_counter() - t_load:.2f} s")
         return True
 
     def _prefix_begin(self, ids: list[int], spec: bool, use_cache: bool, frame: dict):
@@ -3787,6 +3862,9 @@ class TPEngine:
             frame["drop"] = drops
         if save is not None:
             frame["save"] = save
+        if PREFIX_LOG and not ctx.ephemeral and ck is not None:
+            self.log(f"tp: prefix hit (session {sess.sid}): request {self._rid} restoring "
+                     f"{start}/{len(ids)} prompt tokens (prefill {max(0, len(ids) - 1 - start)})")
         return ck, start, save, [c for _, cks in ctx.evicted for c in cks] + list(evicted)
 
     def _prefix_state(self, ck: Checkpoint | None, start: int, evicted: list[Checkpoint],
@@ -3989,6 +4067,12 @@ class TPEngine:
                 if taps:          # stand-ins that do not prime their own drafter (real one does)
                     self.backend.draft_prefill_kv(taps, position=a)
                     last.pop("export_states", None)
+            if b < n and len(self._active) > 1:
+                # Prefill chunks return asynchronously on GPU streams (stream-ordered collectives,
+                # tail-only DSpark priming). Sync before yielding while other jobs are active so
+                # _resume() bills this chunk's real GPU time to this job's vtime instead of
+                # letting it drain inside a concurrent decode job's logits host sync.
+                self._settled(self._sync_backend, f"prefill chunk [{a}, {b}) sync", job.rid)
             a = b
             if a < n:
                 yield
@@ -4594,6 +4678,12 @@ class TPEngine:
         if bind is not None and state is not None:
             bind(state)
 
+    def _sync_backend(self) -> None:
+        """Drain queued async GPU work on rank 0 (no-op on backends without sync())."""
+        fn = getattr(self.backend, "sync", None)
+        if fn is not None:
+            fn()
+
     def _bind_job(self, job: _Job) -> None:
         """Make `job` the engine's current request: its frame id, its session context and its
         drafter ring (everything the shared helpers read from self)."""
@@ -4715,6 +4805,13 @@ class TPEngine:
                 return self._defer(job, "pool")
             job.deliver(exc)
             return "failed"
+        if self._active:
+            # A previously solo job runs prefill chunks asynchronously without syncing; drain
+            # its queued GPU work and credit that time to it before admitting a concurrent job.
+            t_sync = time.perf_counter()
+            self._sync_backend()
+            if self._last_job is not None and self._last_job in self._active:
+                self._last_job.vtime += time.perf_counter() - t_sync
         job.plan = plan
         job.t_admit = time.perf_counter()
         job.vtime = min((j.vtime for j in self._active), default=0.0)
