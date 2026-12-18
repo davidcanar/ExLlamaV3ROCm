@@ -156,9 +156,11 @@ def build_tp_engine(args: argparse.Namespace) -> Any:
     # the multi-channel normalizes away when comparing replies.
     channel.send(hello)
     image_skip = True        # every worker must accept row-less history images (image_skip)
+    batch_decode = True      # every worker must speak proto-6 batch_* frames
     for i in range(nworkers):
         reply = channel.channels[i].recv()
         image_skip = image_skip and bool(reply.get("image_skip", False))
+        batch_decode = batch_decode and bool(reply.get("batch_decode", False))
         if reply.get("op") != "hello_ok" or int(reply.get("proto", -1)) != proto:
             startup_health.abort(f"worker {i + 1} handshake failed: {reply}")
             raise SystemExit(f"tp3-serve: worker {i + 1} handshake failed: {reply}")
@@ -214,8 +216,9 @@ def build_tp_engine(args: argparse.Namespace) -> Any:
               f"{pool_pages}-page pool, dynamic noncontiguous pages; per-request \"session\" "
               f"ids 1..{sessions}; /tp/status reports the pool)", flush=True)
     if concurrency > 1:
-        print(f"tp-serve: interleaved requests ON (up to {concurrency} in flight, one model step at a "
-              f"time, fair share by GPU time; /tp/status pool.scheduler)", flush=True)
+        bmode = "batched decode" if (batch_decode and tp_engine.env_truthy("EXL3_TP_BATCH_DECODE", True)) else "one model step at a time"
+        print(f"tp-serve: interleaved requests ON (up to {concurrency} in flight, {bmode}, "
+              f"fair share by GPU time; /tp/status pool.scheduler)", flush=True)
     if vision:
         print("tp-serve: vision on (rank 0 tower + aligner loaded; content-stable image ids use the "
               "prefix cache; " + ("a request encodes and ships only the images past its restore "
@@ -239,7 +242,7 @@ def build_tp_engine(args: argparse.Namespace) -> Any:
                               sessions=sessions, concurrency=concurrency,
                               on_fatal=tp_engine.exit_on_fatal_hook(lambda line: print(line, flush=True)),
                               log=lambda line: print(line, flush=True),   # the launchers log to a file
-                              image_skip=image_skip)
+                              image_skip=image_skip, batch_decode=batch_decode)
 
 
 def _prefix_cache_line(engine) -> str:

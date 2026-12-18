@@ -2,7 +2,7 @@
 
 Serve **DeepSeek-V4.1-Flash-1214** (native full-precision `MXFP4 + FP8`, TP=3), **DeepSeek-V4.1-Flash-1017** (EXL3 `2.9 / 3.84 bpw`, TP=2 or TP=3), and **Ergo-1.1T** (TP=3) across **two or three AMD Strix Halo (`gfx1151`, 128 GB) machines** linked over Thunderbolt / USB4 cables.
 
-This repository packages the full working stack: a one-shot installer (`setup.sh`), 31 ExLlamaV3 ROCm & multi-node tensor-parallel patches, OdinLink-Five multi-cable Thunderbolt transport (`odl_ar2` / `odl_ar3` 1-hop collectives), and an OpenAI-compatible HTTP server with **DSpark speculative decoding**, **multi-session KV prefix caching**, **NVMe disk spill**, and **vision input** (DS4.1).
+This repository packages the full working stack: a one-shot installer (`setup.sh`), 32 ExLlamaV3 ROCm & multi-node tensor-parallel patches, OdinLink-Five multi-cable Thunderbolt transport (`odl_ar2` / `odl_ar3` 1-hop collectives), and an OpenAI-compatible HTTP server with **DSpark speculative decoding**, **multi-session KV prefix caching**, **NVMe disk spill**, and **vision input** (DS4.1).
 
 ---
 
@@ -16,7 +16,7 @@ This repository packages the full working stack: a one-shot installer (`setup.sh
 | **Speculative Drafter** | TP-split native `1214` DSpark MTP (`MXFP4 + FP8`, built-in) | TP-split DSpark MTP (`dspark-k6` 6-bit or built-in) | DSpark MTP (built-in 4-bit) | TP-split `ergo-dspark-k6` (6-bit, `2.42 GiB`, `4K` window) |
 | **Context Window** | **1M** tokens | **1M** tokens | **512K** tokens | **1M** tokens (`k2v2` quantized global KV, FP16 SWA) |
 | **Prefix Cache & Spill** | 12 sessions + per-rank NVMe spill | 12 sessions + per-rank NVMe spill | 4 sessions + per-rank NVMe spill | 8 sessions + per-rank NVMe spill + 8 isolated GPU drafter rings |
-| **Concurrency** | Up to 8 interleaved streams | Up to 8 interleaved streams | 1 active stream | 1 active stream |
+| **Concurrency** | Up to 8 streams (**batched plain ≤6 / batched DSpark ≤4**) | Up to 8 streams (**batched plain ≤6 / batched DSpark ≤4**) | 1 active stream | 1 active stream |
 | **Vision (Images)** | Supported (up to 100 images/req) | Supported (up to 100 images/req) | Supported (up to 16 images/req) | Text-only model |
 | **Reasoning & Tools** | `reasoning_content` + DSML tool calls | `reasoning_content` + DSML tool calls | `reasoning_content` + DSML tool calls | `<ctrl1>/<ctrl2>` reasoning + `<ctrl3>/<ctrl4>` JSON tool calls |
 | **Decode Collective** | `odl_ar3` (1-hop mesh) + big-path mesh prefill | `odl_ar3` (1-hop mesh) + big-path mesh prefill | `odl_ar2` (1-hop, 1 cable) | Multi-chunk `odl_ar3` + mesh reduce-scatter/all-gather prefill |
@@ -27,7 +27,7 @@ This repository packages the full working stack: a one-shot installer (`setup.sh
 
 ## Measured Performance
 
-All numbers below were measured end-to-end over HTTP (`:1234`, single stream) on Strix Halo (`gfx1151`) machines running Fedora 44 (kernel `7.2.14`) with OdinLink Thunderbolt collectives enabled.
+All numbers below were measured end-to-end over HTTP (`:1234`) on Strix Halo (`gfx1151`) machines running Fedora 44 (kernel `7.2.14`) with OdinLink Thunderbolt collectives enabled.
 
 ### 1. DeepSeek-V4.1-Flash-1214 — TP=3 (Native `MXFP4 + Block FP8`, 475 GiB, 1M context)
 
@@ -42,6 +42,26 @@ Measured on [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https:
 | DSpark, 12.6K context coding (`T=0`, top-k regime) | **42.1 tok/s** | **75.0 ms/rd** | 70.4% acc (3.16 tok/rd) |
 | Cold prefill (11.8K / 28.5K tokens) | **415.5–425.4 tok/s** | 28.1 s / 67.1 s | Tail-only drafter priming |
 | Prefix-cached 11.8K follow-up TTFT | — | **0.93 s** | 99.83% cache hit |
+
+#### Concurrent Multi-Session Batched Decode (`x1–x6`, 256 tok/stream, thinking on)
+
+True batched decode across concurrent sessions inside `proto 6` (patch `0032` + `tp_engine.py`: batched `DSV4Attention` projections, `EXL3_FP8_GEMV_MAX_M=32`, multi-chunk `odl_ar3`, batched TP-split DSpark drafting & verify with automatic verify-row budgeting `EXL3_TP_BATCH_SPEC_MAX_M=12` and adaptive low-acceptance `k=0` bypass):
+
+| Mode | Load | Avg TTFT | Aggregate Decode | Per-Stream | Scale vs `x1` | Wall Time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **Default DSpark Auto — Code (`T=0.0`)** | **x1** | 583 ms | **46.6 tok/s** | 46.6 tok/s | 1.00× | 6.1 s |
+| | **x2** | 1,128 ms | **58.4 tok/s** | 30.7 tok/s | **1.25×** | 9.9 s |
+| | **x3** | 1,655 ms | **64.5 tok/s** | 22.4 tok/s | **1.38×** | 13.6 s |
+| | **x4** | 2,187 ms | **69.4 tok/s** | 17.7 tok/s | **1.49×** | 17.0 s |
+| **Default DSpark Auto — Prose (`T=1.0`, `top_p=0.95`)** | **x1** | 582 ms | **28.4 tok/s** | 28.4 tok/s | 1.00× | 9.6 s |
+| | **x2** | 1,150 ms | **41.2 tok/s** | 21.1 tok/s | **1.45×** | 13.6 s |
+| | **x3** | 1,676 ms | **41.0 tok/s** | 14.6 tok/s | **1.44×** | 20.4 s |
+| | **x4** | 2,192 ms | **47.2 tok/s** | 12.1 tok/s | **1.66×** | 23.9 s |
+| **Plain Batched (`speculative: false`, Prose `T=1.0`)** | **x1** | 557 ms | **25.5 tok/s** | 25.5 tok/s | 1.00× | 10.6 s |
+| | **x2** | 1,097 ms | **38.0 tok/s** | 19.0 tok/s | **1.49×** | 14.6 s |
+| | **x3** | 1,665 ms | **47.8 tok/s** | 15.9 tok/s | **1.88×** | 17.7 s |
+| | **x4** | 2,188 ms | **53.8 tok/s** | 13.4 tok/s | **2.11×** | 21.2 s |
+| | **x6** | 3,254 ms | **63.1 tok/s** | 10.5 tok/s | **2.48×** | 27.6 s |
 
 - **Cold boot & headroom:** Boots to `/health` HTTP 200 in **~207–217 s**, leaving **~13.4 / 14.2 / 15.7 GiB `MemAvailable`** across `Box1 / Box2 / Box3` (`EXL3_TP_BUDGETS=107.5,108.5,105.0`, `EXL3_TP_INPROC_WORKER=1`, glibc `64 KiB` `M_MMAP_THRESHOLD` keeping `RssAnon` at `~5.1–5.7 GiB/box`).
 
@@ -112,7 +132,7 @@ Measured on [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https:
 
 ### Step 1 — Clone and build the software stack (on every box)
 
-Run on **all boxes** at the same path (`~/exl3ds4`). `setup.sh` is idempotent and installs the Python 3.12 venv, ROCm 10.1 / PyTorch wheels, patched ExLlamaV3 (`patches/exllamav3/0001..0031`), OdinLink userspace/RCCL plugin, `odl_ar2`/`odl_ar3`, and the native `gfx1151` C++/HIP extension:
+Run on **all boxes** at the same path (`~/exl3ds4`). `setup.sh` is idempotent and installs the Python 3.12 venv, ROCm 10.1 / PyTorch wheels, patched ExLlamaV3 (`patches/exllamav3/0001..0032`), OdinLink userspace/RCCL plugin, `odl_ar2`/`odl_ar3`, and the native `gfx1151` C++/HIP extension:
 
 ```bash
 git clone https://github.com/davidcanar/ExLlamaV3ROCm.git ~/exl3ds4
@@ -344,7 +364,10 @@ curl http://localhost:1234/v1/chat/completions \
 | `EXL3_TP_DSPARK` | `1` | `1` | Enable TP-split DSpark speculative decoding (`0` disables) |
 | `EXL3_DSPARK_CONF` | `0.5` | `0.58` | Drafter confidence cutoff threshold |
 | `EXL3_DSPARK_WINDOW` | Full | `4096` | Runtime drafter attention sliding window cap |
-| `EXL3_TP_SESSIONS` / `CONCURRENCY` | `12` / `8` | `8` / `1` | Cached conversation slots / interleaved concurrent requests |
+| `EXL3_TP_SESSIONS` / `CONCURRENCY` | `12` / `8` | `8` / `1` | Cached conversation slots / concurrent in-flight requests |
+| `EXL3_TP_BATCH_DECODE` / `BATCH_SPEC` | `1` / `1` | `1` / `1` | Batched multi-session plain (`<=6`) & DSpark (`<=4`) decode inside proto 6 |
+| `EXL3_TP_BATCH_SPEC_MAX_M` / `ADAPT` | `12` / `1` | `12` / `1` | Auto verify-row budget (`B=2/3: k<=3`, `B=4: k<=2`) + adaptive `k=0` bypass |
+| `EXL3_FP8_GEMV_MAX_M` | `32` | `32` | RDNA 3.5 FP8 GEMV row threshold before FP16 `dequant_kn` fallback |
 | `EXL3_DEFAULT_MAX_TOKENS` | `262144` | `262144` | Default reply token budget when omitted (unused KV pages trim at turn end) |
 | `EXL3_TP_DISK_CACHE` | `1` (`100 GiB`) | `1` (`100 GiB`) | Per-rank NVMe conversation spill tier |
 | `EXL3_TP_ODL_AR3` / `ODL_AR3_BIG` | `1` / `0` | `1` / `1` | 1-hop OdinLink mesh all-reduces (decode + big prefill path) |
@@ -356,7 +379,9 @@ Full knob reference: [tools/ds41/README.md](tools/ds41/README.md#knobs-and-defau
 
 ---
 
-## Key Engineering Highlights (`patches/exllamav3/0001..0031`)
+## Key Engineering Highlights (`patches/exllamav3/0001..0032`)
+
+- **Batched Multi-Session Decode & Batched DSpark (`0032` + `tp_engine.py`):** True batched plain (`<=6` streams, up to **2.48×** scaling / **63.1 tok/s**) and batched TP-split DSpark speculative decode (`<=4` streams, up to **69.4 tok/s** code / **47.2 tok/s** `T=1.0` prose) inside `proto 6`; batched `DSV4Attention` `Q/K/V`/compressor/indexer/`wo_a`/`wo_b` projections (`EXL3_DSV4_BATCH_PROJ=1`), `EXL3_FP8_GEMV_MAX_M=32` eliminating the `M > 16` dequant cliff, `x[:, :s_run]` sharded `lm_head` slicing in `mp_dspark_tp_draft_batch`, post-admission inbox draining, automatic `M<=12` draft-length budgeting, and adaptive low-acceptance `k=0` bypass with warm drafter KV rings.
 
 - **DeepSeek-V4.1-Flash-1214 Native `MXFP4 + Block FP8` (`0031`):** Zero-conversion TP-split `LinearMXFP4` (`286 GiB` e2m1 + UE8M0) and `LinearFP8` (`[32, 32]` E4M3FN + UE8M0) loaders; channel-swizzled RDNA 3.5 `v_perm_b32` + `v_dot2_f32_f16` `rocm_fp8_gemv` / `rocm_fp8_grouped_gemv` (`180–206 GB/s` cold DRAM), `rocm_fp8_gated_mlp`, and zero-barrier `M=1` / deduplicated `M>=2` `rocm_mxfp4_moe_decode` (`200–220 GB/s`); zero-sync on-the-fly `BM=64` RDNA 3.5 WMMA (`v_wmma_f32_16x16x16_f16_w32`) `rocm_mxfp4_moe_prefill` (`30.3 ms/layer`); `BC_DSV4Attention::set_fp8` C++ AOT whole-attention fastpath on 36/40 FP8 trunk layers; fused 3-layer MTP `update_kv` + HIP Markov argmax; and `64 KiB` glibc `M_MMAP_THRESHOLD` pinning (`13–16 GiB` free RAM/box).
 
@@ -385,7 +410,7 @@ Details on every patch: [patches/exllamav3/README.md](patches/exllamav3/README.m
 ```text
 setup.sh, env.sh              One-shot installer and shared ROCm/HIP environment
 exl3ds4.sh                    TP=2 controller (DeepSeek-V4.1): start | stop | restart | status | logs | probe
-tools/ds41/                   OpenAI HTTP server, TP engine, launchers, and 685+ CPU unit tests
+tools/ds41/                   OpenAI HTTP server, TP engine, launchers, and 700+ CPU unit tests
   ds41_1214_start.sh          TP=3 controller + watchdog (DeepSeek-V4.1-Flash-1214 native MXFP4+FP8)
   tp3_start.sh                TP=3 controller + watchdog (DeepSeek-V4.1-Flash-1017 EXL3)
   ergo_start.sh               TP=3 controller + watchdog (Ergo-1.1T)
@@ -394,7 +419,7 @@ tools/ds41/                   OpenAI HTTP server, TP engine, launchers, and 685+
   tp_engine.py                Lockstep TP runtime, DSpark loop, prefix caching, session & disk managers
   ergo_chat.py, ergo_parse.py Ergo chat template and streaming reasoning/tool-call parser
   odl_peer_probe.py           Per-boot OdinLink cable-map prober
-patches/exllamav3/            31 ExLlamaV3 patches (git am) on PR #449 (d45e8961)
+patches/exllamav3/            32 ExLlamaV3 patches (git am) on PR #449 (d45e8961)
 patches/odinlink/             12 OdinLink-Five patches (driver fixes, multi-cable demux, RCCL plugin)
 patches/linux/                Linux thunderbolt core source-XDomain protocol patch
 odinlink-multilink/           Kernel module build/install scripts and RUNBOOK

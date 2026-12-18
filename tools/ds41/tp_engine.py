@@ -331,6 +331,13 @@ def resolve_dspark_model_dir(raw: str | None, fallback_model_dir: str) -> str:
     return p
 
 
+def _state_slot(state) -> int:
+    """Slot index of a live recurrent state (real DSV4State.slot or CPU test dict['slot'])."""
+    if isinstance(state, dict):
+        return int(state.get("slot", 0))
+    return int(getattr(state, "slot", 0))
+
+
 def _accepts_pos_args(fn, n: int) -> bool:
     """Return True if `fn` accepts at least `n` positional arguments (handles *args and mocks)."""
     import inspect
@@ -1583,6 +1590,54 @@ class TPModelBackend:
         except Exception as exc:
             raise RankLocalError(f"verify logits copy failed on rank 0: {type(exc).__name__}: {exc}") from exc
 
+    def _batch_bt_seqlens(self, positions: list[int], allocs: list["SessionAlloc"], rows: int, states: list):
+        """Build a padded (B, max_pages) int32 block table and (B,) int32 cache_seqlens after
+        validating every stream's page allocation and recurrent-state position."""
+        import torch
+        b = len(positions)
+        if b == 0 or len(allocs) != b or len(states) != b:
+            raise ValueError(f"batch shape mismatch: positions={b}, allocs={len(allocs)}, states={len(states)}")
+        for alloc, pos, st in zip(allocs, positions, states):
+            self._check_alloc(alloc, int(pos), int(rows), st)
+        max_pages = max(len(a.pages) for a in allocs)
+        bt = torch.zeros((b, max_pages), dtype=torch.int32)
+        for i, a in enumerate(allocs):
+            if a.pages:
+                bt[i, : len(a.pages)] = torch.tensor(a.pages, dtype=torch.int32)
+        seqlens = torch.tensor([int(p) for p in positions], dtype=torch.int32)
+        return bt, seqlens
+
+    def verify_batch(self, windows: list[list[int]], positions: list[int], states: list,
+                     allocs: list["SessionAlloc"]):
+        """Batched speculative verify over B equal-length windows [anchor, drafts..., pad...]
+        (all ranks run identically). Returns (logits (B, S, vocab) fp32, params) on rank 0,
+        (None, params) on non-output ranks."""
+        import torch
+        b = len(windows)
+        if b == 0:
+            raise ValueError("verify_batch called with empty batch")
+        s = len(windows[0])
+        if s < 1 or any(len(w) != s for w in windows):
+            raise ValueError(f"verify_batch windows must share a positive length, got {[len(w) for w in windows]}")
+        bt, seqlens = self._batch_bt_seqlens(positions, allocs, s, states)
+        verify_ids = torch.tensor([[int(t) for t in w] for w in windows], dtype=torch.long)
+        params = {
+            "attn_mode": "flash_attn",
+            "cache": self.cache,
+            "block_table": bt,
+            "cache_seqlens": seqlens,
+            "recurrent_states": list(states),
+            "recurrent_history": True,
+            "export_state_layers": self.export_layers,
+        }
+        logits = self.model.forward(verify_ids, params)
+        if self.rank != self.OUTPUT_RANK or logits is None:
+            return None, params
+        try:                                 # (the verify ran on every rank: anything here is local)
+            return logits[:, :, : self.vocab_size].float(), params
+        except Exception as exc:
+            raise RankLocalError(f"batch verify logits copy failed on rank 0: {type(exc).__name__}: {exc}") from exc
+
     def rewind(self, state, steps: int) -> None:
         """Roll the recurrent state back `steps` tokens after a verify pass. A mirrored TP
         dispatch (mp_cache_recurrent_rewind): both ranks must call it with the same count."""
@@ -1614,6 +1669,37 @@ class TPModelBackend:
         conf_len = int(dparams.get("draft_confidence_len", self.dspark_block))
         k = max(0, min(self.dspark_block, conf_len, int(k_cap)))
         return k, [int(x) for x in ids[0, 1: 1 + k]]
+
+    def draft_batch(self, anchors: list[int], positions: list[int], k_caps: list[int],
+                    ring_slots: list[int]) -> tuple[list[int], list[list[int]]]:
+        """Batched draft pass for B streams. With dspark_tp=True every rank joins in lockstep
+        (single batched MTP + sharded lm_head forward + batched Markov loop); non-TP rank-0
+        drafters fall back to per-stream drafting on rank 0."""
+        if self.dspark_tp:
+            from exllamav3.model.model_tp_dspark import mp_dspark_tp_draft_batch
+            return self.model.tp_worker_dispatch_wait_multi(
+                self.model.tp_localize_devices(self.model.active_devices),
+                mp_dspark_tp_draft_batch,
+                ([int(a) for a in anchors], [int(p) for p in positions],
+                 [int(kc) for kc in k_caps], [int(rs) for rs in ring_slots]),
+            )[0]
+        ks: list[int] = []
+        drafts_list: list[list[int]] = []
+        saved_bt = self.draft_bt
+        try:
+            for a, pos, kc, rs in zip(anchors, positions, k_caps, ring_slots):
+                if self.draft_bts:
+                    self.draft_bt = self.draft_bts[int(rs) % len(self.draft_bts)]
+                if int(kc) <= 0:
+                    ks.append(0)
+                    drafts_list.append([])
+                else:
+                    k, ds = self.draft(int(a), int(pos), int(kc))
+                    ks.append(k)
+                    drafts_list.append(ds)
+        finally:
+            self.draft_bt = saved_bt
+        return ks, drafts_list
 
     def draft_prefill_kv(self, taps, position: int = 0) -> None:
         """Project the trunk's prefill taps into the drafter's paged main-kv rows (rank 0).
@@ -1707,6 +1793,28 @@ class TPModelBackend:
             },
         )
 
+    def refresh_draft_kv_batch(self, taps, accepteds: list[int], positions: list[int],
+                               slots: list[int], ring_slots: list[int]) -> None:
+        """Batch-refresh the drafter's main-kv rings for B streams after a batched verify."""
+        if self.dspark_tp:
+            from exllamav3.model.model_tp_dspark import mp_dspark_tp_update_kv_batch
+            self.model.tp_worker_dispatch_wait_multi(
+                self.model.tp_localize_devices(self.model.active_devices),
+                mp_dspark_tp_update_kv_batch,
+                ([int(p) for p in positions], [int(sl) for sl in slots],
+                 [int(a) for a in accepteds], [int(rs) for rs in ring_slots]),
+            )
+            return
+        saved_bt = self.draft_bt
+        try:
+            for i, (acc, pos, sl, rs) in enumerate(zip(accepteds, positions, slots, ring_slots)):
+                if self.draft_bts:
+                    self.draft_bt = self.draft_bts[int(rs) % len(self.draft_bts)]
+                taps_i = [t[i : i + 1] for t in taps] if taps else None
+                self.refresh_draft_kv(taps_i, int(acc), int(pos), slot=int(sl))
+        finally:
+            self.draft_bt = saved_bt
+
     def unload(self) -> None:
         if self.vision is not None:
             self.vision.unload()
@@ -1757,6 +1865,30 @@ class TPModelBackend:
         if self.rank != self.OUTPUT_RANK:
             return None
         return logits[0, -1, : self.vocab_size]
+
+    def forward_batch(self, tokens: list[int], positions: list[int], states: list,
+                      allocs: list["SessionAlloc"]):
+        """One batched plain decode step over B active sessions (identical dispatch on every
+        rank). Returns (B, vocab) logits on the output rank, None elsewhere."""
+        import torch
+        b = len(tokens)
+        bt, seqlens = self._batch_bt_seqlens(positions, allocs, 1, states)
+        params = {
+            "attn_mode": "flash_attn",
+            "cache": self.cache,
+            "block_table": bt,
+            "cache_seqlens": seqlens,
+            "recurrent_states": list(states),
+            "last_tokens_only": 1,
+        }
+        input_ids = torch.tensor([int(t) for t in tokens], dtype=torch.long).view(b, 1)
+        logits = self.model.forward(input_ids, params)
+        if self.rank != self.OUTPUT_RANK or logits is None:
+            return None
+        try:                                 # (the forward ran on every rank: anything here is local)
+            return logits[:, -1, : self.vocab_size]
+        except Exception as exc:
+            raise RankLocalError(f"batch decode logits slice failed on rank 0: {type(exc).__name__}: {exc}") from exc
 
 
 def _prefill(backend, ids: list[int], state, spec: bool, start: int, embeddings=None,
@@ -2041,7 +2173,8 @@ class Rank1Worker:
               # mismatched partials in every MoE all-reduce (wrong output, no error), so rank 0
               # refuses to start on a mismatch
               "moe_tensor_split": bool(getattr(self.backend, "moe_tensor_split", False)),
-              "dspark_tp": bool(getattr(self.backend, "dspark_tp", False))}
+              "dspark_tp": bool(getattr(self.backend, "dspark_tp", False)),
+              "batch_decode": bool(hasattr(self.backend, "forward_batch"))}
         if proto >= PROTO_SESSIONS:
             want_sessions = int(hello.get("sessions", 0) or 0)
             self.page_size = int(getattr(self.backend, "page_size", 256) or 256)
@@ -2116,6 +2249,14 @@ class Rank1Worker:
                     self._round6(msg) if ilv else self._round(msg)
                 elif op == "accept":
                     self._accept6(msg) if ilv else self._accept(msg)
+                elif op == "batch_step" and ilv:
+                    self._batch_step6(msg)
+                elif op == "batch_draft" and ilv:
+                    self._batch_draft6(msg)
+                elif op == "batch_round" and ilv:
+                    self._batch_round6(msg)
+                elif op == "batch_accept" and ilv:
+                    self._batch_accept6(msg)
                 elif op == "end":
                     self._end6(msg) if ilv else self._end(msg)
                 elif op == "spill":
@@ -2589,11 +2730,11 @@ class Rank1Worker:
         state = self.backend.restore(b["entry"][1], start) if b["restore"] is not None \
             else self.backend.new_state()
         if msg.get("draft_win") and getattr(self.backend, "dspark_tp", False):
-            self.backend.set_draft_window(None, start, slot=int(getattr(state, "slot", 0)), n_rows=int(msg.get("draft_win_rows") or 0))
+            self.backend.set_draft_window(None, start, slot=_state_slot(state), n_rows=int(msg.get("draft_win_rows") or 0))
         job = {"req": rid, "state": state, "ids": ids, "n": len(ids) - 1, "position": start,
                "spec": b["spec"], "sid": b["sid"], "alloc": b["alloc"], "embeds": b["embeds"],
                "save": msg.get("save"), "prefilled": False, "fed": 0, "round_k": None,
-               "prompt_len": len(ids) - start}
+               "round_k_max": None, "prompt_len": len(ids) - start}
         self.jobs[rid] = job
         if job["position"] == job["n"]:
             self._prefilled6(job)
@@ -2650,7 +2791,7 @@ class Rank1Worker:
             raise ProtocolError(f"rank 1: draft for request {job['req']} before prefill")
         if job["round_k"] is not None:
             raise ProtocolError("rank 1: draft before previous round's accept")
-        self.backend.draft(int(msg["anchor"]), int(msg["position"]), int(msg["k_cap"]), slot=int(getattr(job["state"], "slot", 0)))
+        self.backend.draft(int(msg["anchor"]), int(msg["position"]), int(msg["k_cap"]), slot=_state_slot(job["state"]))
 
     def _round6(self, msg: dict) -> None:
         job = self._job6(msg, "round")
@@ -2667,6 +2808,7 @@ class Rank1Worker:
         if job["fed"] == 0 and window[0] != job["ids"][-1]:
             raise ProtocolError("rank 1: the first round's anchor must be the prompt's last token")
         job["round_k"] = k
+        job["round_k_max"] = k
         _verify(self.backend, window, job["position"], job["state"], job["alloc"])
         job["fed"] += 1
 
@@ -2680,8 +2822,141 @@ class Rank1Worker:
         self.backend.rewind(job["state"], job["round_k"] - a)
         job["position"] += a + 1
         job["round_k"] = None
+        job["round_k_max"] = None
         if getattr(self.backend, "dspark_tp", False):
-            self.backend.refresh_draft_kv(None, a + 1, job["position"], slot=int(getattr(job["state"], "slot", 0)))
+            self.backend.refresh_draft_kv(None, a + 1, job["position"], slot=_state_slot(job["state"]))
+
+    def _batch_jobs6(self, msg: dict, op: str) -> list[dict]:
+        reqs = msg.get("reqs")
+        if not isinstance(reqs, list) or not reqs:
+            raise ProtocolError(f"rank 1: {op} without non-empty reqs list")
+        if len(set(reqs)) != len(reqs):
+            raise ProtocolError(f"rank 1: duplicate request id in {op} ({reqs})")
+        jobs = []
+        for rid in reqs:
+            job = self.jobs.get(rid)
+            if job is None:
+                raise ProtocolError(f"rank 1: {op} for request {rid!r}, which is not running")
+            jobs.append(job)
+        return jobs
+
+    def _batch_step6(self, msg: dict) -> None:
+        jobs = self._batch_jobs6(msg, "batch_step")
+        raw_tokens = msg.get("tokens")
+        if not isinstance(raw_tokens, list) or len(raw_tokens) != len(jobs):
+            raise ProtocolError(f"rank 1: malformed batch_step tokens ({len(raw_tokens) if isinstance(raw_tokens, list) else None} vs {len(jobs)})")
+        tokens = [int(t) for t in raw_tokens]
+        for job, tok in zip(jobs, tokens):
+            if job["spec"]:
+                raise ProtocolError("rank 1: batch_step during a spec request (mode is fixed per request)")
+            if not job["prefilled"]:
+                raise ProtocolError(f"rank 1: batch_step for request {job['req']} before its prefill completed")
+            if job["fed"] == 0 and tok != job["ids"][-1]:
+                raise ProtocolError("rank 1: the first step must feed the prompt's last token")
+            if tok >= FIRST_MM_EMBEDDING_INDEX:
+                raise ProtocolError("rank 1: dynamic image id in batch_step")
+        self.backend.forward_batch(
+            tokens,
+            [job["position"] for job in jobs],
+            [job["state"] for job in jobs],
+            [job["alloc"] for job in jobs],
+        )
+        for job in jobs:
+            job["position"] += 1
+            job["fed"] += 1
+
+    def _batch_draft6(self, msg: dict) -> None:
+        jobs = self._batch_jobs6(msg, "batch_draft")
+        raw_anchors = msg.get("anchors")
+        raw_positions = msg.get("positions")
+        raw_k_caps = msg.get("k_caps")
+        n = len(jobs)
+        if not (isinstance(raw_anchors, list) and isinstance(raw_positions, list) and isinstance(raw_k_caps, list)
+                and len(raw_anchors) == n and len(raw_positions) == n and len(raw_k_caps) == n):
+            raise ProtocolError("rank 1: malformed batch_draft frame lengths")
+        anchors = [int(x) for x in raw_anchors]
+        positions = [int(x) for x in raw_positions]
+        k_caps = [int(x) for x in raw_k_caps]
+        for job, pos in zip(jobs, positions):
+            if not job["spec"]:
+                raise ProtocolError("rank 1: batch_draft without a spec request")
+            if not job["prefilled"]:
+                raise ProtocolError(f"rank 1: batch_draft for request {job['req']} before prefill")
+            if job["round_k"] is not None:
+                raise ProtocolError("rank 1: batch_draft before previous round's accept")
+            if pos != job["position"]:
+                raise ProtocolError(f"rank 1: batch_draft position {pos} != job position {job['position']}")
+        ring_slots = [int(job["sid"]) for job in jobs]
+        self.backend.draft_batch(anchors, positions, k_caps, ring_slots)
+
+    def _batch_round6(self, msg: dict) -> None:
+        jobs = self._batch_jobs6(msg, "batch_round")
+        raw_ks = msg.get("ks")
+        raw_windows = msg.get("windows")
+        n = len(jobs)
+        if not (isinstance(raw_ks, list) and isinstance(raw_windows, list)
+                and len(raw_ks) == n and len(raw_windows) == n):
+            raise ProtocolError("rank 1: malformed batch_round frame lengths")
+        ks = [int(x) for x in raw_ks]
+        k_max = int(msg["k_max"])
+        block = int(getattr(self.backend, "dspark_block", 5))
+        if not 0 <= k_max <= block or k_max != max(ks):
+            raise ProtocolError(f"rank 1: malformed batch_round k_max={k_max} for ks={ks} (block={block})")
+        windows: list[list[int]] = []
+        for job, k, w in zip(jobs, ks, raw_windows):
+            if not job["spec"]:
+                raise ProtocolError("rank 1: batch_round without a spec request")
+            if not job["prefilled"]:
+                raise ProtocolError(f"rank 1: batch_round for request {job['req']} before its prefill completed")
+            if job["round_k"] is not None:
+                raise ProtocolError("rank 1: batch_round before the previous round's accept")
+            if not isinstance(w, list):
+                raise ProtocolError("rank 1: batch_round window is not a list")
+            w_ints = [int(t) for t in w]
+            if not 0 <= k <= k_max or len(w_ints) != k_max + 1:
+                raise ProtocolError(f"rank 1: malformed batch_round entry (k={k}, k_max={k_max}, window={len(w_ints)})")
+            if job["fed"] == 0 and w_ints[0] != job["ids"][-1]:
+                raise ProtocolError("rank 1: the first round's anchor must be the prompt's last token")
+            windows.append(w_ints)
+        for job, k in zip(jobs, ks):
+            job["round_k"] = k
+            job["round_k_max"] = k_max
+        self.backend.verify_batch(
+            windows,
+            [job["position"] for job in jobs],
+            [job["state"] for job in jobs],
+            [job["alloc"] for job in jobs],
+        )
+        for job in jobs:
+            job["fed"] += 1
+
+    def _batch_accept6(self, msg: dict) -> None:
+        jobs = self._batch_jobs6(msg, "batch_accept")
+        raw_acc = msg.get("accepteds")
+        if not isinstance(raw_acc, list) or len(raw_acc) != len(jobs):
+            raise ProtocolError("rank 1: malformed batch_accept accepteds length")
+        accepteds = [int(a) for a in raw_acc]
+        for job, a in zip(jobs, accepteds):
+            if not job["spec"] or job["round_k"] is None or job["round_k_max"] is None:
+                raise ProtocolError("rank 1: batch_accept without batch_round")
+            if not 0 <= a <= job["round_k"]:
+                raise ProtocolError(f"rank 1: accepted {a} outside 0..{job['round_k']}")
+        positions: list[int] = []
+        slots: list[int] = []
+        ring_slots: list[int] = []
+        acc_rows: list[int] = []
+        for job, a in zip(jobs, accepteds):
+            k_max = int(job["round_k_max"])
+            self.backend.rewind(job["state"], k_max - a)
+            job["position"] += a + 1
+            job["round_k"] = None
+            job["round_k_max"] = None
+            positions.append(job["position"])
+            slots.append(_state_slot(job["state"]))
+            ring_slots.append(int(job["sid"]))
+            acc_rows.append(a + 1)
+        if getattr(self.backend, "dspark_tp", False):
+            self.backend.refresh_draft_kv_batch(None, acc_rows, positions, slots, ring_slots)
 
     def _end6(self, msg: dict) -> None:
         """Settle and release one request, exactly like the proto-5 end, plus the session-
@@ -3082,6 +3357,11 @@ class _Job:
         self.wait = None                      # why it is still pending (status), None = not checked
         self.closed = False
         self.abort = False                    # set by the model thread (shutdown); cancel is the caller's
+        self.ready = None                     # ("step", ...) or ("spec", ...) when parked for batching
+        self._started = False                 # True once gen has run its initial next()
+        self.spec_a_ema = 1.5                 # EMA of accepted drafts/round (adaptive batched k)
+        self.spec_measured = 0                # drafted rounds observed for spec_a_ema
+        self.spec_skip_streak = 0             # consecutive adaptive k=0 rounds before re-probe
         self._ids_arr = None
 
     @property
@@ -3159,7 +3439,7 @@ class TPEngine:
                  session_opts: dict | None = None, disk_opts: dict | None = None,
                  concurrency: int | None = None,
                  on_fatal: Callable[[BaseException], None] | None = None,
-                 image_skip: bool = True):
+                 image_skip: bool = True, batch_decode: bool = True):
         self.backend = backend
         # called once, from the model thread, after a fatal error failed every request: the
         # servers exit rank 0 there (tp_serve/tp3_serve), so the watchdog -- which watches the
@@ -3270,6 +3550,28 @@ class TPEngine:
         self.proto = PROTO_INTERLEAVE if self.concurrency > 1 else (
             PROTO_SESSIONS if self.mgr is not None else PROTO)
         self._interleave = self.proto >= PROTO_INTERLEAVE
+        # Batched multi-session decode (Phase 1 plain + Phase 2 DSpark spec) inside proto 6:
+        # active only when every worker advertised batch_decode, the backend exposes the batch
+        # hooks, and EXL3_TP_BATCH_DECODE (default 1) / EXL3_TP_BATCH_SPEC (default 1) are on.
+        self._batch_decode = bool(
+            self._interleave
+            and batch_decode
+            and env_truthy("EXL3_TP_BATCH_DECODE", True)
+            and hasattr(backend, "forward_batch")
+        )
+        self._batch_spec = bool(
+            self._batch_decode
+            and self.dspark
+            and env_truthy("EXL3_TP_BATCH_SPEC", True)
+            and hasattr(backend, "verify_batch")
+            and hasattr(backend, "draft_batch")
+            and hasattr(backend, "refresh_draft_kv_batch")
+        )
+        self.batch_max = max(2, env_int("EXL3_TP_BATCH_MAX", 6))
+        self.batch_spec_max = max(2, env_int("EXL3_TP_BATCH_SPEC_MAX", 4))
+        self.batch_spec_k = max(0, env_int("EXL3_TP_BATCH_SPEC_K", 0))
+        self.batch_spec_max_m = max(0, env_int("EXL3_TP_BATCH_SPEC_MAX_M", 12))
+        self.batch_spec_adapt = env_truthy("EXL3_TP_BATCH_SPEC_ADAPT", True)
         # prefill rows per chunk while another request is running (a chunk is one scheduler
         # step: smaller chunks keep the other streams moving, at some prefill throughput)
         self.interleave_chunk = max(PAGE_ROWS_MIN, env_int("EXL3_TP_INTERLEAVE_CHUNK", 512))
@@ -3282,14 +3584,22 @@ class TPEngine:
         self._closing = False
         self._fatal: BaseException | None = None
         self.sched_counters = {"admitted": 0, "deferred_conversation": 0, "deferred_pool": 0,
-                               "cancelled_pending": 0, "cancelled_prefill": 0, "switches": 0, "max_active": 0}
+                               "cancelled_pending": 0, "cancelled_prefill": 0, "switches": 0, "max_active": 0,
+                               "batch_steps": 0, "batch_spec_rounds": 0, "batch_tokens": 0}
         self._last_job: "_Job | None" = None
         self._thread = threading.Thread(target=self._sched_main, name="tp-model", daemon=True)
         self._thread.start()
         if self._interleave:
+            batch_desc = (
+                f", batched plain<={self.batch_max}"
+                + (f"/spec<={self.batch_spec_max}"
+                   + (f"(k<={self.batch_spec_k})" if self.batch_spec_k else "")
+                   if self._batch_spec else "")
+                if self._batch_decode else ""
+            )
             self.log(f"tp: interleaved requests on (proto {self.proto}; up to {self.concurrency} "
-                     f"in flight, one model step at a time, fair share by GPU time; prefill "
-                     f"chunks of {self.interleave_chunk} rows while others run)")
+                     f"in flight, fair share by GPU time; prefill "
+                     f"chunks of {self.interleave_chunk} rows while others run{batch_desc})")
 
     # -- vision (rank 0 prepares and ships; rank 1 receives through the control channel)
     def _resolve_image_token(self) -> int | None:
@@ -4135,23 +4445,35 @@ class TPEngine:
                 # Lockstep rule: every stop decision happens after sampling, before the step frame
                 # that would feed the token (proto 4/5: begin already implied the first forward).
                 while True:
-                    if self._interleave and job.cancelled():
-                        reason = "cancelled"
-                        break
-                    _ep0 = time.perf_counter()
-                    if self._interleave or not first:
-                        self.channel.send({"op": "step", "req": rid, "token": cur})
-                    _ep1 = time.perf_counter()
-                    first = False
-                    row = self._settled(lambda: _forward(self.backend, cur, pos, state, None, alloc),
-                                        "decode forward", rid)
-                    _ep2 = time.perf_counter()
+                    if self._batch_decode:
+                        if job.cancelled():
+                            reason = "cancelled"
+                            break
+                        batched_row = yield ("step", cur, pos, state, alloc)
+                    else:
+                        batched_row = None
+                    if batched_row is None:
+                        if self._interleave and job.cancelled():
+                            reason = "cancelled"
+                            break
+                        _ep0 = time.perf_counter()
+                        if self._interleave or not first:
+                            self.channel.send({"op": "step", "req": rid, "token": cur})
+                        _ep1 = time.perf_counter()
+                        first = False
+                        row = self._settled(lambda: _forward(self.backend, cur, pos, state, None, alloc),
+                                            "decode forward", rid)
+                        _ep2 = time.perf_counter()
+                    else:
+                        _ep0 = _ep1 = _ep2 = time.perf_counter()
+                        first = False
+                        row = batched_row
                     pos += 1
                     if t_first is None:
                         t_first = time.perf_counter()
                     token = int(sampler.sample(row))
                     _ep3 = time.perf_counter()
-                    if os.environ.get("EXL3_TP_PROFILE", "0") != "0":
+                    if batched_row is None and os.environ.get("EXL3_TP_PROFILE", "0") != "0":
                         from exllamav3.util import tp_prof as _tp_prof
                         _tp_prof.PROF.record_engine("plain", {
                             "chan_step": (_ep1 - _ep0) * 1e3,
@@ -4178,7 +4500,8 @@ class TPEngine:
                         break
                     cur = token
                     fed.append(token)
-                    yield                    # settled: both ranks ran every forward sent so far
+                    if not self._batch_decode:
+                        yield                    # settled: both ranks ran every forward sent so far
                 committed = fed[:pos]
                 tail = detok.flush()
                 if tail:
@@ -4422,8 +4745,9 @@ class TPEngine:
                     # All stop decisions happen after a round has settled on both ranks (post rewind):
                     # the next frame rank 1 sees is either another round or end, never a half-round.
                     first = True
+                    k = 0
                     while True:
-                        if not first:
+                        if not self._batch_spec and not first:
                             yield            # settled: the previous round's accept/rewind ran on both ranks
                         first = False
                         if job.cancelled():
@@ -4433,78 +4757,93 @@ class TPEngine:
                         if budget <= 0:
                             reason = "max_new_tokens"
                             break
-                        _sp0 = time.perf_counter()
                         k_cap = min(int(spec_k) if spec_k else block, budget - 1)
-                        if getattr(self.backend, "dspark_tp", False):
-                            if k_cap <= 0:
-                                k, drafts = 0, []
-                            else:
-                                self.channel.send({"op": "draft", "req": rid, "anchor": int(anchor),
-                                                   "position": int(position), "k_cap": int(k_cap)})
-                                k, drafts = self._settled(
-                                    lambda: self.backend.draft(anchor, position, k_cap),
-                                    "spec draft", rid)
+                        if self._batch_spec:
+                            batched = yield ("spec", anchor, position, k_cap, state, alloc)
                         else:
-                            k, drafts = self.backend.draft(anchor, position, k_cap)
-                        _sp1 = time.perf_counter()
-                        window = [int(anchor)] + [int(t) for t in drafts]
-                        self.channel.send({"op": "round", "req": rid, "k": int(k), "window": window})
-                        _sp2 = time.perf_counter()
-                        try:
-                            logits, vparams = self._settled(
-                                lambda: _verify(self.backend, window, position, state, alloc),
-                                "spec verify", rid)
-                        except RankDesync:
-                            raise            # fatal: the peers sit in a collective; nothing to settle
-                        except BaseException:
-                            # a failure the ranks survive (RankLocalError, or any error at C=1):
-                            # rank 1 verified and waits for this round's accept -- settle it
-                            self.channel.send({"op": "accept", "req": rid, "accepted": 0})
-                            self.backend.rewind(state, k)
-                            raise
-                        _sp3 = time.perf_counter()
-                        rounds += 1
-                        drafted_total += k
-                        try:
-                            if logits is None:
-                                raise RuntimeError("spec verify returned no logits on the output rank")
-                            if sampler is not None and sampler.stochastic:
-                                a, bonus = _accept_sampled(logits, drafts, k, sampler)
+                            batched = None
+                        if batched is None:
+                            if job.cancelled():
+                                reason = "cancelled"
+                                break
+                            _sp0 = time.perf_counter()
+                            if getattr(self.backend, "dspark_tp", False):
+                                if k_cap <= 0:
+                                    k, drafts = 0, []
+                                else:
+                                    self.channel.send({"op": "draft", "req": rid, "anchor": int(anchor),
+                                                       "position": int(position), "k_cap": int(k_cap)})
+                                    k, drafts = self._settled(
+                                        lambda: self.backend.draft(anchor, position, k_cap),
+                                        "spec draft", rid)
                             else:
-                                greedy = logits.argmax(dim=-1).tolist()
-                                a = 0
-                                while a < k and int(drafts[a]) == greedy[a]:
-                                    a += 1
-                                bonus = int(greedy[a])
-                        except BaseException:
-                            # every rank ran the verify and rank 1 now waits for this round's accept:
-                            # settle it (accept nothing, rewind the whole window on both ranks) so the
-                            # end frame finds a settled round -- this request fails, rank 1 lives on
-                            self.channel.send({"op": "accept", "req": rid, "accepted": 0})
-                            self.backend.rewind(state, k)
-                            raise
-                        _sp4 = time.perf_counter()
-                        self.channel.send({"op": "accept", "req": rid, "accepted": int(a)})
-                        _sp5 = time.perf_counter()
-                        self.backend.rewind(state, k - a)
-                        _sp6 = time.perf_counter()
-                        position += a + 1
-                        seq += [int(t) for t in drafts[:a]] + [int(bonus)]
-                        accepted_total += a
-                        self.backend.refresh_draft_kv((vparams or {}).get("export_states"), a + 1, position)
-                        _sp7 = time.perf_counter()
-                        if os.environ.get("EXL3_TP_PROFILE", "0") != "0":
-                            from exllamav3.util import tp_prof as _tp_prof
-                            _tp_prof.PROF.record_engine(f"spec_w{len(window)}", {
-                                "draft": (_sp1 - _sp0) * 1e3,
-                                "chan_round": (_sp2 - _sp1) * 1e3,
-                                "verify": (_sp3 - _sp2) * 1e3,
-                                "accept_sample": (_sp4 - _sp3) * 1e3,
-                                "chan_accept": (_sp5 - _sp4) * 1e3,
-                                "rewind": (_sp6 - _sp5) * 1e3,
-                                "refresh_draft_kv": (_sp7 - _sp6) * 1e3,
-                                "total_round": (_sp7 - _sp0) * 1e3,
-                            })
+                                k, drafts = self.backend.draft(anchor, position, k_cap)
+                            _sp1 = time.perf_counter()
+                            window = [int(anchor)] + [int(t) for t in drafts]
+                            self.channel.send({"op": "round", "req": rid, "k": int(k), "window": window})
+                            _sp2 = time.perf_counter()
+                            try:
+                                logits, vparams = self._settled(
+                                    lambda: _verify(self.backend, window, position, state, alloc),
+                                    "spec verify", rid)
+                            except RankDesync:
+                                raise            # fatal: the peers sit in a collective; nothing to settle
+                            except BaseException:
+                                # a failure the ranks survive (RankLocalError, or any error at C=1):
+                                # rank 1 verified and waits for this round's accept -- settle it
+                                self.channel.send({"op": "accept", "req": rid, "accepted": 0})
+                                self.backend.rewind(state, k)
+                                raise
+                            _sp3 = time.perf_counter()
+                            rounds += 1
+                            drafted_total += k
+                            try:
+                                if logits is None:
+                                    raise RuntimeError("spec verify returned no logits on the output rank")
+                                if sampler is not None and sampler.stochastic:
+                                    a, bonus = _accept_sampled(logits, drafts, k, sampler)
+                                else:
+                                    greedy = logits.argmax(dim=-1).tolist()
+                                    a = 0
+                                    while a < k and int(drafts[a]) == greedy[a]:
+                                        a += 1
+                                    bonus = int(greedy[a])
+                            except BaseException:
+                                # every rank ran the verify and rank 1 now waits for this round's accept:
+                                # settle it (accept nothing, rewind the whole window on both ranks) so the
+                                # end frame finds a settled round -- this request fails, rank 1 lives on
+                                self.channel.send({"op": "accept", "req": rid, "accepted": 0})
+                                self.backend.rewind(state, k)
+                                raise
+                            _sp4 = time.perf_counter()
+                            self.channel.send({"op": "accept", "req": rid, "accepted": int(a)})
+                            _sp5 = time.perf_counter()
+                            self.backend.rewind(state, k - a)
+                            _sp6 = time.perf_counter()
+                            position += a + 1
+                            seq += [int(t) for t in drafts[:a]] + [int(bonus)]
+                            accepted_total += a
+                            self.backend.refresh_draft_kv((vparams or {}).get("export_states"), a + 1, position)
+                            _sp7 = time.perf_counter()
+                            if os.environ.get("EXL3_TP_PROFILE", "0") != "0":
+                                from exllamav3.util import tp_prof as _tp_prof
+                                _tp_prof.PROF.record_engine(f"spec_w{len(window)}", {
+                                    "draft": (_sp1 - _sp0) * 1e3,
+                                    "chan_round": (_sp2 - _sp1) * 1e3,
+                                    "verify": (_sp3 - _sp2) * 1e3,
+                                    "accept_sample": (_sp4 - _sp3) * 1e3,
+                                    "chan_accept": (_sp5 - _sp4) * 1e3,
+                                    "rewind": (_sp6 - _sp5) * 1e3,
+                                    "refresh_draft_kv": (_sp7 - _sp6) * 1e3,
+                                    "total_round": (_sp7 - _sp0) * 1e3,
+                                })
+                        else:
+                            k, drafts, a, bonus = batched
+                            rounds += 1
+                            drafted_total += k
+                            position += a + 1
+                            seq += [int(t) for t in drafts[:a]] + [int(bonus)]
+                            accepted_total += a
                         # Emit the round's tokens; eos/stop/max cut inside the round are safe: both
                         # ranks already settled (rewind done), the state is discarded at end anyway.
                         done = False
@@ -4617,6 +4956,16 @@ class TPEngine:
                         self._cancel_everything()
                     if self._pending_dirty:
                         self._admit_pending()
+                        # Drain jobs that arrived in _inbox during admission prefills so
+                        # simultaneous HTTP bursts batch together from decode step #1.
+                        while self._batch_decode and not closing and len(self._active) < self.concurrency:
+                            with self._cv:
+                                if not self._inbox:
+                                    break
+                                self._pending.extend(self._inbox)
+                                self._inbox.clear()
+                                self._pending_dirty = True
+                            self._admit_pending()
                     if self._active:
                         self._step_one()
                     elif closing and not self._pending:
@@ -4695,13 +5044,20 @@ class TPEngine:
         self._req = job.ctx
         self._bind_state(job.state)
 
-    def _resume(self, job: _Job) -> None:
+    def _resume(self, job: _Job, send_val=None, throw_exc: BaseException | None = None) -> None:
         """One step of `job` (its admission step included). A job that ends here is retired
         and its stats delivered; an exception fails it, and a fatal one every other job too."""
         self._bind_job(job)
+        job.ready = None
         t = time.perf_counter()
         try:
-            next(job.gen)
+            if throw_exc is not None:
+                ready = job.gen.throw(throw_exc)
+            elif not job._started:
+                job._started = True
+                ready = next(job.gen)
+            else:
+                ready = job.gen.send(send_val)
         except StopIteration as stop:
             job.vtime += time.perf_counter() - t
             self._retire(job)
@@ -4713,6 +5069,7 @@ class TPEngine:
                 self._latch_fatal(exc, culprit=job)
             job.deliver(exc)
             return
+        job.ready = ready
         job.vtime += time.perf_counter() - t
         job.steps += 1
 
@@ -4721,12 +5078,289 @@ class TPEngine:
             self._active.remove(job)
         job.gen = None
         job.state = None
+        job.ready = None
         self._pending_dirty = True
 
     def _step_one(self) -> None:
-        """Fair share by model time: the running job that has used the least goes next."""
-        job = min(self._active, key=lambda j: (j.vtime, j.rid))
-        self._resume(job)
+        """Fair share by model time: the running job that has used the least goes next.
+        When multiple active jobs are parked at the same decode boundary ("step" or "spec"),
+        execute them together in one batched forward / spec round across all ranks."""
+        if self._batch_decode:
+            for j in list(self._active):
+                if j.ready is not None and j.cancelled():
+                    self._resume(j, send_val=None)
+            if not self._active:
+                return
+        winner = min(self._active, key=lambda j: (j.vtime, j.rid))
+        if winner.ready is None:
+            self._resume(winner)
+            return
+        kind = winner.ready[0]
+        if kind == "step" and self._batch_decode:
+            ready = sorted(
+                (j for j in self._active if j.ready is not None and j.ready[0] == "step"),
+                key=lambda j: (j.vtime, j.rid),
+            )
+            if len(ready) >= 2:
+                self._step_batch_plain(ready[: self.batch_max])
+                return
+        elif kind == "spec" and self._batch_spec:
+            ready = sorted(
+                (j for j in self._active if j.ready is not None and j.ready[0] == "spec"),
+                key=lambda j: (j.vtime, j.rid),
+            )
+            if len(ready) >= 2:
+                self._step_batch_spec(ready[: self.batch_spec_max])
+                return
+        self._resume(winner, send_val=None)
+
+    def _step_batch_plain(self, batch: list[_Job]) -> None:
+        """Advance B plain-decode jobs together in one trunk forward across all ranks."""
+        t0 = time.perf_counter()
+        reqs = [j.rid for j in batch]
+        tokens = [int(j.ready[1]) for j in batch]
+        positions = [int(j.ready[2]) for j in batch]
+        states = [j.ready[3] for j in batch]
+        allocs = [j.ready[4] for j in batch]
+        b = len(batch)
+        try:
+            self.channel.send({"op": "batch_step", "reqs": reqs, "tokens": tokens})
+            logits = self._settled(
+                lambda: self.backend.forward_batch(tokens, positions, states, allocs),
+                "batch decode forward", reqs)
+        except BaseException as exc:                                    # noqa: BLE001
+            if _is_fatal(exc):
+                self._latch_fatal(exc)
+                return
+            for j in batch:
+                if j in self._active:
+                    self._resume(j, throw_exc=exc)
+            return
+        dt = time.perf_counter() - t0
+        share = dt / b
+        self.sched_counters["batch_steps"] += 1
+        self.sched_counters["batch_tokens"] += b
+        if os.environ.get("EXL3_TP_PROFILE", "0") != "0":
+            from exllamav3.util import tp_prof as _tp_prof
+            _tp_prof.PROF.record_engine(f"batch_plain_b{b}", {"total_step": dt * 1e3})
+        for i, j in enumerate(batch):
+            if j not in self._active:
+                continue
+            j.vtime += share
+            self._resume(j, send_val=logits[i])
+
+    def _step_batch_spec(self, batch: list[_Job]) -> None:
+        """Advance B speculative-decode jobs together: batched draft -> padded batched verify
+        -> per-stream greedy/sampled accept -> batched rewind & drafter KV refresh."""
+        t0 = time.perf_counter()
+        b = len(batch)
+        reqs = [j.rid for j in batch]
+        anchors = [int(j.ready[1]) for j in batch]
+        positions = [int(j.ready[2]) for j in batch]
+        raw_k_caps = [int(j.ready[3]) for j in batch]
+        states = [j.ready[4] for j in batch]
+        allocs = [j.ready[5] for j in batch]
+        slots = [_state_slot(st) for st in states]
+        ring_slots = [
+            int(alloc.sid) if alloc is not None else (int(j.ctx.session.sid) if j.ctx is not None else sl)
+            for j, alloc, sl in zip(batch, allocs, slots)
+        ]
+        block = int(self.backend.dspark_block)
+        max_safe_k = min(
+            (alloc.tokens - pos - 1 for pos, alloc in zip(positions, allocs) if alloc is not None),
+            default=block,
+        )
+        max_safe_k = max(0, min(block, max_safe_k))
+        k_caps = []
+        auto_k_budget = (
+            max(1, min(3, (self.batch_spec_max_m // b) - 1))
+            if (self.batch_spec_k == 0 and self.batch_spec_max_m > 0)
+            else block
+        )
+        for kc in raw_k_caps:
+            eff = min(kc, max_safe_k)
+            if self.batch_spec_k > 0:
+                eff = min(eff, self.batch_spec_k)
+            else:
+                eff = min(eff, auto_k_budget)
+            k_caps.append(max(0, eff))
+        adapt_skip = False
+        if (
+            self.batch_spec_adapt
+            and self.batch_spec_k == 0
+            and b >= 3
+            and max(k_caps) > 0
+            and all(j.spec_measured >= 3 for j in batch)
+            and max(j.spec_skip_streak for j in batch) < 8
+        ):
+            mean_a = sum(j.spec_a_ema for j in batch) / b
+            thresh = 0.75 if b == 3 else 0.90
+            if mean_a < thresh:
+                k_caps = [0] * b
+                adapt_skip = True
+
+        # 1. Batched draft
+        _sp0 = time.perf_counter()
+        try:
+            if max(k_caps) <= 0:
+                ks = [0] * b
+                drafts_list = [[] for _ in range(b)]
+            elif getattr(self.backend, "dspark_tp", False):
+                self.channel.send({"op": "batch_draft", "reqs": reqs, "anchors": anchors,
+                                   "positions": positions, "k_caps": k_caps})
+                ks, drafts_list = self._settled(
+                    lambda: self.backend.draft_batch(anchors, positions, k_caps, ring_slots),
+                    "batch spec draft", reqs)
+            else:
+                ks, drafts_list = self.backend.draft_batch(anchors, positions, k_caps, ring_slots)
+        except BaseException as exc:                                    # noqa: BLE001
+            if _is_fatal(exc):
+                self._latch_fatal(exc)
+                return
+            for j in batch:
+                if j in self._active:
+                    self._resume(j, throw_exc=exc)
+            return
+        ks = [max(0, min(int(k), int(kc))) for k, kc in zip(ks, k_caps)]
+        drafts_list = [[int(t) for t in ds[:k]] for ds, k in zip(drafts_list, ks)]
+        k_max = max(ks)
+        windows = []
+        for i in range(b):
+            w = [anchors[i]] + drafts_list[i]
+            if len(w) < k_max + 1:
+                w = w + [anchors[i]] * (k_max + 1 - len(w))
+            windows.append(w)
+        _sp1 = time.perf_counter()
+
+        # 2. Batched verify
+        try:
+            self.channel.send({"op": "batch_round", "reqs": reqs, "ks": ks,
+                               "k_max": k_max, "windows": windows})
+            _sp2 = time.perf_counter()
+            logits, vparams = self._settled(
+                lambda: self.backend.verify_batch(windows, positions, states, allocs),
+                "batch spec verify", reqs)
+        except BaseException as exc:                                    # noqa: BLE001
+            if _is_fatal(exc):
+                self._latch_fatal(exc)
+                return
+            # RankLocalError after verify_batch ran on every rank: settle all B streams cleanly
+            try:
+                self.channel.send({"op": "batch_accept", "reqs": reqs, "accepteds": [0] * b})
+                for st in states:
+                    self.backend.rewind(st, k_max)
+                try:
+                    self.backend.refresh_draft_kv_batch(
+                        None, [1] * b, [p + 1 for p in positions], slots, ring_slots)
+                except Exception:                                       # noqa: BLE001
+                    pass
+            except BaseException as settle_exc:                         # noqa: BLE001
+                self._latch_fatal(settle_exc)
+                return
+            for j in batch:
+                if j in self._active:
+                    self._resume(j, throw_exc=exc)
+            return
+        _sp3 = time.perf_counter()
+
+        # 3. Per-stream greedy / speculative-sampling accept
+        try:
+            if logits is None:
+                raise RuntimeError("batch spec verify returned no logits on the output rank")
+            accepteds: list[int] = []
+            bonuses: list[int] = []
+            all_greedy = all(j.sampler is None or not j.sampler.stochastic for j in batch)
+            if all_greedy and hasattr(logits, "argmax"):
+                greedy_all = logits.argmax(dim=-1).tolist()
+                for i in range(b):
+                    ki = ks[i]
+                    di = drafts_list[i]
+                    gi = greedy_all[i]
+                    a = 0
+                    while a < ki and int(di[a]) == int(gi[a]):
+                        a += 1
+                    accepteds.append(a)
+                    bonuses.append(int(gi[a]))
+            else:
+                for i, j in enumerate(batch):
+                    ki = ks[i]
+                    di = drafts_list[i]
+                    li = logits[i, : ki + 1]
+                    if j.sampler is not None and j.sampler.stochastic:
+                        a, bonus = _accept_sampled(li, di, ki, j.sampler)
+                    else:
+                        greedy = li.argmax(dim=-1).tolist()
+                        a = 0
+                        while a < ki and int(di[a]) == int(greedy[a]):
+                            a += 1
+                        bonus = int(greedy[a])
+                    accepteds.append(a)
+                    bonuses.append(bonus)
+        except BaseException as exc:                                    # noqa: BLE001
+            try:
+                self.channel.send({"op": "batch_accept", "reqs": reqs, "accepteds": [0] * b})
+                for st in states:
+                    self.backend.rewind(st, k_max)
+                try:
+                    self.backend.refresh_draft_kv_batch(
+                        (vparams or {}).get("export_states"), [1] * b,
+                        [p + 1 for p in positions], slots, ring_slots)
+                except Exception:                                       # noqa: BLE001
+                    pass
+            except BaseException as settle_exc:                         # noqa: BLE001
+                self._latch_fatal(settle_exc)
+                return
+            for j in batch:
+                if j in self._active:
+                    self._resume(j, throw_exc=exc)
+            return
+        _sp4 = time.perf_counter()
+
+        # 4. Batched accept + rewind (k_max - a_i) + batched drafter KV refresh
+        new_positions = [positions[i] + accepteds[i] + 1 for i in range(b)]
+        acc_rows = [accepteds[i] + 1 for i in range(b)]
+        try:
+            self.channel.send({"op": "batch_accept", "reqs": reqs, "accepteds": accepteds})
+            _sp5 = time.perf_counter()
+            for i, st in enumerate(states):
+                self.backend.rewind(st, k_max - accepteds[i])
+            _sp6 = time.perf_counter()
+            self.backend.refresh_draft_kv_batch(
+                (vparams or {}).get("export_states"), acc_rows, new_positions, slots, ring_slots)
+        except BaseException as exc:                                    # noqa: BLE001
+            self._latch_fatal(exc)
+            return
+        _sp7 = time.perf_counter()
+
+        dt = _sp7 - t0
+        share = dt / b
+        for i, j in enumerate(batch):
+            if adapt_skip:
+                j.spec_skip_streak += 1
+            elif ks[i] > 0:
+                a_i = float(accepteds[i])
+                j.spec_a_ema = a_i if j.spec_measured == 0 else (0.65 * j.spec_a_ema + 0.35 * a_i)
+                j.spec_measured += 1
+                j.spec_skip_streak = 0
+        self.sched_counters["batch_spec_rounds"] += 1
+        self.sched_counters["batch_tokens"] += sum(acc_rows)
+        if os.environ.get("EXL3_TP_PROFILE", "0") != "0":
+            from exllamav3.util import tp_prof as _tp_prof
+            _tp_prof.PROF.record_engine(f"batch_spec_b{b}_w{k_max + 1}", {
+                "draft": (_sp1 - _sp0) * 1e3,
+                "chan_round": (_sp2 - _sp1) * 1e3,
+                "verify": (_sp3 - _sp2) * 1e3,
+                "accept_sample": (_sp4 - _sp3) * 1e3,
+                "chan_accept": (_sp5 - _sp4) * 1e3,
+                "rewind": (_sp6 - _sp5) * 1e3,
+                "refresh_draft_kv": (_sp7 - _sp6) * 1e3,
+                "total_round": dt * 1e3,
+            })
+        for i, j in enumerate(batch):
+            if j not in self._active:
+                continue
+            j.vtime += share
+            self._resume(j, send_val=(ks[i], drafts_list[i], accepteds[i], bonuses[i]))
 
     def _admit_pending(self) -> None:
         """Admit what can run, in arrival order. A job waiting for its own conversation is
@@ -4880,8 +5514,9 @@ class TPEngine:
                            "model_s": round(j.vtime, 3), "age_s": round(now - j.t_submit, 3)})
         pending = [{"wait": j.wait or "slot", "prompt_tokens": len(j.ids),
                     "queued_s": round(now - j.t_submit, 3)} for j in self._pending]
-        return {"proto": self.proto, "concurrency": self.concurrency, "active": active,
-                "pending": pending, "counters": dict(self.sched_counters),
+        return {"proto": self.proto, "concurrency": self.concurrency,
+                "batch_decode": self._batch_decode, "batch_spec": self._batch_spec,
+                "active": active, "pending": pending, "counters": dict(self.sched_counters),
                 "fatal": None if self._fatal is None else f"{type(self._fatal).__name__}: {self._fatal}"}
 
     async def generate(self, prompt: str, *, max_tokens: int, temperature: float, top_p: float,

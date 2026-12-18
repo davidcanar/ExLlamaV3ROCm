@@ -1,0 +1,506 @@
+From e25c5d8432faaea69e56c92af074767a0b8f7325 Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Thu, 17 Dec 2026 22:09:31 -0700
+Subject: [PATCH] DS4.1 batched multi-session decode and batched TP-split
+ DSpark drafter
+
+Add batched projection fastpath for V4.1/FP8 DSV4Attention (EXL3_DSV4_BATCH_PROJ=1), lift RDNA FP8 GEMV cutoff from 16 to 32 (EXL3_FP8_GEMV_MAX_M=32), split batched export_states per recurrent slot in mp_model_forward, and add mp_dspark_tp_draft_batch / mp_dspark_tp_update_kv_batch with x[:, :s_run] lm_head slicing and cached scratch buffers.
+---
+ exllamav3/exllamav3_ext/rocm/fp8_rdna.cu  |   8 +-
+ exllamav3/model/model_tp_dspark.py        | 230 ++++++++++++++++++++++
+ exllamav3/model/model_tp_fn.py            |  20 +-
+ exllamav3/modules/arch_specific/dspark.py |   2 +-
+ exllamav3/modules/dsv4.py                 |  91 ++++++++-
+ exllamav3/modules/mlp.py                  |   6 +-
+ exllamav3/modules/quant/fp8.py            |   2 +-
+ 7 files changed, 349 insertions(+), 10 deletions(-)
+
+diff --git a/exllamav3/exllamav3_ext/rocm/fp8_rdna.cu b/exllamav3/exllamav3_ext/rocm/fp8_rdna.cu
+index 2f4da021..9c350a39 100644
+--- a/exllamav3/exllamav3_ext/rocm/fp8_rdna.cu
++++ b/exllamav3/exllamav3_ext/rocm/fp8_rdna.cu
+@@ -10,6 +10,7 @@
+ #include "../util.cuh"
+ 
+ #include <cstdint>
++#include <cstdlib>
+ 
+ namespace {
+ 
+@@ -965,7 +966,12 @@ void rocm_fp8_gated_mlp
+ 
+     c10::optional<at::Tensor> no_bias = c10::nullopt;
+ 
+-    if (M <= 16 && (H % 16 == 0) && (I % 16 == 0) && block_k >= 16)
++    static const int fp8_gemv_max_m = [] {
++        const char* e = std::getenv("EXL3_FP8_GEMV_MAX_M");
++        int v = (e && e[0]) ? std::atoi(e) : 32;
++        return v > 0 ? v : 32;
++    }();
++    if (M <= fp8_gemv_max_m && (H % 16 == 0) && (I % 16 == 0) && block_k >= 16)
+     {
+         rocm_fp8_gemv(x2, gu_w, gu_scale, gu_v, no_bias, block_n, block_k, false);
+         rocm_mxfp4_swiglu_fp16(gu_v, act_v, act_limit);
+diff --git a/exllamav3/model/model_tp_dspark.py b/exllamav3/model/model_tp_dspark.py
+index eaaddbca..18f0f94e 100644
+--- a/exllamav3/model/model_tp_dspark.py
++++ b/exllamav3/model/model_tp_dspark.py
+@@ -964,6 +964,236 @@ def mp_dspark_tp_clear_ring(
+     return None
+ 
+ 
++def mp_dspark_tp_draft_batch(
++    local_context: dict,
++    anchors: list[int],
++    positions: list[int],
++    k_caps: list[int],
++    ring_slots: list[int],
++) -> tuple[list[int], list[list[int]]]:
++    """Run one batched TP-split DSpark draft pass for B streams in lockstep across all ranks.
++
++    Reads the 3 MTP layers' weights and sharded lm_head ONCE across all B * block_size rows,
++    and runs at most max(k_caps) exact FP32 odl_ar3 Markov all-reduces total (B * world * 2
++    floats each — e.g. 96 bytes at B=4, W=3). Returns (ks, drafts_list) on rank 0, ([], [])
++    on non-output ranks so workers return immediately without confidence/host sync."""
++    B = len(anchors)
++    if B == 0:
++        return [], []
++    st = local_context["dspark_tp"]
++    if B == 1 or st.get("is_dflash_dspark", False):
++        ks_f, ds_f = [], []
++        is_out = (st["rank"] == st["output_rank"])
++        for a, pos, kc, rs in zip(anchors, positions, k_caps, ring_slots):
++            k, d = mp_dspark_tp_draft(local_context, int(a), int(pos), int(kc), int(rs))
++            if is_out:
++                ks_f.append(k)
++                ds_f.append(d)
++        return (ks_f, ds_f) if is_out else ([], [])
++
++    st = local_context["dspark_tp"]
++    backend = local_context["backend"]
++    dev = st["device"]
++    rank = st["rank"]
++    world_size = st["world_size"]
++    is_out_rank = (rank == st["output_rank"])
++    s = st["block_size"]
++    s_run = max(0, min(s, max(int(k) for k in k_caps)))
++    if s_run == 0:
++        return ([0] * B, [[] for _ in range(B)]) if is_out_rank else ([], [])
++
++    n_rings = len(st["draft_bts"])
++    bt = torch.cat([st["draft_bts"][int(rs) % n_rings] for rs in ring_slots], dim = 0).contiguous()
++    pos_cpu = torch.tensor([int(p) for p in positions], dtype = torch.int32)
++
++    dparams = {
++        "attn_mode": "flash_attn",
++        "backend": backend,
++        "cache": st["draft_cache"],
++        "block_table": bt,
++        "cache_seqlens": pos_cpu,
++        "hc_pre": None,
++    }
++
++    fwd = st["fwd_modules"]
++    n_fwd = len(fwd)
++    prenorm = None
++
++    emb_w = st["emb_weight"]
++    if emb_w is not None:
++        noise_id = int(st["input_layer"].noise_token_id)
++        in_ids = torch.full((B, s), noise_id, dtype = torch.long)
++        for i, a in enumerate(anchors):
++            in_ids[i, 0] = int(a)
++        x = emb_w[in_ids].to(dev, non_blocking = True).float().unsqueeze(2).repeat(1, 1, st["hc_mult"], 1)
++    else:
++        x = fwd[0].forward(torch.tensor([int(a) for a in anchors], dtype = torch.long).view(B, 1), dparams)
++
++    for i in range(1, n_fwd):
++        m = fwd[i]
++        x = m.prepare_for_device(x, dparams)
++        if i == n_fwd - 1 and is_out_rank:
++            prenorm = x.clone()
++        x = m.forward(x, dparams)
++
++    lm = st["trunk_head"]
++    v_len = st["v_len"]
++    head_a = st["head_a"]
++    if v_len > 0:
++        x_head = x[:, :s_run, :].contiguous() if s_run < s else x
++        logits_local = lm.forward(lm.prepare_for_device(x_head, dparams), dparams)[:, :, :v_len].float()
++    else:
++        logits_local = None
++
++    w1 = st["markov_w1_dev"]
++    w2 = st["markov_w2_shard"]
++    bbufs = st.setdefault("batch_bufs", {})
++    bufs = bbufs.get(B)
++    if bufs is None:
++        ar_buf_b = torch.zeros((B, world_size * 2), dtype = torch.float32, device = dev)
++        out_full = torch.empty((B, s + 1), dtype = torch.long, device = dev)
++        bufs = (ar_buf_b, out_full)
++        bbufs[B] = bufs
++    else:
++        ar_buf_b, out_full = bufs
++    out = out_full[:, : s_run + 1]
++    out[:, 0] = torch.tensor([int(a) for a in anchors], dtype = torch.long, device = dev)
++    embs = [] if is_out_rank else None
++
++    for step in range(s_run):
++        emb = F.embedding(out[:, step], w1).half()          # (B, 256)
++        if is_out_rank:
++            embs.append(emb)
++        ar_buf_b.zero_()
++        if v_len > 0:
++            bias = w2.forward(emb.unsqueeze(1), dparams)[:, 0, :v_len].float()  # (B, v_len)
++            row = logits_local[:, step, :] + bias
++            max_val, max_idx = row.max(dim = -1)
++            ar_buf_b[:, 2 * rank] = max_val
++            ar_buf_b[:, 2 * rank + 1] = (max_idx + head_a).float()
++        else:
++            ar_buf_b[:, 2 * rank] = -1e38
++            ar_buf_b[:, 2 * rank + 1] = 0.0
++        backend.all_reduce_fp32_exact(ar_buf_b.view(-1))
++        winners = ar_buf_b[:, 0::2].argmax(dim = -1)        # (B,)
++        out[:, step + 1] = ar_buf_b.gather(1, (winners * 2 + 1).unsqueeze(1)).squeeze(1).long()
++
++    if not is_out_rank:
++        return [], []
++
++    me = torch.stack(embs, dim = 1)                         # (B, s_run, 256)
++    conf = st["confidence"].forward(torch.cat((prenorm[:, :s_run].half(), me), dim = -1), dparams)
++    cs = torch.sigmoid(conf.float().squeeze(-1))            # (B, s_run)
++    keep = cs >= st["conf_threshold"]
++    conf_lens = torch.cumprod(keep.to(torch.int32), dim = 1).sum(dim = 1).tolist()
++    out_rows = out[:, 1 : 1 + s_run].tolist()
++
++    ks: list[int] = []
++    drafts_list: list[list[int]] = []
++    for i in range(B):
++        k = max(0, min(s_run, int(conf_lens[i]), int(k_caps[i])))
++        ks.append(k)
++        drafts_list.append([int(t) for t in out_rows[i][:k]])
++    return ks, drafts_list
++
++
++def mp_dspark_tp_update_kv_batch(
++    local_context: dict,
++    positions: list[int],
++    slots: list[int],
++    accepteds: list[int],
++    ring_slots: list[int],
++) -> None:
++    """Batch-refresh THIS rank's draft_cache rings for B streams after a batched verify.
++
++    Pops each stream's exported tap slice from `last_export_states[slots[i]]`, concatenates
++    all accepted rows across the B streams so `main_proj` + `main_norm` + `fused_update_wkv`
++    run ONCE, then writes each stream's rows into its own drafter ring at `positions[i] - accepteds[i]`."""
++    B = len(slots)
++    if B == 0:
++        return None
++    st = local_context["dspark_tp"]
++    if B == 1 or st.get("is_dflash_dspark", False):
++        for pos, sl, acc, rs in zip(positions, slots, accepteds, ring_slots):
++            mp_dspark_tp_update_kv(local_context, int(pos), int(sl), int(acc), int(rs))
++        return None
++
++    st = local_context["dspark_tp"]
++    dev = st["device"]
++    export_map = local_context.get("last_export_states")
++    n_rings = len(st["draft_bts"])
++
++    items = []
++    for i in range(B):
++        sl = int(slots[i])
++        acc = int(accepteds[i])
++        taps = export_map.pop(sl, None) if export_map is not None else None
++        if not taps:
++            raise RuntimeError(f"dspark_tp: missing exported trunk taps for slot {sl} at pos {positions[i]}")
++        if acc <= 0:
++            continue
++        cropped = [to_dev(t[:, :acc], dev) for t in taps]
++        th_i = torch.cat(cropped, dim = -1)                 # (1, acc, n_taps * H)
++        write_pos = int(positions[i]) - acc
++        rs = int(ring_slots[i]) % n_rings
++        items.append((th_i, acc, write_pos, rs))
++
++    if not items:
++        return None
++
++    th_all = torch.cat([it[0] for it in items], dim = 1)    # (1, total_acc, n_taps * H)
++    main_x_all = st["input_layer"].project_taps(th_all, {})
++
++    fused_wkv = st.get("fused_update_wkv")
++    if fused_wkv is not None:
++        from ..ext import exllamav3_ext as ext
++        from ..util.rope import RopeStyle
++        from ..modules.arch_specific.dspark import dspark_fp8_kv, fp8_fake_quant_
++        kv_all = fused_wkv.forward(main_x_all, {})          # (1, total_acc, n_attn * D)
++        off = 0
++        for _, acc, write_pos, rs in items:
++            bt = st["draft_bts"][rs]
++            p_idx = st["pos_ring_idx"]
++            st["pos_ring_idx"] = (p_idx + 1) & 63
++            pos_cpu = st["pos_ring"][p_idx]
++            pos_cpu[0] = int(write_pos)
++            pos_dev = st["pos_dev_ring"][p_idx]
++            pos_dev.copy_(pos_cpu, non_blocking = True)
++            kv_slice = kv_all[:, off : off + acc, :]
++            off += acc
++            for idx_a, attn in enumerate(st["attn_modules"]):
++                D, rd = attn.head_dim, attn.rope_head_dim
++                kv_i = kv_slice[:, :, idx_a * D : (idx_a + 1) * D].contiguous().view(1, acc, 1, D)
++                ext.rope(
++                    kv_i, kv_i, None, None,
++                    attn._rope_type(), 0, pos_dev, None,
++                    int(RopeStyle.GPTJ), 1.0, attn.kv_norm_w, None,
++                    attn.rms_norm_eps, 0.0, 0.0, 0, 1, D - rd,
++                )
++                if dspark_fp8_kv:
++                    fp8_fake_quant_(kv_i[..., : D - rd])
++                kl = st["draft_cache"].layers[(attn.layer_idx, 0)]
++                kl.write_rows(kv_i.view(1, acc, D), pos_dev, bt)
++    else:
++        off = 0
++        for _, acc, write_pos, rs in items:
++            bt = st["draft_bts"][rs]
++            p_idx = st["pos_ring_idx"]
++            st["pos_ring_idx"] = (p_idx + 1) & 63
++            pos_cpu = st["pos_ring"][p_idx]
++            pos_cpu[0] = int(write_pos)
++            mx_i = main_x_all[:, off : off + acc, :].contiguous()
++            off += acc
++            params = {
++                "cache": st["draft_cache"],
++                "block_table": bt,
++                "cache_seqlens": pos_cpu,
++            }
++            for attn in st["attn_modules"]:
++                attn.update_kv_rows(mx_i, params)
++    return None
++
++
+ def _window_rows(bt_cpu: torch.Tensor, position: int, window_rows: int) -> torch.Tensor | None:
+     lo = max(0, int(position) - int(window_rows))
+     if int(position) <= lo:
+diff --git a/exllamav3/model/model_tp_fn.py b/exllamav3/model/model_tp_fn.py
+index 1978bf6f..8af63cf9 100644
+--- a/exllamav3/model/model_tp_fn.py
++++ b/exllamav3/model/model_tp_fn.py
+@@ -373,16 +373,28 @@ def mp_model_forward(
+             hc_flush(params)
+             if params.get("export_states"):
+                 _rs = params.get("recurrent_states")
+-                _slot = int(_rs[0].slot) if _rs else 0
+-                local_context.setdefault("last_export_states", {})[_slot] = params["export_states"]
++                _es = params["export_states"]
++                _exp_map = local_context.setdefault("last_export_states", {})
++                if _rs and len(_rs) > 1 and _es[0].shape[0] >= len(_rs):
++                    for _i, _r in enumerate(_rs):
++                        _exp_map[int(_r.slot)] = [_t[_i : _i + 1] for _t in _es]
++                else:
++                    _slot = int(_rs[0].slot) if _rs else 0
++                    _exp_map[_slot] = _es
+             backend.end_cpu_reduce_jobs()
+             del params["prefill"]
+             return _wshift_readback_result(local_context, params, warmup, single_idx)
+ 
+     if params.get("export_states"):
+         _rs = params.get("recurrent_states")
+-        _slot = int(_rs[0].slot) if _rs else 0
+-        local_context.setdefault("last_export_states", {})[_slot] = params["export_states"]
++        _es = params["export_states"]
++        _exp_map = local_context.setdefault("last_export_states", {})
++        if _rs and len(_rs) > 1 and _es[0].shape[0] >= len(_rs):
++            for _i, _r in enumerate(_rs):
++                _exp_map[int(_r.slot)] = [_t[_i : _i + 1] for _t in _es]
++        else:
++            _slot = int(_rs[0].slot) if _rs else 0
++            _exp_map[_slot] = _es
+     backend.end_cpu_reduce_jobs()
+     _wt = _tp_prof.PROF.start("wshift_readback") if _do_prof else None
+     readback = _wshift_readback_result(local_context, params, warmup, single_idx)
+diff --git a/exllamav3/modules/arch_specific/dspark.py b/exllamav3/modules/arch_specific/dspark.py
+index e03955e0..3b959ab9 100644
+--- a/exllamav3/modules/arch_specific/dspark.py
++++ b/exllamav3/modules/arch_specific/dspark.py
+@@ -143,7 +143,7 @@ class DSparkAttention(DSV4Attention):
+             ))
+         # (G, bsz, s, hpg * D) -> fused wo_a_multi / wo_a_fp8 + wo_b + optional TP all-reduce
+         o = outs[0].unsqueeze(1) if bsz == 1 else torch.stack(outs, dim = 1).contiguous()
+-        y = self._project_o_grouped(o, params, out_dtype, mgemm_out = (bsz * s <= 16))
++        y = self._project_o_grouped(o, params, out_dtype, mgemm_out = (bsz * s <= 32))
+         if getattr(self, "tp_reduce", False):
+             self.tp_collect(params["backend"], y, True)
+         return y
+diff --git a/exllamav3/modules/dsv4.py b/exllamav3/modules/dsv4.py
+index 4da3ba3e..72bbe4c7 100644
+--- a/exllamav3/modules/dsv4.py
++++ b/exllamav3/modules/dsv4.py
+@@ -19,11 +19,16 @@ from ..cache.dsa import DSV4LayerState, CacheLayer_dsa
+ from .multilinear import MultiLinear
+ from .attention_fn.dsa_triton import dsa_attn, dsa_indexer_scores, dsa_indexer_scores_rows, dsa_debug_bounds
+ from .attention_fn.bc_dsa import bc_dsa_enable, build_bc_dsa, build_bc_dsa_batch
++from .quant.fp8 import _FP8_GEMV_MAX_M
+ 
+ # Multi-job decode via the batched path: one projection pass, one MULTIROW attention
+ # call and one grouped o_proj over all rows (per-slot state addressed through slot-id /
+ # per-job position arrays in-kernel). EXL3_DSV4_BATCH_EAGER=0 restores the loop
+ dsv4_batch_eager = os.environ.get("EXL3_DSV4_BATCH_EAGER", "1") != "0"
++# Batched projection pass for multi-job V4.1 / FP8 decode: runs Q/K/V, compressor, and
++# indexer query projections ONCE over all B * S rows, runs per-slot attention core, then
++# ONE grouped o_proj over all B * S rows. EXL3_DSV4_BATCH_PROJ=0 restores the per-job loop.
++dsv4_batch_proj = os.environ.get("EXL3_DSV4_BATCH_PROJ", "1") != "0"
+ # Capture the batched step as one CUDA graph per (cache layer, B, S) after two warmup
+ # runs; EXL3_DSV4_BATCH_GRAPH=0 keeps the eager batched chain
+ dsv4_batch_graph = os.environ.get("EXL3_DSV4_BATCH_GRAPH", "1") != "0"
+@@ -1223,7 +1228,7 @@ class DSV4Attention(Module):
+             A = o.reshape(G, m_rows, info["K"])
+             if not A.is_contiguous():
+                 A = A.contiguous()
+-            if m_rows <= 16 and info["K"] % 16 == 0 and info["block_k"] >= 16:
++            if m_rows <= _FP8_GEMV_MAX_M and info["K"] % 16 == 0 and info["block_k"] >= 16:
+                 o2 = g_tensor_cache.get(o.device, (m_rows, G * info["N"]), torch.half, "dsv4_woa_fp8") \
+                     if mgemm_out else torch.empty((m_rows, G * info["N"]), dtype = torch.half, device = o.device)
+                 ext.rocm_fp8_grouped_gemv(
+@@ -1565,6 +1570,8 @@ class DSV4Attention(Module):
+                 x, params, rsg[0], self._get_rsl(rsg[0], layer_instance), out_dtype,
+                 kl = kl, bt_row = bt[:1] if bt is not None else None)
+         if not dsv4_batch_eager or not self.q_head_norm:
++            if dsv4_batch_proj and not any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct")):
++                return self._forward_cached_batch_proj(x, params, rsg, layer_instance, out_dtype, kl, bt)
+             # Per-job loop: each job dispatches into its per-slot whole-step graph (or the
+             # eager core). Measured faster than the batched-eager path below at bsz 2-8 --
+             # graph replays beat batched GEMVs + per-job eager cores. The batched path is
+@@ -1581,6 +1588,88 @@ class DSV4Attention(Module):
+         return self._forward_cached_batch(x, params, rsg, layer_instance, out_dtype, kl, bt)
+ 
+ 
++    def _forward_cached_batch_proj(self, x, params, rsg, layer_instance, out_dtype, kl, bt):
++        """Multi-job batched projections for V4.1 / FP8 decode (bsz > 1):
++        runs Q/K/V, compressor, and (if any job is in top-k) indexer query projections ONCE
++        across all B * S rows, runs the lightweight per-slot ring/pool/indexer/DSA core without
++        repeating weight GEMMs, and runs ONE grouped o_proj across all B * S rows."""
++        B, S, _ = x.shape
++        device = x.device
++        _pr = _tp_prof.PROF if (_tp_prof.ENABLED and _tp_prof.PROF.active) else None
++        if not self.x_fan_ready and self.device is not None:
++            self._build_x_fan()
++        bpos_cache = params.setdefault("_dsv4_bpos", {})
++        pos_key = (device, B)
++        positions = bpos_cache.get(pos_key)
++        if positions is None:
++            positions = torch.tensor([int(rsg[i].position) for i in range(B)], dtype = torch.int32, device = device)
++            bpos_cache[pos_key] = positions
++
++        need_q_idx = False
++        if self.indexer_mode == "full":
++            m = self.compress_rate
++            need_q_idx = any((rsg[i].position + S) // m > self.index_topk for i in range(B))
++
++        _tq = _pr.start("attn_qkv") if _pr else None
++        if need_q_idx:
++            q_res, q, kv, q_idx_all = self._project_qkv(x, params, 0, positions = positions, need_q_idx = True)
++            if q_idx_all is None and self.idx_wq_b is not None:
++                q_idx_all = self.idx_wq_b.forward(q_res, params)
++        else:
++            q_res, q, kv = self._project_qkv(x, params, 0, positions = positions, need_q_idx = False)
++            q_idx_all = None
++
++        comp_kv = comp_gate = idx_kv = idx_gate = None
++        if self.compressor is not None:
++            if not self.compressor.fused_ready:
++                self.compressor._build_fused()
++            comp_kv = self.compressor.wkv.forward(x, params)
++            comp_gate = self.compressor.wgate.forward(x, params) if self.compressor.wgate is not None else comp_kv
++        if self.indexer is not None:
++            if not self.indexer.fused_ready:
++                self.indexer._build_fused()
++            idx_kv = self.indexer.wkv.forward(x, params)
++            idx_gate = self.indexer.wgate.forward(x, params)
++        if _pr:
++            _pr.stop(_tq)
++
++        hpg = self.num_q_heads // self.o_groups
++        o_batch = (
++            g_tensor_cache.get(device, (self.o_groups, B, S, hpg * self.head_dim), torch.half, "dsv4_bp_out")
++            if B * S <= 32
++            else torch.empty((self.o_groups, B, S, hpg * self.head_dim), dtype = torch.half, device = device)
++        )
++        for i in range(B):
++            pre = {
++                "q_res": q_res[i : i + 1],
++                "q": q[i : i + 1],
++                "kv": kv[i : i + 1],
++                "comp_kv": comp_kv[i] if comp_kv is not None else None,
++                "comp_gate": comp_gate[i] if comp_gate is not None else None,
++                "idx_kv": idx_kv[i] if idx_kv is not None else None,
++                "idx_gate": idx_gate[i] if idx_gate is not None else None,
++                "q_idx": q_idx_all[i : i + 1] if q_idx_all is not None else None,
++            }
++            o_i = self._forward_cached_one(
++                x[i : i + 1],
++                params,
++                rsg[i],
++                self._get_rsl(rsg[i], layer_instance),
++                out_dtype,
++                pre = pre,
++                return_o = True,
++                kl = kl,
++                bt_row = bt[i : i + 1] if bt is not None else None,
++            )
++            o_batch[:, i].copy_(o_i)
++
++        _to = _pr.start("attn_oproj") if _pr else None
++        res = self._project_o_grouped(o_batch, params, out_dtype, mgemm_out = (B * S <= 32))
++        if _pr:
++            _pr.stop(_to)
++        return res
++
++
+     def _get_rsl(self, rs, layer_instance):
+         """Per-slot layer state: direct on the parent, via the id-keyed lookup in TP
+         workers (rs is a DSV4ExportedState there and rs.cache an opaque id)."""
+diff --git a/exllamav3/modules/mlp.py b/exllamav3/modules/mlp.py
+index 365f9d2e..9961b898 100644
+--- a/exllamav3/modules/mlp.py
++++ b/exllamav3/modules/mlp.py
+@@ -924,9 +924,10 @@ class GatedMLP(Module):
+         h_dim = gu_lin.in_features
+         gu_buf = g_tensor_cache.get_bucketed(x.device, m_rows * two_i, torch.half, "fp8_gmlp_gu")
+         act_buf = g_tensor_cache.get_bucketed(x.device, m_rows * n_each, torch.half, "fp8_gmlp_act")
++        from .quant.fp8 import _FP8_GEMV_MAX_M
+         dq_buf = (
+             g_tensor_cache.get_bucketed(x.device, h_dim * two_i, torch.half, "fp8_dq_kn")
+-            if m_rows > 16 else None
++            if m_rows > _FP8_GEMV_MAX_M else None
+         )
+         ext.rocm_fp8_gated_mlp(
+             x, gu_lin.weight, gu_lin.scale,
+@@ -982,9 +983,10 @@ class GatedMLP(Module):
+                         h_dim = gu_lin.in_features
+                         gu_buf = g_tensor_cache.get_bucketed(x.device, m_rows * two_i, torch.half, "fp8_gmlp_gu")
+                         act_buf = g_tensor_cache.get_bucketed(x.device, m_rows * n_each, torch.half, "fp8_gmlp_act")
++                        from .quant.fp8 import _FP8_GEMV_MAX_M
+                         dq_buf = (
+                             g_tensor_cache.get_bucketed(x.device, h_dim * two_i, torch.half, "fp8_dq_kn")
+-                            if m_rows > 16 else None
++                            if m_rows > _FP8_GEMV_MAX_M else None
+                         )
+                         target_dtype = out_dtype or self.out_dtype or d_lin.out_dtype or torch.half
+                         if d is None:
+diff --git a/exllamav3/modules/quant/fp8.py b/exllamav3/modules/quant/fp8.py
+index f76ff859..5a39426b 100644
+--- a/exllamav3/modules/quant/fp8.py
++++ b/exllamav3/modules/quant/fp8.py
+@@ -5,7 +5,7 @@ from ...ext import exllamav3_ext as ext
+ from ...util.tensor import g_tensor_cache
+ from .fp16 import LinearFP16
+ 
+-_FP8_GEMV_MAX_M = int(os.environ.get("EXL3_FP8_GEMV_MAX_M", "16"))
++_FP8_GEMV_MAX_M = int(os.environ.get("EXL3_FP8_GEMV_MAX_M", "32"))
+ 
+ 
+ def dequant_fp8_e8m0_f32(
+-- 
+2.56.0
+

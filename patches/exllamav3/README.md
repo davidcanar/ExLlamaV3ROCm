@@ -1,6 +1,6 @@
 # patches/exllamav3 — the `multi-node-rocm` branch of ExLlamaV3
 
-Thirty-one commits on top of the PR #449 (`dsv41f`) base of ExLlamaV3 that add the
+Thirty-two commits on top of the PR #449 (`dsv41f`) base of ExLlamaV3 that add the
 cross-host tensor-parallel runtime this deployment runs on and its decode
 performance work. Generated with:
 
@@ -123,6 +123,8 @@ Commits (in order):
     C++ AOT fastpath across 36/40 FP8 trunk attention layers; fused 3-layer MTP `update_kv`
     with 64-slot pinned DMA ring + HIP Markov argmax (`rocm_dspark_markov_max`/`pick`); and
     `64 KiB` glibc `M_MMAP_THRESHOLD` pinning for unified-memory TP loads
+
+32. `0032` DS4.1 batched multi-session decode and batched TP-split DSpark drafter: batched projection fastpath (`_forward_cached_batch_proj`, `EXL3_DSV4_BATCH_PROJ=1`) for V4.1/FP8 `DSV4Attention` running `Q/K/V`, compressor, indexer queries, and grouped `wo_a`/`wo_b` once over all `B * S` rows; raise RDNA FP8 GEMV cutoff from `16` to `32` (`EXL3_FP8_GEMV_MAX_M=32` in `fp8.py`, `dsv4.py`, `mlp.py`, `dspark.py`, `fp8_rdna.cu` — rebuild the extension) to eliminate the `M > 16` FP16 dequant cliff; per-slot `export_states` slicing in `mp_model_forward` for `B > 1`; and batched TP-split DSpark drafting + KV refresh (`mp_dspark_tp_draft_batch` with `x[:, :s_run]` sharded `lm_head` slicing & cached scratch buffers, `mp_dspark_tp_update_kv_batch`)
 
 Apply with `git am` to preserve authorship and commit identity:
 

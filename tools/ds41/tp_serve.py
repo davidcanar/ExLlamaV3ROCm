@@ -148,6 +148,7 @@ def build_tp_engine(args: argparse.Namespace) -> Any:
         startup_health.abort(f"rank 1 handshake failed: {reply}")
         raise SystemExit(f"tp-serve: rank 1 handshake failed: {reply}")
     image_skip = bool(reply.get("image_skip", False))   # rank 1 accepts row-less history images
+    batch_decode = bool(reply.get("batch_decode", False))
     if not bool(reply.get("vision_capable", False)):
         startup_health.abort("rank 1 does not speak this control protocol's vision frames "
                              f"(proto {proto}); sync tools/ds41 on both boxes and restart")
@@ -201,8 +202,9 @@ def build_tp_engine(args: argparse.Namespace) -> Any:
               f"{pool_pages}-page pool, dynamic noncontiguous pages; per-request \"session\" "
               f"ids 1..{sessions}; /tp/status reports the pool)", flush=True)
     if concurrency > 1:
-        print(f"tp-serve: interleaved requests ON (up to {concurrency} in flight, one model step at a "
-              f"time, fair share by GPU time; /tp/status pool.scheduler)", flush=True)
+        bmode = "batched decode" if (batch_decode and tp_engine.env_truthy("EXL3_TP_BATCH_DECODE", True)) else "one model step at a time"
+        print(f"tp-serve: interleaved requests ON (up to {concurrency} in flight, {bmode}, "
+              f"fair share by GPU time; /tp/status pool.scheduler)", flush=True)
     if vision:
         print("tp-serve: vision on (rank 0 tower + aligner loaded; content-stable image ids use the "
               "prefix cache; " + ("a request encodes and ships only the images past its restore "
@@ -228,7 +230,7 @@ def build_tp_engine(args: argparse.Namespace) -> Any:
                               on_fatal=tp_engine.exit_on_fatal_hook(lambda line: print(line, flush=True),
                                                                      default_on=False),
                               log=lambda line: print(line, flush=True),   # the launchers log to a file
-                              image_skip=image_skip)
+                              image_skip=image_skip, batch_decode=batch_decode)
 
 
 def _prefix_cache_line(engine) -> str:
