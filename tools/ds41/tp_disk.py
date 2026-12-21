@@ -172,13 +172,17 @@ class DiskTier:
     # -- write ------------------------------------------------------------------------
     def write_image(self, image_id: int, *, meta: dict, n_pages: int,
                     page_blob_fn: Callable[[int], bytes],
-                    stash_payload: Any) -> int:
+                    stash_payload: Any,
+                    evict_fn: Callable[[], int] | None = None) -> int:
         """Stream one session image atomically. `page_blob_fn(i)` is called once per
         logical page, IN ORDER, and each blob is written (and accounted against the cap)
         before the next is requested -- peak host RAM is one blob plus the pickled
-        stashes, never the whole session. The stash payload itself is pickled straight
-        into the file through a hashing writer. Returns the file size; raises DiskError
-        on anything wrong (caller falls back to eviction; the tmp file never survives)."""
+        stashes, never the whole session. When `evict_fn` is provided and an existing cold
+        pool pushes the write past `cap_bytes` (while the image itself still fits within
+        `cap_bytes`), `evict_fn()` is invoked on demand to drop LRU cold images and return
+        the freed byte count. The stash payload itself is pickled straight into the file
+        through a hashing writer. Returns the file size; raises DiskError on anything wrong
+        (caller falls back to eviction; the tmp file never survives)."""
         if not self.enabled:
             raise DiskError("disk tier disabled")
         image_id = int(image_id)
@@ -196,7 +200,15 @@ class DiskTier:
                 data_bytes = 0
                 for i in range(int(n_pages)):
                     blob = page_blob_fn(i)          # one page at a time, streamed out
-                    if 4 + len(blob) > budget:
+                    need = 4 + len(blob)
+                    if (need > budget and evict_fn is not None
+                            and data_bytes + 4 * int(n_pages) + len(blob) + 64 <= self.cap_bytes):
+                        while need > budget:
+                            freed = int(evict_fn() or 0)
+                            if freed <= 0:
+                                break
+                            budget += freed
+                    if need > budget:
                         raise DiskError(
                             f"spill into image {image_id} would exceed the "
                             f"{self.cap_bytes}-byte cap (EXL3_TP_DISK_CACHE_GIB) at page "
@@ -207,7 +219,7 @@ class DiskTier:
                         fp.write(blob[a: a + CHUNK])
                     data_sha.update(head + blob)
                     data_bytes += len(blob)
-                    budget -= 4 + len(blob)
+                    budget -= need
                     if (i & 31) == 31:
                         try:
                             os.fdatasync(raw.fileno())
@@ -218,7 +230,15 @@ class DiskTier:
                 sha_fp = _ShaWriter(fp)
                 pickle.dump(stash_payload, sha_fp)  # streamed, hashed while written
                 stash_bytes = sha_fp.written
-                if stash_bytes + 4096 > budget:
+                need_stash = stash_bytes + 4096
+                if (need_stash > budget and evict_fn is not None
+                        and data_bytes + 4 * int(n_pages) + need_stash <= self.cap_bytes):
+                    while need_stash > budget:
+                        freed = int(evict_fn() or 0)
+                        if freed <= 0:
+                            break
+                        budget += freed
+                if need_stash > budget:
                     raise DiskError(f"spill into image {image_id} would exceed the "
                                     f"{self.cap_bytes}-byte cap with its stashes")
                 trailer = dict(meta)

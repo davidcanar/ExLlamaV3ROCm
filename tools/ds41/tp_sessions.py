@@ -181,7 +181,8 @@ class SessionManager:
         #                                     slot can never overwrite an older cold image)
         self.counters = {"requests": 0, "matched": 0, "new_sessions": 0, "session_evictions": 0,
                          "page_pressure_evictions": 0, "ephemeral_freed": 0, "spill_fallbacks": 0,
-                         "spill_restore_fallbacks": 0, "spills": 0, "cold_loads": 0}
+                         "spill_restore_fallbacks": 0, "spills": 0, "cold_loads": 0,
+                         "cold_evictions": 0}
 
     def next_image_id(self) -> int:
         self._img += 1
@@ -485,6 +486,18 @@ class SessionManager:
         cold = self.cold.pop(int(img), None)
         self.counters["spill_restore_fallbacks"] += 1
         return cold
+
+    def evict_lru_cold(self, *, exclude: frozenset | set = frozenset()) -> ColdSession | None:
+        """Drop the least-recently-used cold session record under disk-cap pressure,
+        skipping any image ids in `exclude` (e.g. an image currently being reloaded).
+        Ticks `cold_evictions` rather than `spill_restore_fallbacks`."""
+        candidates = [c for c in self.cold.values() if c.img not in exclude]
+        if not candidates:
+            return None
+        victim = min(candidates, key=lambda c: (c.tick, c.img))
+        self.cold.pop(victim.img, None)
+        self.counters["cold_evictions"] += 1
+        return victim
 
     def apply_victims(self, plan: dict) -> list[tuple[int, list]]:
         """Evict (and only evict) the plan's victims -- the load path applies them before

@@ -2449,6 +2449,8 @@ class Rank1Worker:
         if sorted(keys) != sorted(rec["stashes"]):
             raise ProtocolError(f"rank 1: spill of session {sid} lists checkpoints {keys} but "
                                 f"this rank holds {sorted(rec['stashes'])}")
+        for gone in msg.get("drop_images") or ():   # rank 0 LRU-evicted/spent these cold images
+            self.tier.drop(int(gone))
         try:
             meta = {"positions": {str(k): rec["stashes"][k][0] for k in keys}}
             size = self.tier.write_image(
@@ -3940,13 +3942,13 @@ class TPEngine:
                               ephemeral=plan["ephemeral"], skip_cold=tried, cold_ok=cold_ok)
         return self._session_commit(again, frame, tried)
 
-    def _apply_victims(self, plan) -> list[tuple[int, list]]:
+    def _apply_victims(self, plan, *, protect_cold_img: int | None = None) -> list[tuple[int, list]]:
         """Evict the plan's victims, spilling each to the disk tier first when possible
         (whole-session images; a failed spill demotes to plain eviction). Returns the
         evicted (sid, Checkpoints) pairs whose keys/sids the begin frame must carry."""
         evicted: list[tuple[int, list]] = []
         for victim in list(plan.get("victims", ())):
-            if self._disk_spill(victim):
+            if self._disk_spill(victim, protect_cold_img=protect_cold_img):
                 continue                    # parked on NVMe; no drop/evict keys to carry
             ckpts = self.mgr.evict(victim, reason="pressure")
             evicted.append((victim.sid, ckpts))
@@ -3972,13 +3974,38 @@ class TPEngine:
             self.log(f"tp: drained the late reply ({reply.get('op')}); honoring it")
             return reply
 
-    def _disk_spill(self, victim) -> bool:
+    def _evict_one_cold_for_spill(self, *, exclude: frozenset = frozenset()) -> int:
+        """Drop one least-recently-used cold image on rank 0 to free disk-tier budget for an
+        incoming spill, queuing its image id in `self._drop_images` so every worker unlinks
+        its matching file before writing. Skips `exclude` (an image being reloaded) and keeps
+        scanning past any zero-byte cold metadata entry."""
+        if self.mgr is None or self.tier is None:
+            return 0
+        while self.mgr.cold:
+            cold_victim = self.mgr.evict_lru_cold(exclude=exclude)
+            if cold_victim is None:
+                return 0
+            before = self.tier.used_bytes()
+            self.tier.drop(cold_victim.img)
+            self._drop_images.append(cold_victim.img)
+            freed = max(0, before - self.tier.used_bytes())
+            if PREFIX_LOG:
+                self.log(f"tp: disk tier LRU-evicted cold image {cold_victim.img} "
+                         f"(session {cold_victim.sid}, committed {cold_victim.committed}, "
+                         f"{freed} bytes) to make room for spill")
+            if freed > 0:
+                return freed
+        return 0
+
+    def _disk_spill(self, victim, *, protect_cold_img: int | None = None) -> bool:
         """Park one victim session on the NVMe tier. Rank 0 streams its image first (one
-        page blob at a time; cap enforced while writing), then rank 1 streams its own and
-        acks; only then do both sides free the pages/stashes. Any failure falls back to
-        plain eviction -- the session dies, never wrong output."""
+        page blob at a time; cap enforced while writing, evicting LRU cold images on demand),
+        then rank 1 streams its own (dropping any LRU-evicted cold images first) and acks;
+        only then do both sides free the pages/stashes. Any failure falls back to plain
+        eviction -- the session dies, never wrong output."""
         if self.tier is None or not self.tier.enabled:
             return False
+        exclude = frozenset({int(protect_cold_img)}) if protect_cold_img is not None else frozenset()
         keys = [c.key for c in victim.px.ckpts]
         img = self.mgr.next_image_id()
         try:
@@ -3988,15 +4015,37 @@ class TPEngine:
                 img, meta=meta, n_pages=len(victim.pages),
                 page_blob_fn=lambda i: self.backend.disk_page_blob(victim.pages[i]),
                 stash_payload={c.key: (c.pos, self.backend.disk_stash_pack(c.stash))
-                               for c in victim.px.ckpts})
+                               for c in victim.px.ckpts},
+                evict_fn=lambda: self._evict_one_cold_for_spill(exclude=exclude))
         except Exception as exc:                                        # noqa: BLE001  (fall back)
             self.tier.counters["spill_errors"] += 1
             self.log(f"tp: spill of session {victim.sid} failed on rank 0 "
                      f"({type(exc).__name__}: {exc}); evicting it instead")
             return False
+        # Ensure every worker's tier also fits the incoming image before sending `spill`:
+        # write_image checks `stash_bytes + 4096 <= budget` (trailer reserve) and workers'
+        # trailers/shards can be a few bytes larger than rank 0's; in TP>=3 a mixed
+        # spill_ok / spill_error reply across workers would raise WorkerDiverged.
+        if self.mgr is not None and self.mgr.cold:
+            ratios = [c.bytes_peer / c.bytes for c in self.mgr.cold.values()
+                      if c.bytes > 0 and c.bytes_peer > 0]
+            peer_ratio = max([1.0] + ratios)
+            reserve = 4112 if int(size * peer_ratio) + 4112 <= self.tier.cap_bytes else 0
+            est_peer_need = int(size * peer_ratio) + reserve
+            if est_peer_need <= self.tier.cap_bytes:
+                while self.mgr.cold:
+                    peer_used = sum(max(c.bytes, c.bytes_peer) for c in self.mgr.cold.values())
+                    if peer_used + est_peer_need <= self.tier.cap_bytes:
+                        break
+                    if self._evict_one_cold_for_spill(exclude=exclude) <= 0:
+                        break
+        spill_frame: dict[str, Any] = {"op": "spill", "req": self._rid,
+                                       "session": victim.sid, "image": img, "keys": keys}
+        if self._drop_images:
+            spill_frame["drop_images"] = list(self._drop_images)
+            self._drop_images = []
         try:
-            reply = self._disk_request({"op": "spill", "req": self._rid,
-                                        "session": victim.sid, "image": img, "keys": keys})
+            reply = self._disk_request(spill_frame)
             if reply.get("op") != "spill_ok" or int(reply.get("session", -1)) != victim.sid:
                 raise RuntimeError(f"rank 1 refused the spill: {reply.get('op')}: "
                                    f"{reply.get('reason') or reply}")
@@ -4033,7 +4082,7 @@ class TPEngine:
             self.log(f"tp: image {cold.img} of session {cold.sid} is gone; re-prefilling")
             self.mgr.discard_cold(cold.img)
             return False
-        evicted = self._apply_victims(plan)
+        evicted = self._apply_victims(plan, protect_cold_img=cold.img)
         session = None
         stashes: dict[int, Any] = {}
         try:

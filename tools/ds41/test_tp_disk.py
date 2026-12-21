@@ -931,3 +931,146 @@ def test_disk_request_drains_a_late_reply_exactly_once(tmp_path):
     # the next request starts from a clean channel (no stale reply left to misread)
     reply2 = tp_engine.TPEngine._disk_request(eng, {"op": "load", "session": 3})
     assert eng.channel.timeouts == 2                              # a fresh request, not a drain
+
+
+def _padded_disk_backend(pad_bytes: int = 8192):
+    """DiskBackend whose page blobs carry realistic multi-KiB payloads (>> 4 KiB trailer
+    reserve), so multi-image byte caps scale linearly with image count."""
+    pad = b"P" * pad_bytes
+
+    class _Padded(DiskBackend):
+        def disk_page_blob(self, page):
+            return super().disk_page_blob(page) + pad
+
+        def disk_page_store(self, page, blob):
+            super().disk_page_store(page, blob[: len(blob) - pad_bytes])
+
+    return _Padded
+
+
+def test_cold_lru_eviction_under_cap_pressure_preserves_parent_across_subagents(tmp_path):
+    """When old abandoned subagent images fill EXL3_TP_DISK_CACHE_GIB, spilling an active
+    parent conversation evicts the oldest cold image(s) across ranks via `drop_images` on
+    the spill frame instead of failing with DiskError and destroying the parent cache; and
+    reloading that parent protects its own cold image while spilling the subagent."""
+    # PAGE=16: a 70-token prompt (+4 max_tokens) commits 5 pages in a 9-page pool, so only
+    # ONE conversation fits hot in RAM at a time (mirrors a 765K parent in a 1M pool).
+    padded_cls = _padded_disk_backend(8192)
+    probe = DiskHarness(sessions=2, pool_pages=9, disk_root=tmp_path / "probe",
+                        backend_cls=padded_cls)
+    try:
+        probe.run(prompt(301, 70), max_tokens=4)
+        probe.run(prompt(302, 70), max_tokens=4)      # page pressure spills 301 -> image 1
+        one_img_bytes = (probe.disk_dirs[0] / "rank0-i1.img").stat().st_size
+    finally:
+        probe.stop()
+    # Cap holds 2 spilled images comfortably (~85 KiB + 4 KiB reserve < ~102 KiB), never 3 (~128 KiB).
+    cap_gib = (one_img_bytes * 2.4) / (1 << 30)
+
+    old1, old2 = prompt(311, 70), prompt(312, 70)
+    parent = prompt(313, 70)
+    sub = prompt(314, 70)
+
+    on = DiskHarness(sessions=2, pool_pages=9, disk_root=tmp_path / "lru-on",
+                     cap_gib=cap_gib, record=True, backend_cls=padded_cls)
+    off = DiskHarness(sessions=2, pool_pages=9, disk_root=tmp_path / "lru-off",
+                      disk_on=False, backend_cls=padded_cls)
+    try:
+        on.run(old1, max_tokens=4)
+        on.run(old2, max_tokens=4)                    # spills old1 -> image 1
+        r_parent = on.run(parent, max_tokens=4)       # spills old2 -> image 2 (disk now full: 2 images)
+        assert sorted(c["image"] for c in on.status()["cold_sessions"]) == [1, 2]
+        assert on.engine.tier.counters["spill_errors"] == 0
+
+        # Subagent runs: spills `parent` -> image 3; must LRU-evict `old1` (image 1) on BOTH ranks.
+        on.frames.clear()
+        r_sub = on.run(sub, max_tokens=4)
+        on.check()
+        assert on.engine.tier.counters["spill_errors"] == 0
+        assert on.engine.mgr.counters["cold_evictions"] == 1
+        spills = [f for f in on.frames if f.get("op") == "spill"]
+        assert len(spills) == 1 and spills[0].get("drop_images") == [1]
+        assert sorted(c["image"] for c in on.status()["cold_sessions"]) == [2, 3]
+        assert not (on.disk_dirs[0] / "rank0-i1.img").exists()
+        assert not (on.disk_dirs[1] / "rank1-i1.img").exists()
+        assert on.engine.tier.used_bytes() <= on.engine.tier.cap_bytes
+        assert on.worker.tier.used_bytes() <= on.worker.tier.cap_bytes
+
+        # Make image 2 newer than image 3 (`parent`) so `parent` is the OLDEST cold image when
+        # it reloads -- proving `_disk_load` protects `cold.img` while spilling `sub`!
+        on.engine.mgr.cold[2].tick = on.engine.mgr.cold[3].tick + 100
+        parent_turn2 = parent + ids_of(r_parent[0]) + prompt(315, 10)
+        got_parent2 = on.run(parent_turn2, max_tokens=4)
+        on.check()
+
+        # Byte-exact parity against eviction-only control, WITH cache hit on parent return!
+        off.run(old1, max_tokens=4)
+        off.run(old2, max_tokens=4)
+        r_parent_off = off.run(parent, max_tokens=4)
+        off.run(sub, max_tokens=4)
+        got_parent2_off = off.run(parent + ids_of(r_parent_off[0]) + prompt(315, 10), max_tokens=4)
+        off.check()
+
+        assert got_parent2[0] == got_parent2_off[0]
+        assert got_parent2[1]["cached_tokens"] == 70 + 4 - 1   # reloaded from NVMe, NOT re-prefilled!
+        assert got_parent2_off[1]["cached_tokens"] == 0
+        assert on.engine.tier.counters["spill_errors"] == 0
+        # And `sub` itself spilled cleanly (evicting image 2, never image 3 while loading it),
+        # so resuming `sub` next ALSO hits the disk cache!
+        sub_turn2 = sub + ids_of(r_sub[0]) + prompt(316, 10)
+        got_sub2 = on.run(sub_turn2, max_tokens=4)
+        on.check()
+        assert got_sub2[1]["cached_tokens"] == 70 + 4 - 1
+    finally:
+        on.stop()
+        off.stop()
+
+
+def test_tp3_cold_lru_eviction_handles_skewed_worker_image_sizes(tmp_path, monkeypatch):
+    """In TP=3, worker 2's image trailer can be 1 byte larger than rank 0's and worker 1's.
+    At the exact knife-edge cap where image 1 + image 2's write peak (data + stash + 4096)
+    fits on rank 0 & worker 1 with 0 bytes to spare, worker 2 (whose image 1 was 1 byte
+    larger) would overflow by 1 byte unless rank 0's peer-reserve check evicts image 1
+    across all 3 ranks BEFORE sending `spill` -- preventing WorkerDiverged."""
+    from test_tp3_channel import Tp3DiskHarness, _SkewedClock
+
+    monkeypatch.setattr(tp_disk, "time", _SkewedClock)
+    p1, p2, p3 = prompt(331, 70), prompt(332, 70), prompt(333, 70)
+    probe = DiskHarness(sessions=2, pool_pages=9, disk_root=tmp_path / "probe3")
+    try:
+        probe.run(p1, max_tokens=4)
+        probe.run(p2, max_tokens=4)                   # spills p1 -> image 1
+        probe.run(p3, max_tokens=4)                   # spills p2 -> image 2
+        raw1 = (probe.disk_dirs[0] / "rank0-i1.img").read_bytes()
+        raw2 = (probe.disk_dirs[0] / "rank0-i2.img").read_bytes()
+        r0_img1 = len(raw1)
+        tlen2 = int.from_bytes(raw2[-4:], "little")
+        # Exact write_image peak budget required for image 2 (data + headers + stash + 4096):
+        img2_write_peak = (len(raw2) - len(tp_disk.MAGIC) - tlen2 - 4) + 4096
+    finally:
+        probe.stop()
+
+    # Exact knife-edge cap: fits image 1 + image 2's write peak on rank 0 (0 bytes spare),
+    # overflows worker 2 by 1 byte unless rank 0 evicts image 1 before sending `spill`.
+    knife_cap = r0_img1 + img2_write_peak
+    h3 = Tp3DiskHarness(sessions=2, pool_pages=9, disk_root=tmp_path / "tp3-cap")
+    h3.engine.tier.cap_bytes = knife_cap
+    for w in h3.workers:
+        w.tier.cap_bytes = knife_cap
+    try:
+        r1 = h3.run(p1, max_tokens=4)
+        r2 = h3.run(p2, max_tokens=4)                 # spills p1 -> image 1
+        h3.run(p3, max_tokens=4)                      # spills p2 -> image 2 (evicts image 1 cleanly!)
+        h3.check()
+        assert h3.engine.tier.counters["spill_errors"] == 0
+        assert h3.engine.mgr.counters["cold_evictions"] == 1
+        assert [c["image"] for c in h3.status()["cold_sessions"]] == [2]
+        assert h3.engine.tier.used_bytes() <= h3.engine.tier.cap_bytes
+        for w in h3.workers:
+            assert w.tier.used_bytes() <= w.tier.cap_bytes
+        # Reload image 2 (`p2`) across all 3 ranks and verify cache hit.
+        got2 = h3.run(p2 + ids_of(r2[0]) + prompt(334, 8), max_tokens=4)
+        h3.check()
+        assert got2[1]["cached_tokens"] == 70 + 4 - 1
+    finally:
+        h3.stop()
