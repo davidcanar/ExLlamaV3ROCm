@@ -99,7 +99,8 @@ class PageAllocator:
 class Session:
     """One cached conversation slot: its checkpoints, pages and LRU bookkeeping."""
 
-    __slots__ = ("sid", "px", "pages", "tick", "active", "ephemeral", "last_prompt_len")
+    __slots__ = ("sid", "px", "pages", "tick", "active", "ephemeral", "last_prompt_len",
+                 "prompt_history")
 
     def __init__(self, sid: int, px: PrefixCache):
         self.sid = int(sid)
@@ -109,6 +110,7 @@ class Session:
         self.active = False
         self.ephemeral = False           # warm-up requests: freed at end, never matched
         self.last_prompt_len = 0         # h: position h-1 is the generation header the next turn rewrites
+        self.prompt_history: list[int] = []   # recent prompt lengths backed by retained checkpoints
 
     @property
     def seq(self) -> array:
@@ -129,10 +131,11 @@ class ColdSession:
     the (small, rank-0-only) drafter windows and the header bookkeeping."""
 
     __slots__ = ("sid", "img", "seq", "ckpt_meta", "drafts", "last_prompt_len", "pages_n",
-                 "tick", "bytes", "bytes_peer")
+                 "tick", "bytes", "bytes_peer", "prompt_history")
 
     def __init__(self, sid: int, img: int, seq, ckpt_meta: list, drafts: dict,
-                 last_prompt_len: int, pages_n: int, tick: int):
+                 last_prompt_len: int, pages_n: int, tick: int,
+                 prompt_history: tuple[int, ...] | list[int] = ()):
         self.sid = int(sid)              # the hot slot it was spilled from (informational)
         self.img = int(img)              # the image id both ranks' files are keyed by
         self.seq = seq                    # array snapshot of the committed sequence
@@ -143,6 +146,7 @@ class ColdSession:
         self.tick = int(tick)
         self.bytes = 0                    # rank 0's image size
         self.bytes_peer = 0               # rank 1's image size (from spill_ok)
+        self.prompt_history = tuple(int(p) for p in prompt_history)
 
     @property
     def committed(self) -> int:
@@ -165,7 +169,7 @@ class SessionManager:
 
     def __init__(self, *, slots: int, pool_pages: int, page_size: int,
                  prefix_slots: int = 2, min_tokens: int = 256, save_end: bool = True,
-                 min_match: int = 1):
+                 min_match: int = 1, header_slack: int = 4, tail_guard: int = 0):
         self.slots = max(1, int(slots))
         self.page_size = int(page_size)
         self.pool = PageAllocator(pool_pages)
@@ -173,6 +177,8 @@ class SessionManager:
         self.min_tokens = int(min_tokens)
         self.save_end = bool(save_end)
         self.min_match = max(1, int(min_match))
+        self.header_slack = max(1, int(header_slack))
+        self.tail_guard = max(0, int(tail_guard))
         self.sessions: dict[int, Session] = {}
         self.cold: dict[int, ColdSession] = {}   # stage 2: parked sessions, keyed by image id
         self._tick = 0
@@ -235,14 +241,41 @@ class SessionManager:
                     best, best_len, best_tick = s, eff, s.tick
         return best, best_len
 
-    @staticmethod
-    def _match_len(s, ids: array) -> int:
-        """The effective match length of `ids` against session `s` (the rule in match())."""
+    def _header_floor(self, prompt_len: int) -> int:
+        """Minimum common-prefix length that still covers a turn of length `prompt_len`.
+
+        Templates rewrite `<think>`/`</think>` at `prompt_len - 1`, and merging a follow-up
+        `user` block onto a trailing `tool`/`user` message (e.g. `</tool_result>\\n\\n...` on
+        compaction/retry forks) BPE-merges the trailing token before `<|Assistant|><think>`
+        at `prompt_len - 3`. Short prompts (< 2 * header_slack) keep exact `- 1` matching."""
+        slack = self.header_slack if int(prompt_len) >= max(16, self.header_slack * 2) else 1
+        return max(1, int(prompt_len) - slack)
+
+    def _match_len(self, s, ids: array) -> int:
+        """The effective match length of `ids` against session `s` (the rule in match()).
+
+        Matches when `ids` covers `s`'s latest prompt (`_header_floor(last_prompt_len)`), or
+        a recent prior turn in `s.prompt_history` whose pre-tail/prompt checkpoint is still
+        retained in `s` (so a 1-turn side compaction fork and the main continuation that
+        follows it both reuse the pre-fork checkpoint without letting system-prompt-only
+        subagents hijack the session)."""
         seq = s.seq
         if not len(seq):
             return 0
         m = _common_prefix(seq, ids)
-        return m if m >= max(1, s.last_prompt_len - 1) else 0
+        if m >= self._header_floor(s.last_prompt_len):
+            return m
+        hist = getattr(s, "prompt_history", ())
+        if hist:
+            ck_pos = ([c.pos for c in s.px.ckpts] if hasattr(s, "px")
+                      else [pos for _, pos in getattr(s, "ckpt_meta", ())])
+            for p in hist:
+                if p < self.min_tokens:
+                    continue
+                floor_p = self._header_floor(p)
+                if m >= floor_p and any(floor_p <= cp <= m for cp in ck_pos):
+                    return m
+        return 0
 
     def prompt_continues(self, running: array, ids: array) -> bool:
         """Whether `ids` would match the session a request with prompt `running` is building,
@@ -255,7 +288,7 @@ class SessionManager:
         if len(running) - 1 < self.min_tokens:
             return False
         m = _common_prefix(running, ids)
-        eff = m if m >= max(1, len(running) - 1) else 0
+        eff = m if m >= self._header_floor(len(running)) else 0
         return eff >= max(self.min_match, 1)
 
     def active_match(self, ids: array) -> "Session | None":
@@ -386,7 +419,8 @@ class SessionManager:
                 free_sid = self._free_sid(wanted, picked)
             session = Session(free_sid, PrefixCache(slots=self.prefix_slots,
                                                     min_tokens=self.min_tokens,
-                                                    save_end=self.save_end))
+                                                    save_end=self.save_end,
+                                                    tail_guard=self.tail_guard))
             session.ephemeral = bool(ephemeral)
             is_new = True
         elif load_cold is not None:
@@ -465,7 +499,7 @@ class SessionManager:
         ckpts = list(s.px.ckpts)
         cold = ColdSession(s.sid, img, array("i", s.seq), [(c.key, c.pos) for c in ckpts],
                            {c.key: c.draft for c in ckpts}, s.last_prompt_len, len(s.pages),
-                           s.tick)
+                           s.tick, prompt_history=s.prompt_history)
         s.px.ckpts.clear()
         s.px.kv_ids = array("i")
         if s.pages:
@@ -523,9 +557,10 @@ class SessionManager:
             raise PoolOverflow(f"no free slot to reload session {cold.sid} from the disk tier")
         pages = self.pool.alloc(max(int(n_pages), 1))
         session = Session(sid, PrefixCache(slots=self.prefix_slots, min_tokens=self.min_tokens,
-                                           save_end=self.save_end))
+                                           save_end=self.save_end, tail_guard=self.tail_guard))
         session.pages = list(pages)
         session.last_prompt_len = cold.last_prompt_len
+        session.prompt_history = list(cold.prompt_history)
         self.sessions[sid] = session
         self.cold.pop(cold.img, None)
         self._touch(session)
@@ -572,7 +607,16 @@ class SessionManager:
         Returns `keep_pages` if trailing pages were trimmed, else None."""
         session.active = False
         if prompt_len is not None:
-            session.last_prompt_len = int(prompt_len)
+            pl_int = int(prompt_len)
+            session.last_prompt_len = pl_int
+            if not session.prompt_history or session.prompt_history[-1] != pl_int:
+                session.prompt_history.append(pl_int)
+        if session.prompt_history:
+            ck_pos = [c.pos for c in session.px.ckpts]
+            session.prompt_history = [
+                p for p in session.prompt_history
+                if p == session.last_prompt_len or any(cp >= self._header_floor(p) for cp in ck_pos)
+            ][-max(4, self.prefix_slots + 1):]
         if not session.pages:
             return None
         high_tok = max([session.committed] + [c.pos for c in session.px.ckpts])
@@ -625,7 +669,9 @@ class SessionManager:
                   prefix_slots=env_int("EXL3_TP_PREFIX_SLOTS", 2),
                   min_tokens=env_int("EXL3_TP_PREFIX_MIN", 256),
                   save_end=env_truthy("EXL3_TP_PREFIX_END", True),
-                  min_match=env_int("EXL3_TP_SESSION_MIN_MATCH", 1))
+                  min_match=env_int("EXL3_TP_SESSION_MIN_MATCH", 1),
+                  header_slack=env_int("EXL3_TP_SESSION_HEADER_SLACK", 4),
+                  tail_guard=env_int("EXL3_TP_PREFIX_TAIL_GUARD", 0))
         if log is not None:
             log(f"tp: sessions {mgr.slots} over a shared {pool_pages}-page pool "
                 f"({pool_pages * page_size} tokens); dynamic noncontiguous pages, "

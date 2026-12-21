@@ -2685,10 +2685,20 @@ class Rank1Worker:
             self.backend.set_draft_window(None, start, slot=int(getattr(self.state, "slot", 0)), n_rows=int(msg.get("draft_win_rows") or 0))
         if not dropped:
             self._drop(msg.get("drop"))
-        _prefill(self.backend, ids, self.state, spec, start, embeds, alloc)
-        self.position = len(ids) - 1
-        if msg.get("save") is not None:
+        save_pos = int(msg.get("save_pos", len(ids) - 1))
+        if msg.get("save") is not None and not (start < save_pos <= len(ids) - 1):
+            raise ProtocolError(f"rank 1: begin save_pos {save_pos} outside ({start}, {len(ids) - 1}]")
+        if msg.get("save") is not None and start < save_pos < len(ids) - 1:
+            _prefill(self.backend, ids[: save_pos + 1], self.state, spec, start, embeds, alloc)
+            self.position = save_pos
             self._save(int(msg["save"]))
+            _prefill(self.backend, ids, self.state, spec, save_pos, embeds, alloc)
+            self.position = len(ids) - 1
+        else:
+            _prefill(self.backend, ids, self.state, spec, start, embeds, alloc)
+            self.position = len(ids) - 1
+            if msg.get("save") is not None:
+                self._save(int(msg["save"]))
         if not spec:
             em = embeds if (embeds is not None and ids[-1] >= FIRST_MM_EMBEDDING_INDEX) else None
             _forward(self.backend, ids[-1], self.position, self.state, em, alloc)
@@ -2733,9 +2743,13 @@ class Rank1Worker:
             else self.backend.new_state()
         if msg.get("draft_win") and getattr(self.backend, "dspark_tp", False):
             self.backend.set_draft_window(None, start, slot=_state_slot(state), n_rows=int(msg.get("draft_win_rows") or 0))
+        save_pos = int(msg.get("save_pos", len(ids) - 1))
+        if msg.get("save") is not None and not (start < save_pos <= len(ids) - 1):
+            raise ProtocolError(f"rank 1: begin save_pos {save_pos} outside ({start}, {len(ids) - 1}]")
         job = {"req": rid, "state": state, "ids": ids, "n": len(ids) - 1, "position": start,
                "spec": b["spec"], "sid": b["sid"], "alloc": b["alloc"], "embeds": b["embeds"],
-               "save": msg.get("save"), "prefilled": False, "fed": 0, "round_k": None,
+               "save": msg.get("save"), "save_pos": save_pos, "saved": False,
+               "prefilled": False, "fed": 0, "round_k": None,
                "round_k_max": None, "prompt_len": len(ids) - start}
         self.jobs[rid] = job
         if job["position"] == job["n"]:
@@ -2744,8 +2758,9 @@ class Rank1Worker:
     def _prefilled6(self, job: dict) -> None:
         """The prompt is in: the post-prefill checkpoint, as rank 0 saves it."""
         job["prefilled"] = True
-        if job["save"] is not None:
+        if job["save"] is not None and not job.get("saved"):
             self._save6(job, int(job["save"]))
+            job["saved"] = True
 
     def _save6(self, job: dict, key: int) -> None:
         rec = self.sess.get(job["sid"])
@@ -2764,10 +2779,14 @@ class Rank1Worker:
             raise ProtocolError(f"rank 1: chunk [{a}, {b}) does not continue request {job['req']} "
                                 f"(prefilled to {job['position']} of {job['n']} prompt rows)")
         dw = int(getattr(self.backend, "draft_window_rows", 0))
-        chunk_spec = bool(job["spec"] and (dw <= 0 or b > max(0, job["n"] - dw)))
+        ref_end = job["save_pos"] if (job["save"] is not None and not job.get("saved")) else job["n"]
+        chunk_spec = bool(job["spec"] and (dw <= 0 or b > max(0, ref_end - dw)))
         _prefill(self.backend, job["ids"][: b + 1], job["state"], chunk_spec, a, job["embeds"],
                  job["alloc"])
         job["position"] = b
+        if job["save"] is not None and not job.get("saved") and b == job["save_pos"]:
+            self._save6(job, int(job["save"]))
+            job["saved"] = True
         if b == job["n"]:
             self._prefilled6(job)
 
@@ -3210,10 +3229,12 @@ class PrefixCache:
     the checkpoints a request's writes invalidated; `reserve` evicts the least recently used
     one when all `slots` are taken."""
 
-    def __init__(self, *, slots: int = 2, min_tokens: int = 256, save_end: bool = True):
+    def __init__(self, *, slots: int = 2, min_tokens: int = 256, save_end: bool = True,
+                 tail_guard: int = 0):
         self.slots = max(1, int(slots))
         self.min_tokens = max(1, int(min_tokens))
         self.save_end = bool(save_end)
+        self.tail_guard = max(0, int(tail_guard))
         self.kv_ids = array("i")
         self.ckpts: list[Checkpoint] = []
         self._key = 0
@@ -3223,11 +3244,30 @@ class PrefixCache:
     def from_env(cls) -> "PrefixCache | None":
         if not env_truthy("EXL3_TP_PREFIX_CACHE", True):
             return None
-        # 2 slots: the last prompt and the last reply end, which is what a chat or tool loop
-        # resumes from. Each checkpoint is 32 MiB of host RAM per rank, and both boxes run with
-        # under 2 GiB available (the unified-memory GPU allocations take the rest)
-        return cls(slots=env_int("EXL3_TP_PREFIX_SLOTS", 2), min_tokens=env_int("EXL3_TP_PREFIX_MIN", 256),
-                   save_end=env_truthy("EXL3_TP_PREFIX_END", True))
+        # 2..4 slots: the last prompt (optionally pre-tail guarded) and the last reply end, which
+        # is what a chat, tool loop, or compaction fork resumes from. Each checkpoint is 32 MiB of
+        # host RAM per rank.
+        return cls(slots=env_int("EXL3_TP_PREFIX_SLOTS", 2),
+                   min_tokens=env_int("EXL3_TP_PREFIX_MIN", 256),
+                   save_end=env_truthy("EXL3_TP_PREFIX_END", True),
+                   tail_guard=env_int("EXL3_TP_PREFIX_TAIL_GUARD", 0))
+
+    def save_position(self, ids: list[int], start: int) -> int | None:
+        """Position `pos` (in `1..len(ids)-1`, strictly past `start`) at which to stash the
+        post-prefill checkpoint, or None if the prompt is below `min_tokens` or `<= start`.
+
+        When `tail_guard > 0` (e.g. 3 for BPE boundary merges before `<|Assistant|><think>`),
+        stashes `tail_guard` tokens before `len(ids) - 1` whenever that position still reaches
+        `min_tokens`, advances past `start`, and does not split a vision image-token span."""
+        n = len(ids) - 1
+        if n < self.min_tokens or n <= start:
+            return None
+        if self.tail_guard > 0:
+            cand = n - self.tail_guard
+            if (cand >= self.min_tokens and cand > start
+                    and not any(int(t) >= FIRST_MM_EMBEDDING_INDEX for t in ids[cand:n])):
+                return cand
+        return n
 
     def _touch(self, c: Checkpoint) -> None:
         self._tick += 1
@@ -3910,7 +3950,7 @@ class TPEngine:
             m = _common_prefix(s.seq, ids)
             if m > best_m:
                 best_m = m
-                best_need = max(1, s.last_prompt_len - 1)
+                best_need = self.mgr._header_floor(s.last_prompt_len)
                 best_desc = (f"hot session {s.sid} (committed {len(s.seq)}, "
                              f"last_prompt {s.last_prompt_len}, active={s.active})")
         n_cold = len(self.mgr.cold)
@@ -3920,7 +3960,7 @@ class TPEngine:
             m = _common_prefix(c.seq, ids)
             if m > best_m:
                 best_m = m
-                best_need = max(1, c.last_prompt_len - 1)
+                best_need = self.mgr._header_floor(c.last_prompt_len)
                 best_desc = (f"cold image {c.img} (session {c.sid}, committed {len(c.seq)}, "
                              f"last_prompt {c.last_prompt_len})")
         if best_desc is not None and best_m > 0:
@@ -4183,7 +4223,8 @@ class TPEngine:
         ck = px.plan(array("i", ids))
         start = ck.pos if ck is not None else 0
         save, evicted = None, []
-        if len(ids) - 1 >= px.min_tokens and len(ids) - 1 > start:
+        save_pos = px.save_position(ids, start)
+        if save_pos is not None:
             save, evicted = px.reserve(protect=ck)
         if ck is not None:
             frame["restore"], frame["start"] = ck.key, start
@@ -4191,6 +4232,8 @@ class TPEngine:
             frame["drop"] = [c.key for c in evicted]
         if save is not None:
             frame["save"] = save
+            if save_pos != len(ids) - 1:
+                frame["save_pos"] = save_pos
         return ck, start, save, evicted
 
     def _prefix_begin_ms(self, ids: list[int], spec: bool, use_cache: bool, frame: dict):
@@ -4207,7 +4250,8 @@ class TPEngine:
             ck = sess.px.plan(array("i", ids))
         start = ck.pos if ck is not None else 0
         save, evicted = None, []
-        if use_cache and not ctx.ephemeral and len(ids) - 1 >= sess.px.min_tokens and len(ids) - 1 > start:
+        save_pos = sess.px.save_position(ids, start) if (use_cache and not ctx.ephemeral) else None
+        if save_pos is not None:
             save, evicted = self.mgr.reserve(sess, protect=ck)
         if ck is not None:
             frame["restore"], frame["start"] = ck.key, start
@@ -4221,6 +4265,8 @@ class TPEngine:
             frame["drop"] = drops
         if save is not None:
             frame["save"] = save
+            if save_pos != len(ids) - 1:
+                frame["save_pos"] = save_pos
         if PREFIX_LOG and not ctx.ephemeral and ck is not None:
             self.log(f"tp: prefix hit (session {sess.sid}): request {self._rid} restoring "
                      f"{start}/{len(ids)} prompt tokens (prefill {max(0, len(ids) - 1 - start)})")
@@ -4266,10 +4312,11 @@ class TPEngine:
             return None
         return self.backend.draft_window(pos)
 
-    def _prefix_save(self, key: int | None, state, ids: list[int], draft_from: int | None = None) -> None:
+    def _prefix_save(self, key: int | None, state, ids: list[int], draft_from: int | None = None,
+                     *, pos: int | None = None) -> None:
         px = self._active_px()
         if key is not None and px is not None:
-            n = len(ids) - 1
+            n = (len(ids) - 1) if pos is None else int(pos)
             px.add(key, array("i", ids[:n]), self.backend.stash(state), self._draft_window_at(n, draft_from))
 
     def _prefix_end(self, state, frame: dict, start: int, spec: bool, committed: list[int] | None,
@@ -4396,27 +4443,33 @@ class TPEngine:
         return None
 
     def _prefill_steps(self, job: "_Job", ids: list[int], state, spec: bool, start: int,
-                       embeddings, alloc):
+                       embeddings, alloc, *, save_key: int | None = None,
+                       save_pos: int | None = None, draft_from: int | None = None):
         """Proto 6: the prompt prefill as chunk frames, one chunk per step. A chunk is the full
         span while the request runs alone, EXL3_TP_INTERLEAVE_CHUNK rows while others are in
-        flight (the step bounds how long they wait). Stops cleanly at a settled chunk boundary if
-        `job.cancelled()` becomes set (or raises EngineShutdown on `job.abort`). Returns
-        `(last_params, pos)` where `pos < len(ids) - 1` indicates mid-prefill cancellation."""
+        flight (the step bounds how long they wait). When `save_pos < len(ids) - 1` (pre-tail
+        BPE guard), splits a chunk boundary at `save_pos` so both ranks stash there cleanly.
+        Stops cleanly at a settled chunk boundary if `job.cancelled()` becomes set (or raises
+        EngineShutdown on `job.abort`). Returns `(last_params, pos, saved)`."""
         n = len(ids) - 1
         a = int(start)
         last: dict = {}
+        saved = False
         while a < n:
             if job.abort:                  # shutdown: stop between chunks (the end frame settles it)
                 raise EngineShutdown("the TP engine is shutting down")
             if job.cancelled():            # client left mid-prefill: stop at settled chunk boundary
                 self.sched_counters["cancelled_prefill"] += 1
-                return last, a
+                return last, a, saved
             rows = int(getattr(self.backend, "span", 0) or n)
             if len(self._active) > 1:
                 rows = min(rows, self.interleave_chunk)
             b = min(a + rows, n)
+            if save_key is not None and not saved and save_pos is not None and a < save_pos < b:
+                b = save_pos
             dw = int(getattr(self.backend, "draft_window_rows", 0))
-            chunk_spec = bool(spec and (dw <= 0 or b > max(0, n - dw)))
+            ref_end = save_pos if (save_key is not None and not saved and save_pos is not None) else n
+            chunk_spec = bool(spec and (dw <= 0 or b > max(0, ref_end - dw)))
             self.channel.send({"op": "chunk", "req": job.rid, "a": a, "b": b})
             last = self._settled(
                 lambda: _prefill(self.backend, ids[: b + 1], state, chunk_spec, a, embeddings, alloc),
@@ -4426,6 +4479,9 @@ class TPEngine:
                 if taps:          # stand-ins that do not prime their own drafter (real one does)
                     self.backend.draft_prefill_kv(taps, position=a)
                     last.pop("export_states", None)
+            if save_key is not None and not saved and save_pos is not None and b == save_pos:
+                self._prefix_save(save_key, state, ids, draft_from, pos=save_pos)
+                saved = True
             if b < n and len(self._active) > 1:
                 # Prefill chunks return asynchronously on GPU streams (stream-ordered collectives,
                 # tail-only DSpark priming). Sync before yielding while other jobs are active so
@@ -4435,7 +4491,7 @@ class TPEngine:
             a = b
             if a < n:
                 yield
-        return last, a
+        return last, a, saved
 
     def _run_steps(self, job: "_Job"):
         ids, max_tokens, sampler, eos_id = job.ids, job.max_tokens, job.sampler, job.eos_id
@@ -4472,8 +4528,22 @@ class TPEngine:
             state, _ = self._settled(lambda: self._prefix_state(ck, start, evicted),
                                      "state setup", rid, frame_implies_calls=not self._interleave)
             job.state = state
+            save_pos = int(begin.get("save_pos", len(ids) - 1))
             if self._interleave:
-                _, prefill_pos = yield from self._prefill_steps(job, ids, state, False, start, embeddings, alloc)
+                _, prefill_pos, pre_saved = yield from self._prefill_steps(
+                    job, ids, state, False, start, embeddings, alloc,
+                    save_key=pending, save_pos=save_pos)
+                if pre_saved:
+                    pending = None
+            elif pending is not None and start < save_pos < len(ids) - 1:
+                self._settled(
+                    lambda: _prefill(self.backend, ids[: save_pos + 1], state, False, start, embeddings, alloc),
+                    "prefill (pre-tail)", rid)
+                self._prefix_save(pending, state, ids, pos=save_pos)
+                pending = None
+                self._settled(
+                    lambda: _prefill(self.backend, ids, state, False, save_pos, embeddings, alloc),
+                    "prefill (tail)", rid)
             else:
                 self._settled(lambda: _prefill(self.backend, ids, state, False, start, embeddings, alloc),
                               "prefill", rid)
@@ -4483,8 +4553,9 @@ class TPEngine:
                 committed = self._partial_prefill_commit(ids, start, prefill_pos, use_cache)
                 end_pos = prefill_pos if committed is not None else None
             else:
-                self._prefix_save(pending, state, ids)
-                pending = None
+                if pending is not None:
+                    self._prefix_save(pending, state, ids, pos=save_pos)
+                    pending = None
                 cur, pos = int(ids[-1]), len(ids) - 1
                 # a prompt ending on an image span is refused in generate(); the decode loop's
                 # first forward is therefore always a text token (no rows to attach)
@@ -4765,8 +4836,30 @@ class TPEngine:
                     lambda: self._prefix_state(ck, start, evicted, spec=True), "state setup", rid,
                     frame_implies_calls=not self._interleave)
                 job.state = state
+                save_pos = int(begin.get("save_pos", len(ids) - 1))
                 if self._interleave:
-                    pparams, prefill_pos = yield from self._prefill_steps(job, ids, state, True, start, embeddings, alloc)
+                    pparams, prefill_pos, pre_saved = yield from self._prefill_steps(
+                        job, ids, state, True, start, embeddings, alloc,
+                        save_key=pending, save_pos=save_pos, draft_from=draft_from)
+                    if pre_saved:
+                        pending = None
+                elif pending is not None and start < save_pos < len(ids) - 1:
+                    pp_pre = self._settled(
+                        lambda: _prefill(self.backend, ids[: save_pos + 1], state, True, start, embeddings, alloc),
+                        "prefill (pre-tail)", rid)
+                    taps_pre = (pp_pre or {}).get("export_states")
+                    if taps_pre:
+                        self.backend.draft_prefill_kv(taps_pre, position=start)
+                    self._prefix_save(pending, state, ids, draft_from, pos=save_pos)
+                    pending = None
+                    pparams = self._settled(
+                        lambda: _prefill(self.backend, ids, state, True, save_pos, embeddings, alloc),
+                        "prefill (tail)", rid)
+                    taps_tail = (pparams or {}).get("export_states")
+                    if taps_tail:
+                        self.backend.draft_prefill_kv(taps_tail, position=save_pos)
+                        pparams = dict(pparams)
+                        pparams.pop("export_states", None)
                 else:
                     pparams = self._settled(
                         lambda: _prefill(self.backend, ids, state, True, start, embeddings, alloc),
@@ -4786,8 +4879,9 @@ class TPEngine:
                         # once from the returned taps, as before. The real backend validates each
                         # chunk's export and primes per chunk inside prefill().
                         self.backend.draft_prefill_kv(taps)
-                    self._prefix_save(pending, state, ids, draft_from)
-                    pending = None
+                    if pending is not None:
+                        self._prefix_save(pending, state, ids, draft_from, pos=save_pos)
+                        pending = None
                     t_first = time.perf_counter()
                     anchor, position = int(ids[-1]), len(ids) - 1
                     seq = list(ids)          # seq[:position] is committed, seq[position] the anchor

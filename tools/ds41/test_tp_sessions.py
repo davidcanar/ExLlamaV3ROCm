@@ -1082,3 +1082,90 @@ def test_unused_max_tokens_pages_trimmed_at_end():
         r.check()
     finally:
         r.stop()
+
+
+@pytest.mark.parametrize("spec", [False, True])
+def test_bpe_tail_merge_compaction_fork_and_main_continuation_hit_cache(spec):
+    """When a `tool` turn ending in `[32 ('>'), 128804 ('<|Assistant|>'), 128821 ('<think>')]`
+    is followed by a side compaction fork that merges `>\\n\\n` at `len(p1) - 3` (and then by
+    the main continuation `p1 + reply + tool_out`), `tail_guard=3` + `prefix_slots=4` +
+    `header_slack=4` reuses `len(p1) - 4` on BOTH the fork and the main continuation while
+    still isolating a system-prompt-only subagent into its own session."""
+    sysp = prompt(401, 24)
+    p1 = sysp + prompt(402, 43) + [32, 125, 126]   # len = 70; last 3 tokens model `><|Assistant|><think>`
+    opts = {"prefix_slots": 4, "min_tokens": 16, "save_end": True,
+            "header_slack": 4, "tail_guard": 3}
+
+    def script(r):
+        out = []
+        r1, st1 = r.run(p1, max_tokens=8)
+        out.append((r1, st1))
+        # Side compaction fork: merges token at len(p1) - 3 = 67 (`32` -> `99`), omits r1
+        fork = p1[:-3] + [99] + prompt(403, 24) + [125, 126]
+        out.append(r.run(fork, max_tokens=10))
+        # Main agent continuation from p1 + r1 (diverges from `fork`'s committed seq at 67!)
+        main2 = p1 + ids_of(r1) + prompt(404, 20) + [125, 126]
+        out.append(r.run(main2, max_tokens=8))
+        # Subagent sharing only `sysp` (diverges at 24 << 66): must open session 2, never hijack 1
+        sub = sysp + prompt(405, 36)
+        out.append(r.run(sub, max_tokens=6))
+        return out
+
+    got = both_ms(script, spec=spec, sessions=4, pool_pages=64, session_opts=opts)
+    assert [s["session"] for _, s in got] == [1, 1, 1, 2]
+    assert got[0][1]["cached_tokens"] == 0
+    assert got[1][1]["cached_tokens"] == 66    # compaction fork hit pre-tail checkpoint (70 - 4)
+    assert got[2][1]["cached_tokens"] == 66    # main continuation ALSO hit retained checkpoint 66
+    assert got[3][1]["cached_tokens"] == 0     # subagent isolated into session 2
+
+
+@pytest.mark.parametrize("spec", [False, True])
+def test_interleaved_concurrent_compaction_fork_and_main_turn_both_hit_cache(spec):
+    """Proto 6 (`concurrency=4`): when the background compaction fork (diverging at
+    `len(p1) - 3`) and the main continuation (`p1 + r1 + ...`) arrive concurrently right
+    after turn 1 commits, `active_match` defers the second behind the first in session 1 and
+    BOTH hit the pre-tail checkpoint (`len(p1) - 4`) with zero cold re-prefill."""
+    from test_tp_interleave import IlvRanks as InterleaveRanks
+
+    sysp = prompt(411, 24)
+    p1 = sysp + prompt(412, 43) + [32, 125, 126]   # len = 70
+    opts = {"prefix_slots": 4, "min_tokens": 16, "save_end": True,
+            "header_slack": 4, "tail_guard": 3}
+
+    on = InterleaveRanks(spec=spec, concurrency=4, sessions=4, pool_pages=64, session_opts=opts)
+    off = InterleaveRanks(spec=spec, concurrency=4, sessions=4, pool_pages=64, session_opts=opts)
+    off.engine.mgr.min_match = 10 ** 9
+    try:
+        r1, _ = on.run(p1, max_tokens=8)
+        r1_off, _ = off.run(p1, max_tokens=8)
+        assert r1 == r1_off
+
+        fork = p1[:-3] + [99] + prompt(413, 24) + [125, 126]
+        main2 = p1 + ids_of(r1) + prompt(414, 20) + [125, 126]
+
+        async def burst(h):
+            async def one(ids, mt):
+                st: dict = {}
+                chunks = []
+                async for piece in h.engine.generate("", prompt_ids=list(ids), max_tokens=mt,
+                                                     temperature=0.0, top_p=1.0, stop=[], stats=st):
+                    chunks.append(piece)
+                return "".join(chunks), st
+            return await asyncio.gather(one(fork, 10), one(main2, 8))
+
+        (tf, sf), (tm, sm) = asyncio.run(burst(on))
+        on.sync()
+        on.check()
+        (tf_off, _), (tm_off, _) = asyncio.run(burst(off))
+        off.sync()
+        off.check()
+
+        assert (tf, tm) == (tf_off, tm_off)
+        assert sf["session"] == sm["session"] == 1
+        assert sf["cached_tokens"] == 66
+        assert sm["cached_tokens"] == 66
+        assert on.engine.sched_counters["deferred_conversation"] >= 1
+        assert on.engine.mgr.counters["new_sessions"] == 1
+    finally:
+        on.stop()
+        off.stop()
