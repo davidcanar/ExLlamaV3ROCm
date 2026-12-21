@@ -1453,8 +1453,10 @@ class TPModelBackend:
         except Exception:                                                   # noqa: BLE001  (CPU tests, no GPU)
             pass
 
+    _accepts_next_ids = True
+
     def prefill(self, ids: list[int], state, spec: bool = False, start: int = 0, embeddings=None,
-                alloc: "SessionAlloc | None" = None):
+                alloc: "SessionAlloc | None" = None, next_ids: list[int] | None = None):
         """Cached prefill of all but the last prompt token (the decode loop feeds that one),
         in `span`-row chunks, from position `start` (a restored prefix-cache checkpoint; the
         state must be at that position, 0 for a fresh state).
@@ -1527,6 +1529,9 @@ class TPModelBackend:
                 params["indexed_embeddings"] = list(embeddings)
             if prime_chunk:
                 params["export_state_layers"] = self.export_layers
+            nxt = ids[b : min(b + self.span, n)] if b < n else next_ids
+            if nxt and len(nxt) >= 256 and env_truthy("EXL3_ENGRAM_NEXT_PREFETCH", True):
+                params["next_input_ids"] = torch.tensor(nxt, dtype=torch.long).view(1, -1)
             self.model.prefill(torch.tensor(ids[a:b], dtype=torch.long).view(1, -1), params)
             last_params = params
             if prime_chunk:
@@ -1892,7 +1897,7 @@ class TPModelBackend:
 
 
 def _prefill(backend, ids: list[int], state, spec: bool, start: int, embeddings=None,
-             alloc: "SessionAlloc | None" = None):
+             alloc: "SessionAlloc | None" = None, next_ids: list[int] | None = None):
     """backend.prefill from `start` (the CPU stand-ins without prefix-cache support never get one).
     Image requests add `embeddings`; multi-session requests add `alloc`; the scripted test
     backends without the parameters are called exactly as before (image tests use backends
@@ -1902,6 +1907,8 @@ def _prefill(backend, ids: list[int], state, spec: bool, start: int, embeddings=
         kw["embeddings"] = embeddings
     if alloc is not None:
         kw["alloc"] = alloc
+    if next_ids is not None and getattr(backend, "_accepts_next_ids", False):
+        kw["next_ids"] = next_ids
     if start:
         return backend.prefill(ids, state, spec=spec, start=start, **kw)
     return backend.prefill(ids, state, spec=spec, **kw)
@@ -2781,8 +2788,15 @@ class Rank1Worker:
         dw = int(getattr(self.backend, "draft_window_rows", 0))
         ref_end = job["save_pos"] if (job["save"] is not None and not job.get("saved")) else job["n"]
         chunk_spec = bool(job["spec"] and (dw <= 0 or b > max(0, ref_end - dw)))
+        nxt_ids = None
+        if b < job["n"]:
+            nb = min(b + (b - a), job["n"])
+            if job["save"] is not None and not job.get("saved") and b < job["save_pos"] < nb:
+                nb = job["save_pos"]
+            if nb - b >= 256:
+                nxt_ids = job["ids"][b:nb]
         _prefill(self.backend, job["ids"][: b + 1], job["state"], chunk_spec, a, job["embeds"],
-                 job["alloc"])
+                 job["alloc"], next_ids=nxt_ids)
         job["position"] = b
         if job["save"] is not None and not job.get("saved") and b == job["save_pos"]:
             self._save6(job, int(job["save"]))
@@ -4470,9 +4484,16 @@ class TPEngine:
             dw = int(getattr(self.backend, "draft_window_rows", 0))
             ref_end = save_pos if (save_key is not None and not saved and save_pos is not None) else n
             chunk_spec = bool(spec and (dw <= 0 or b > max(0, ref_end - dw)))
+            nxt_ids = None
+            if b < n:
+                nb = min(b + (b - a), n)
+                if save_key is not None and not saved and save_pos is not None and b < save_pos < nb:
+                    nb = save_pos
+                if nb - b >= 256:
+                    nxt_ids = ids[b:nb]
             self.channel.send({"op": "chunk", "req": job.rid, "a": a, "b": b})
             last = self._settled(
-                lambda: _prefill(self.backend, ids[: b + 1], state, chunk_spec, a, embeddings, alloc),
+                lambda _ni=nxt_ids: _prefill(self.backend, ids[: b + 1], state, chunk_spec, a, embeddings, alloc, next_ids=_ni),
                 f"prefill chunk [{a}, {b})", job.rid) or {}
             if chunk_spec:
                 taps = last.get("export_states")

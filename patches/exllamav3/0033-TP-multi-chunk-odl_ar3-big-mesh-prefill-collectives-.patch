@@ -1,0 +1,114 @@
+From b3561a8dab5cbb240b649365631525731286ca29 Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Mon, 21 Dec 2026 15:47:39 -0700
+Subject: [PATCH] TP: multi-chunk odl_ar3 big mesh prefill collectives and
+ cross-chunk Engram NVMe prefetch
+
+Split >10.48M-element FP32 prefill collectives into stream-ordered odl3_enqueue_big slices (EXL3_TP_ODL_AR3_BIG_MULTI=4) so EXL3_TP_SPAN=3584/4096 stays on the 1-hop OdinLink Thunderbolt mesh instead of falling back to RCCL, and stage the next prefill chunk's Engram RowTable rows (next_input_ids / EXL3_ENGRAM_NEXT_PREFETCH=1) asynchronously behind trailing transformer layers.
+---
+ exllamav3/model/model_tp.py                   |  1 +
+ exllamav3/model/model_tp_fn.py                |  5 +++++
+ exllamav3/model/model_tp_odl.py               | 21 +++++++++++++------
+ .../modules/arch_specific/deepseek_v41.py     | 18 +++++++++++++++-
+ 4 files changed, 38 insertions(+), 7 deletions(-)
+
+diff --git a/exllamav3/model/model_tp.py b/exllamav3/model/model_tp.py
+index 00d638d1..9b0d8164 100644
+--- a/exllamav3/model/model_tp.py
++++ b/exllamav3/model/model_tp.py
+@@ -751,6 +751,7 @@ class Model_TPMixin:
+             "recurrent_slots_scan_in",
+             "inv_freq",
+             "input_ids",     # hash-MoE routing (DeepSeek-V4 bootstrap layers)
++            "next_input_ids", # cross-chunk async Engram NVMe prefetch
+         ]:
+             p = params.get(tensor_param)
+             if p is not None:
+diff --git a/exllamav3/model/model_tp_fn.py b/exllamav3/model/model_tp_fn.py
+index 8af63cf9..9e5b7b1f 100644
+--- a/exllamav3/model/model_tp_fn.py
++++ b/exllamav3/model/model_tp_fn.py
+@@ -305,9 +305,14 @@ def mp_model_forward(
+         "recurrent_slots_scan_in",
+         "inv_freq",
+         "input_ids",     # hash-MoE routing (DeepSeek-V4 bootstrap layers)
++        "next_input_ids", # cross-chunk async Engram NVMe prefetch
+     ]:
+         p = params.get(tensor_param)
+         if p is not None:
++            if tensor_param == "next_input_ids":
++                params["next_input_ids_cpu"] = consumer.recv(p, cuda = False)
++                params.pop("next_input_ids", None)
++                continue
+             if tensor_param in ("input_ids", "cache_seqlens"):
+                 # Host copy for CPU-side consumers (Engram hashing, BC_Attention::split_config):
+                 # reading the device copy back would be a device sync in the middle of the module walk
+diff --git a/exllamav3/model/model_tp_odl.py b/exllamav3/model/model_tp_odl.py
+index e4e0b9ca..d42e8951 100644
+--- a/exllamav3/model/model_tp_odl.py
++++ b/exllamav3/model/model_tp_odl.py
+@@ -232,17 +232,26 @@ class OdlAllReduceMesh:
+                     self.ops += 1
+                     off += n
+                 return True
+-            if not (self.big and code == _DT_FP32_BF16WIRE and t.numel() <= self.big_max):
++            big_chunk_max = int(os.environ.get("EXL3_TP_ODL_AR3_BIG_MULTI", "4")) * self.big_max
++            if not (self.big and code == _DT_FP32_BF16WIRE and t.numel() <= big_chunk_max):
+                 return False
+             if self.lib.odl3_last_error():
+                 raise RuntimeError("odl_ar3: transport error latched by a previous all-reduce "
+                                    "(peer gone or link down); restart all ranks")
+             stream = torch.cuda.current_stream(t.device).cuda_stream
+-            rc = self.lib.odl3_enqueue_big(ctypes.c_void_p(stream), ctypes.c_void_p(t.data_ptr()),
+-                                           ctypes.c_void_p(t.data_ptr()), t.numel() * t.element_size(), code)
+-            if rc != 0:
+-                raise RuntimeError(f"odl_ar3: big enqueue failed ({rc})")
+-            self.big_ops += 1
++            base_ptr = t.data_ptr()
++            elt_bytes = t.element_size()
++            total_elems = t.numel()
++            off = 0
++            while off < total_elems:
++                n = min(self.big_max, total_elems - off)
++                ptr = base_ptr + off * elt_bytes
++                rc = self.lib.odl3_enqueue_big(ctypes.c_void_p(stream), ctypes.c_void_p(ptr),
++                                               ctypes.c_void_p(ptr), n * elt_bytes, code)
++                if rc != 0:
++                    raise RuntimeError(f"odl_ar3: big enqueue failed ({rc})")
++                self.big_ops += 1
++                off += n
+             return True
+         if self.lib.odl3_last_error():
+             raise RuntimeError("odl_ar3: transport error latched by a previous all-reduce "
+diff --git a/exllamav3/modules/arch_specific/deepseek_v41.py b/exllamav3/modules/arch_specific/deepseek_v41.py
+index 1eb73e01..d70aa906 100644
+--- a/exllamav3/modules/arch_specific/deepseek_v41.py
++++ b/exllamav3/modules/arch_specific/deepseek_v41.py
+@@ -230,7 +230,23 @@ class EngramLayer(Module):
+         ids = params.get("input_ids_cpu")
+         ids = params["input_ids"].to("cpu", torch.long) if ids is None else ids.to(torch.long)
+         hist, mm = self._history(ids, params, update = True)
+-        kv = self.wkv.forward(self.embed.forward(hist, params), params)
++        emb_out = self.embed.forward(hist, params)
++        next_ids = params.get("next_input_ids_cpu")
++        if next_ids is None and "next_input_ids" in params:
++            next_ids = params["next_input_ids"].to("cpu", torch.long)
++        if next_ids is not None and os.environ.get("EXL3_ENGRAM_NEXT_PREFETCH", "1") != "0":
++            table = getattr(self.embed, "table", None)
++            if table is not None and next_ids.dim() == 2 and next_ids.shape[1] >= 256:
++                n_ids = next_ids.to(torch.long)
++                if params.get("indexed_embeddings"):
++                    mm_n = n_ids >= FIRST_MM_EMBEDDING_INDEX
++                    if mm_n.any():
++                        n_ids = n_ids.masked_fill(mm_n, self.pad_token_id)
++                n_mapped = self.token_map[n_ids]
++                next_hist = torch.cat((hist[:, -self.embed.context_len:], n_mapped), dim = 1)
++                n_rows = next_hist.shape[0] * n_mapped.shape[1] * self.embed.num_heads
++                table.prefetch(next_hist, n_rows, self.embed._resolve)
++        kv = self.wkv.forward(emb_out, params)
+         key = self.norm_key.forward(kv[..., :H * D].view(bsz, seq, H, D), params, out_dtype = torch.float)
+         query = self.norm_query.forward(x, params, out_dtype = torch.float)
+         gate = torch.bmm(query.view(-1, 1, D), key.reshape(-1, D, 1)).view(bsz, seq, H)
+-- 
+2.56.0
+
