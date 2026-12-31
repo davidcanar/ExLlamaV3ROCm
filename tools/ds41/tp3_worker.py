@@ -32,6 +32,7 @@ def main() -> int:
     master_addr = os.environ.get("EXLLAMA_MASTER_ADDR", "10.0.2.1")
 
     print(f"tp3: rank {rank} starting DS4.1 cached TP load (world size {world})", flush=True)
+    tp_engine.apply_irq_cpu_affinity(log=print)
     backend = tp_engine.TPModelBackend.load(rank=rank, world_size=world, progress=False)
     channel = tp_engine.ControlChannel.connect(
         master_addr, control_port,

@@ -56,14 +56,14 @@ index 55f91ea..3a3f27e 100644
 +static DECLARE_WAIT_QUEUE_HEAD(protocol_dispatch_wait);
 +
  /* UUID for XDomain discovery protocol: b638d70e-42ff-40bb-97c2-90e2c0b2ff07 */
-@@ -649,2 +659,5 @@ void tb_unregister_protocol_handler(struct tb_protocol_handler *handler)
+@@ -648,4 +658,51 @@ void tb_unregister_protocol_handler(struct tb_protocol_handler *handler)
  	mutex_unlock(&xdomain_lock);
 +
 +	wait_event(protocol_dispatch_wait,
 +		   !atomic_read(&protocol_dispatch_active));
  }
-@@ -652,2 +665,46 @@ EXPORT_SYMBOL_GPL(tb_unregister_protocol_handler);
- 
+ EXPORT_SYMBOL_GPL(tb_unregister_protocol_handler);
++
 +/**
 + * tb_register_protocol_handler_xd() - Register a source-XDomain handler
 + * @handler: Handler to register
@@ -107,8 +107,7 @@ index 55f91ea..3a3f27e 100644
 +		   !atomic_read(&protocol_dispatch_active));
 +}
 +EXPORT_SYMBOL_GPL(tb_unregister_protocol_handler_xd);
-+
- static void update_property_block(struct tb_xdomain *xd)
+ 
 @@ -2457,4 +2514,7 @@ bool tb_xdomain_handle_request(struct tb *tb, enum tb_cfg_pkg_type type,
  	const struct tb_protocol_handler *handler, *tmp;
 +	const struct tb_protocol_handler_xd *hxd;

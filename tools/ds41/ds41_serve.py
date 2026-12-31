@@ -349,6 +349,9 @@ def create_app(engine: Any, model_id: str, defaults: Defaults | None = None) -> 
                             **({"images": body["_images"]} if body.get("_images") else {}),
                             **({"speculative": body["speculative"]} if body.get("speculative") is not None else {}),   # LOCAL (exl3-tp)
                             **({"spec_k": body["spec_k"]} if body.get("spec_k") is not None else {}),                 # LOCAL (exl3-tp)
+                            **({"decoder_replay": body["decoder_replay"]} if body.get("decoder_replay") is not None else {}),  # LOCAL (exl3-tp)
+                            **({"prefill_overlap": body["prefill_overlap"]} if body.get("prefill_overlap") is not None else {}),  # LOCAL (exl3-tp)
+                            **({"first_logprobs_k": body["_first_logprobs_k"]} if body.get("_first_logprobs_k") else {}),
                             **({"session": body["session"]} if body.get("session") is not None else {}),              # LOCAL (exl3-tp): explicit session slot
                             **({"ignore_eos": True} if body.get("_ignore_eos") else {}),
                             **({"cache_prompt": False} if body.get("cache_prompt") is False else {}),
@@ -459,6 +462,10 @@ def create_app(engine: Any, model_id: str, defaults: Defaults | None = None) -> 
                 raise web.HTTPBadRequest(reason="speculative must be boolean")
             if body.get("spec_k") is not None and (not isinstance(body["spec_k"], int) or isinstance(body["spec_k"], bool) or body["spec_k"] < 1):
                 raise web.HTTPBadRequest(reason="spec_k must be a positive integer")
+            if body.get("decoder_replay") is not None and (not isinstance(body["decoder_replay"], int) or isinstance(body["decoder_replay"], bool) or body["decoder_replay"] < 0):
+                raise web.HTTPBadRequest(reason="decoder_replay must be a non-negative integer")
+            if body.get("prefill_overlap") is not None and not isinstance(body["prefill_overlap"], bool):
+                raise web.HTTPBadRequest(reason="prefill_overlap must be boolean")
             if body.get("speculative") is True and not getattr(engine, "dspark", False):
                 raise web.HTTPBadRequest(reason="speculative decoding is not enabled on this server")
             prompt, parse_tools = render_request(body)
@@ -762,6 +769,18 @@ def create_app(engine: Any, model_id: str, defaults: Defaults | None = None) -> 
                    "temperature": float(defaults.temperature if body.get("temperature") is None else body["temperature"]),
                    "top_p": float(defaults.top_p if body.get("top_p") is None else body["top_p"]),
                    "cache_prompt": body.get("cache_prompt", True), "_cache_salt": salt_of(body)}
+            if body.get("speculative") is not None:
+                job["speculative"] = bool(body["speculative"])
+            if body.get("decoder_replay") is not None:
+                if not isinstance(body["decoder_replay"], int) or isinstance(body["decoder_replay"], bool) or body["decoder_replay"] < 0:
+                    raise web.HTTPBadRequest(reason="decoder_replay must be a non-negative integer")
+                job["decoder_replay"] = int(body["decoder_replay"])
+            if body.get("prefill_overlap") is not None:
+                if not isinstance(body["prefill_overlap"], bool):
+                    raise web.HTTPBadRequest(reason="prefill_overlap must be boolean")
+                job["prefill_overlap"] = bool(body["prefill_overlap"])
+            if isinstance(body.get("logprobs"), int) and not isinstance(body.get("logprobs"), bool) and body["logprobs"] > 0:
+                job["_first_logprobs_k"] = min(int(body["logprobs"]), 512)
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
             raise web.HTTPBadRequest(reason=str(exc)) from exc
 
@@ -779,7 +798,10 @@ def create_app(engine: Any, model_id: str, defaults: Defaults | None = None) -> 
 
         def chunk(text: str, finish: str | None) -> dict[str, Any]:
             return {"id": request_id, "object": "text_completion", "created": created, "model": model_id,
-                    "choices": [{"text": text, "index": 0, "logprobs": None, "finish_reason": finish}]}
+                    "choices": [{"text": text, "index": 0,
+                                 "logprobs": ({"first_top_logprobs": request_stats["first_top_logprobs"]}
+                                              if "first_top_logprobs" in request_stats else None),
+                                 "finish_reason": finish}]}
 
         def finish_and_usage(text: str, stopped: str | None) -> tuple[str, dict[str, Any]]:
             n_new = int(request_stats.get("new_tokens") or engine.count_tokens(text))

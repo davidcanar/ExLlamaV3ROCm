@@ -1,0 +1,46 @@
+diff --git a/driver/odl_tb5_service.c b/driver/odl_tb5_service.c
+index dc1a464..bbf43b6 100644
+--- a/driver/odl_tb5_service.c
++++ b/driver/odl_tb5_service.c
+@@ -182,17 +182,27 @@ static void odl_tb5_scan_xdomains(struct work_struct *work)
+ 		schedule_delayed_work(&odl_tb5_scan_work, 2 * HZ);
+ }
+ 
+-static int odl_tb5_probe(struct tb_service *svc,
+-			 const struct tb_service_id *id)
++static int odl_tb5_probe_common(struct tb_service *svc)
+ {
+ 	struct tb_xdomain *xd = tb_service_parent(svc);
+ 
+-	(void)id;
+ 	if (!xd)
+ 		return -ENODEV;
+ 	return odl_tb5_attach(xd, svc, false);
+ }
+ 
++static int __maybe_unused odl_tb5_probe_v1(struct tb_service *svc,
++					   const struct tb_service_id *id)
++{
++	(void)id;
++	return odl_tb5_probe_common(svc);
++}
++
++static int __maybe_unused odl_tb5_probe_v2(struct tb_service *svc)
++{
++	return odl_tb5_probe_common(svc);
++}
++
+ static int odl_tb5_attach(struct tb_xdomain *xd, struct tb_service *svc,
+ 			  bool bind_any)
+ {
+@@ -423,7 +433,9 @@ static void odl_tb5_remove(struct tb_service *svc)
+ 
+ static struct tb_service_driver odl_tb5_driver = {
+ 	.driver.name	= "odl_tb5",
+-	.probe		= odl_tb5_probe,
++	.probe		= _Generic(((struct tb_service_driver *)0)->probe,
++				   int (*)(struct tb_service *): odl_tb5_probe_v2,
++				   default: odl_tb5_probe_v1),
+ 	.remove		= odl_tb5_remove,
+ 	.id_table	= odl_tb5_ids,
+ };

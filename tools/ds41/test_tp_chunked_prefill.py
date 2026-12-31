@@ -404,3 +404,76 @@ def ctrl_pair_wait(be1, be0, timeout: float = 5.0):
             return
         time.sleep(0.005)
     raise AssertionError("rank 1 did not catch up")
+
+
+# ---- bounded decoder replay (DeepSeek-V4.1) ------------------------------------------------------------------
+
+
+class ReplayFakeCore(FakeCore):
+    decoder_replay_layer_idx = 20
+
+    def _snap(self, ids, params) -> dict:
+        snap = super()._snap(ids, params)
+        snap["decoder_keep_from"] = params.get("decoder_keep_from")
+        snap["decoder_replay_layer"] = params.get("decoder_replay_layer")
+        return snap
+
+    def prefill(self, ids, params):
+        self.prefill_calls.append(self._snap(ids, params))
+        if self.export and "export_state_layers" in params:
+            a = int(params.get("past_len", 0))
+            seq = int(ids.shape[1])
+            kf = int(params.get("decoder_keep_from") or 0)
+            kept = seq - max(0, min(a + seq, kf) - a) if kf > 0 else seq
+            params["export_states"] = [
+                torch.full((1, kept, 4), float(i), dtype=torch.float16)
+                for i in range(self.n_taps)
+            ]
+        return None
+
+
+def test_bounded_decoder_replay_params_and_dspark_tap_offset(monkeypatch):
+    """On DS4.1 (decoder_replay_layer_idx=20), long prefills pass decoder_keep_from = n - replay
+    on every chunk, skip taps on non-tail chunks, and prime DSpark at max(chunk_a, keep_from)."""
+    monkeypatch.setenv("EXL3_DSV4_DECODER_REPLAY", "144")
+    draft = TapRecorderDraft()
+    core = ReplayFakeCore(export=True)
+    be = make_backend(span=256, cache_tokens=2048, page_size=256, spec=True, core=core, draft=draft)
+    ids = list(range(601))                                            # n = 600 -> chunks [0,256), [256,512), [512,600)
+    be.prefill(ids, "state", spec=True)                               # keep_from = 600 - 144 = 456
+    calls = core.prefill_calls
+    assert [c["past_len"] for c in calls] == [0, 256, 512]
+    assert all(c["decoder_keep_from"] == 456 for c in calls)
+    assert all(c["decoder_replay_layer"] == 20 for c in calls)
+    # prime_from = 600 - 128 = 472 -> chunks [256,512) and [512,600) prime DSpark:
+    # chunk [256,512) exports [456,512) = 56 rows at offset 456; chunk [512,600) exports 88 rows at offset 512
+    assert draft.updates == [(56, 456), (88, 512)]
+
+
+def test_bounded_decoder_replay_disabled_with_zero(monkeypatch):
+    monkeypatch.setenv("EXL3_DSV4_DECODER_REPLAY", "0")
+    draft = TapRecorderDraft()
+    core = ReplayFakeCore(export=True)
+    be = make_backend(span=256, cache_tokens=2048, page_size=256, spec=True, core=core, draft=draft)
+    be.prefill(list(range(601)), "state", spec=True)
+    assert all(c["decoder_keep_from"] is None for c in core.prefill_calls)
+    assert draft.updates == [(256, 256), (88, 512)]
+
+
+def test_bounded_decoder_replay_short_prompt_skips_nothing(monkeypatch):
+    monkeypatch.setenv("EXL3_DSV4_DECODER_REPLAY", "144")
+    core = ReplayFakeCore(export=False)
+    be = make_backend(span=256, cache_tokens=2048, page_size=256, core=core)
+    be.prefill(list(range(201)), "state")                             # n = 200 < 144 + 128 = 272
+    assert all(c["decoder_keep_from"] is None for c in core.prefill_calls)
+
+
+def test_compute_decoder_keep_from_respects_save_pos_and_non_ds41(monkeypatch):
+    monkeypatch.setenv("EXL3_DSV4_DECODER_REPLAY", "144")
+    be_non = make_backend(span=256, cache_tokens=2048)
+    assert tp_engine._compute_decoder_keep_from(be_non, 0, 1000, False) == 0
+    be_ds41 = make_backend(span=256, cache_tokens=2048, core=ReplayFakeCore())
+    assert tp_engine._compute_decoder_keep_from(be_ds41, 0, 9984, True) == 9840
+    assert tp_engine._compute_decoder_keep_from(be_ds41, 0, 9984, True, replay_override=0) == 0
+    assert tp_engine._compute_decoder_keep_from(be_ds41, 9800, 9984, True) == 0
+

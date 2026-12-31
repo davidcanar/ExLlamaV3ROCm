@@ -1,7 +1,7 @@
 # patches/exllamav3 — the `multi-node-rocm` branch of ExLlamaV3
 
-Thirty-three commits on top of the PR #449 (`dsv41f`) base of ExLlamaV3 that add the
-cross-host tensor-parallel runtime this deployment runs on and its decode
+Thirty-six commits on top of the PR #449 (`dsv41f`) base of ExLlamaV3 that add the
+cross-host tensor-parallel runtime this deployment runs on and its decode and prefill
 performance work. Generated with:
 
     git format-patch d45e8961..multi-node-rocm
@@ -127,6 +127,12 @@ Commits (in order):
 32. `0032` DS4.1 batched multi-session decode and batched TP-split DSpark drafter: batched projection fastpath (`_forward_cached_batch_proj`, `EXL3_DSV4_BATCH_PROJ=1`) for V4.1/FP8 `DSV4Attention` running `Q/K/V`, compressor, indexer queries, and grouped `wo_a`/`wo_b` once over all `B * S` rows; raise RDNA FP8 GEMV cutoff from `16` to `32` (`EXL3_FP8_GEMV_MAX_M=32` in `fp8.py`, `dsv4.py`, `mlp.py`, `dspark.py`, `fp8_rdna.cu` — rebuild the extension) to eliminate the `M > 16` FP16 dequant cliff; per-slot `export_states` slicing in `mp_model_forward` for `B > 1`; and batched TP-split DSpark drafting + KV refresh (`mp_dspark_tp_draft_batch` with `x[:, :s_run]` sharded `lm_head` slicing & cached scratch buffers, `mp_dspark_tp_update_kv_batch`)
 
 33. `0033` TP multi-chunk `odl_ar3` big-mesh prefill collectives and cross-chunk `Engram` NVMe prefetch: split `> 10,485,760`-element FP32 prefill collectives into back-to-back stream-ordered `odl3_enqueue_big` slices (`EXL3_TP_ODL_AR3_BIG_MULTI=4`) so `EXL3_TP_SPAN=3584/4096` stays on the 1-hop OdinLink Thunderbolt mesh instead of falling back to host-synced RCCL, and stage the next prefill chunk's `Engram` `RowTable` entries (`next_input_ids` / `EXL3_ENGRAM_NEXT_PREFETCH=1`) asynchronously behind trailing transformer layers
+
+34. `0034` ROCm: deterministic RDNA 3.5 WMMA `MXFP4` MoE prefill kernels (`mxfp4_rdna.cu`; rebuild the extension): zero-spill 2-tier `BM=32/64` dispatch (`small_up/down` scalar + `wmma_up_v2/wmma_down_v2` with XOR-swizzled LDS, expert-ID K-swizzle, and `waves_per_eu(6)`), replacing non-deterministic `atomicAdd` with coalesced FP32 `out_sorted` + `d_inv_slots` + canonical fixed-`k` `float4` gather (`2.71×` faster at `M=4096`, `0.000e+00` run-to-run variance, `rel_err=3.46e-5`)
+
+35. `0035` DS4.1: bounded decoder replay prefill and 2-half `odl_ar3` block overlap (`deepseek_v41.py`, `model_tp_fn.py`, `model_tp_odl.py`, `model_tp_backend.py`, `block_sparse_mlp.py`, `dsv4.py`, `transformer.py`): skip redundant decoder-layer (`20..39`) prefill rows before `prompt_len - EXL3_DSV4_DECODER_REPLAY` (default `144`; preserves exact KV compression on layer 20 and sliding-window bounds, `KL < 0.005`), drop unused `y_sorted` scratch in MXFP4 MoE prefill (`-275 MiB`/box), and pipeline row-independent `o_proj` / mHC / MoE+shared across two `[0:mid]`/`[mid:seq]` halves (`EXL3_TP_PREFILL_OVERLAP=1`) overlapping async `odl_ar3` big-mesh collectives on a dedicated non-blocking HIP stream behind GPU compute
+
+36. `0036` ROCm: native RDNA 3.5 WMMA DSA prefill attention/indexer (`dsa_wmma_rdna.{cuh,cu}`, `bindings.cpp`, `dsa_triton.py`; rebuild the extension) and bounded host `Engram` row cache (`row_table.py`): `rocm_dsa_attn_prefill` (`H=16/32`, `D_c=448 + D_r=64`, register-resident `Q`, single `K==V` load, DPP online softmax, fused eq. 26 de-rotation; `2.63–4.10×` faster than Triton, `max_diff=3e-5`) and `rocm_dsa_indexer_prefill` (16-wave `256×32` WMMA scorer with causal block skip; `2.44–3.17×` faster, bit-exact) gated by `EXL3_ROCM_DSA_WMMA=1`, plus `POSIX_FADV_RANDOM` (`EXL3_ROW_FADV_RANDOM=1`) and a collision-free bounded direct-mapped host raw-row cache (`EXL3_ROW_CACHE_MB=256`) in `RowTable`
 
 Apply with `git am` to preserve authorship and commit identity:
 

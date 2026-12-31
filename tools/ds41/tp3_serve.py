@@ -299,6 +299,7 @@ def main() -> None:
 
     engine_opts = serve.parse_engine_opts(args.engine_opt)
     defaults = serve.build_defaults(args)
+    tp_engine.apply_irq_cpu_affinity(log=print)
 
     if args.loader == "tp":
         startup_health.check_model_dir("tp3-serve", args.model, ("config.json", "tokenizer.json"))

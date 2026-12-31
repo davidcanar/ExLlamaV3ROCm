@@ -2,7 +2,7 @@
 
 Serve **DeepSeek-V4.1-Flash-1214** (native full-precision `MXFP4 + FP8`, TP=3), **DeepSeek-V4.1-Flash-1017** (EXL3 `2.9 / 3.84 bpw`, TP=2 or TP=3), and **Ergo-1.1T** (TP=3) across **two or three AMD Strix Halo (`gfx1151`, 128 GB) machines** linked over Thunderbolt / USB4 cables.
 
-This repository packages the full working stack: a one-shot installer (`setup.sh`), 33 ExLlamaV3 ROCm & multi-node tensor-parallel patches, OdinLink-Five multi-cable Thunderbolt transport (`odl_ar2` / `odl_ar3` 1-hop collectives), and an OpenAI-compatible HTTP server with **DSpark speculative decoding**, **multi-session KV prefix caching**, **NVMe disk spill**, and **vision input** (DS4.1).
+This repository packages the full working stack: a one-shot installer (`setup.sh`), 36 ExLlamaV3 ROCm & multi-node tensor-parallel patches, OdinLink-Five multi-cable Thunderbolt transport (`odl_ar2` / `odl_ar3` 1-hop collectives, Linux `7.2–7.4` kernel compatible), and an OpenAI-compatible HTTP server with **DSpark speculative decoding**, **multi-session KV prefix caching**, **NVMe disk spill**, and **vision input** (DS4.1).
 
 ---
 
@@ -27,7 +27,7 @@ This repository packages the full working stack: a one-shot installer (`setup.sh
 
 ## Measured Performance
 
-All numbers below were measured end-to-end over HTTP (`:1234`) on Strix Halo (`gfx1151`) machines running Fedora 44 (kernel `7.2.14`) with OdinLink Thunderbolt collectives enabled.
+All numbers below were measured end-to-end over HTTP (`:1234`) on Strix Halo (`gfx1151`) machines running Fedora 44 (validated on kernels `7.2.14` and Fedora Koji `7.4.0-59.fc46`) with OdinLink Thunderbolt collectives enabled.
 
 ### 1. DeepSeek-V4.1-Flash-1214 — TP=3 (Native `MXFP4 + Block FP8`, 475 GiB, 1M context)
 
@@ -40,8 +40,22 @@ Measured on [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https:
 | DSpark, thinking + math reasoning (`T=0.6`, 512 tok) | **47.1 tok/s** | 77.6 ms/rd | 70.7% acc (3.66 tok/rd) |
 | DSpark, sustained coding (`T=0`, 512 tok) | **47.6–50.1 tok/s** | **75.7–78.0 ms/rd** | **77.1–81.4% acc** (3.71–3.79 tok/rd) |
 | DSpark, 12.6K context coding (`T=0`, top-k regime) | **42.1 tok/s** | **75.0 ms/rd** | 70.4% acc (3.16 tok/rd) |
-| Cold prefill (8.2K / 16.4K / 28.7K tokens) | **490.9–498.3 tok/s** | 16.7 s / 33.0 s / 57.7 s | `SPAN=4096` + multi-chunk `odl_ar3` + async Engram prefetch |
+| Cold prefill (`8.5K / 17.0K / 21.3K / 25.6K / 29.9K` tok, bounded replay `144`) | **1,120–1,479 tok/s** | 7.6 s / 12.2 s / 14.9 s / 17.6 s / 20.2 s | Linux `7.4` + patches `0034`–`0036` (up from `491–498 tok/s`; **2.97×** at 29.9K; `KL=0.0049` vs exact, `KL=0.0` run-to-run) |
+| Cold prefill (`17.0K / 21.3K` tok, exact 40-layer `replay=0`) | **733–778 tok/s** | 23.2 s / 27.4 s | Zero replay approximation (`+48–56%` over baseline from WMMA MoE + WMMA DSA + `odl_ar3` overlap) |
 | Prefix-cached 11.8K follow-up TTFT | — | **0.93 s** | 99.83% cache hit |
+
+#### Cold Prefill Optimization Progression (`patches/exllamav3/0034`–`0036`, `odl_ar3`, Linux `7.4`)
+
+| Configuration | ~8.5K tok | ~17.0K tok | ~21.3K tok | ~25.6K tok | ~29.9K tok | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Previous baseline (`0033`, Linux `7.2.14`) | 490.9 tok/s | 495.0 tok/s | — | — | 498.3 tok/s | `16.7 s / 33.0 s / 57.7 s` |
+| Fedora Koji Linux `7.4.0-59.fc46` baseline | — | — | 505.3 tok/s | — | — | Updated `thunderbolt` + `odl_tb5` (`0014`) + USB4 IRQ affinity |
+| + Deterministic WMMA MXFP4 MoE (`0034`) + `odl_ar3` 2-half overlap (`0035`, `replay=0`) | 653.9 tok/s | — | 697.1 tok/s | — | — | Exact 40-layer; `MXFP4` MoE `66.2 -> 24.4 ms` (**2.71×**) |
+| + Bounded decoder replay `144` (`0035`) + `odl_ar3` 2-half overlap | 1,156.4 tok/s | — | 1,305.3 tok/s | 1,318.3 tok/s | — | `1-wave` `odl3_big_wait_kernel` + `[0:mid]/[mid:seq]` pipeline |
+| **Full stack (`0034`–`0036`, `replay=0`, exact 40-layer)** | — | **733.4 tok/s** | **778.2 tok/s** | — | — | `+48–56%` exact; WMMA DSA attn (**2.6–4.1×**) + indexer (**2.5×**) |
+| **Full stack (`0034`–`0036`, `replay=144`, default)** | **1,119.7 tok/s** | **1,390.6 tok/s** | **1,428.1 tok/s** | **1,457.0 tok/s** | **1,479.2 tok/s** | **2.97×** at 29.9K (`20.2 s` vs `57.7 s`); `KL=0.00000000` run-to-run, `KL=0.0049` vs exact |
+
+- **Verification:** `KL=0.00000000` run-to-run determinism across 40 layers/3 nodes; `KL=0.0049` and `top1=100%` (`exact16=True`) for `replay=144` vs exact `replay=0`; identical DSpark acceptance (`2.0189` at 8.5K); `12.5–14.5 GiB` `MemAvailable` per box.
 
 #### Concurrent Multi-Session Batched Decode (`x1–x6`, 256 tok/stream, thinking on)
 
@@ -109,7 +123,7 @@ True batched decode across concurrent sessions inside `proto 6` (patch `0032` + 
 ## Requirements
 
 - **Machines:** 2 (TP=2) or 3 (TP=3) AMD Strix Halo (`gfx1151`) machines with **128 GB unified memory** each.
-- **OS:** Fedora 44 (validated on kernel `7.2.14-200.fc44.x86_64`), same username and install path (`~/exl3ds4`) on every box, with passwordless SSH (`BatchMode=yes`) from Box1 to Box2 and Box3.
+- **OS:** Fedora 44 (validated on kernels `7.2.14-200.fc44.x86_64` and Koji `7.4.0-59.fc46.x86_64`), same username and install path (`~/exl3ds4`) on every box, with passwordless SSH (`BatchMode=yes`) from Box1 to Box2 and Box3.
 - **Cables & network:**
   - **TP=2:** 1 USB4/Thunderbolt cable between Box1 (`10.0.2.1`) and Box2 (`10.0.2.2`).
   - **TP=3:** 3 USB4/Thunderbolt cables wired in a triangle so every box connects directly to both peers:
@@ -132,7 +146,7 @@ True batched decode across concurrent sessions inside `proto 6` (patch `0032` + 
 
 ### Step 1 — Clone and build the software stack (on every box)
 
-Run on **all boxes** at the same path (`~/exl3ds4`). `setup.sh` is idempotent and installs the Python 3.12 venv, ROCm 10.1 / PyTorch wheels, patched ExLlamaV3 (`patches/exllamav3/0001..0033`), OdinLink userspace/RCCL plugin, `odl_ar2`/`odl_ar3`, and the native `gfx1151` C++/HIP extension:
+Run on **all boxes** at the same path (`~/exl3ds4`). `setup.sh` is idempotent and installs the Python 3.12 venv, ROCm 10.1 / PyTorch wheels, patched ExLlamaV3 (`patches/exllamav3/0001..0036`), OdinLink userspace/RCCL plugin, `odl_ar2`/`odl_ar3`, and the native `gfx1151` C++/HIP extension:
 
 ```bash
 git clone https://github.com/davidcanar/ExLlamaV3ROCm.git ~/exl3ds4
@@ -332,6 +346,8 @@ curl http://localhost:1234/v1/chat/completions \
 | `"cache_salt": "..."` | Isolate or reset the prompt-cache namespace |
 | `"session": 1..4` | Pin a specific conversation slot (normally omitted; prefix auto-matching routes automatically) |
 | `"chat_template_kwargs"` | DS4.1: `{"thinking": false}` (or `"reasoning_effort"`); Ergo-1.1T: `{"enable_thinking": false}` |
+| `"decoder_replay": N` | Override bounded decoder replay rows (`144` default, `0` forces full 40-layer prefill) |
+| `"prefill_overlap": bool` | Toggle 2-half `odl_ar3` prefill compute/comm overlap for this request |
 
 - **Vision (DS4.1 TP=2 / TP=3):** Send standard OpenAI `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` parts; DSpark, prefix caching, and SSE streaming all compose with vision.
 - **Multi-session KV cache & NVMe spill:** Independent conversations share the KV pool (`EXL3_TP_SESSIONS=12` / `EXL3_TP_CONCURRENCY=8` / `EXL3_DEFAULT_MAX_TOKENS=262144` on DS4.1 with post-turn unused KV page trimming and bounded `512 MiB` `HostPool`; `8` / `1` on Ergo-1.1T) and are matched automatically by prompt prefix. When more conversations arrive, the LRU session spills to per-rank NVMe images (with `POSIX_FADV_DONTNEED` page-cache release and `malloc_trim(0)`) and reloads transparently on its next turn instead of re-prefilling. On Ergo-1.1T, each of the 8 hot sessions owns an isolated GPU drafter KV ring (`8 × 20` pages = `300 MiB` at `4K` window) so multi-agent tool workflows avoid spill churn and keep speculative acceptance intact.
@@ -358,6 +374,11 @@ curl http://localhost:1234/v1/chat/completions \
 | --- | --- | --- | --- |
 | `EXL3_TP_BUDGETS` | `111.5,112.5,109.0` (`1214`) / `101,101,98` (`1017`) | `109.8,111.7,112.3` | Per-rank weight budget (GiB) |
 | `EXL3_TP_SPAN` | `4096` (`1214`) / `2048` (`1017`) | `512` | Prefill chunk rows (multi-chunk `odl_ar3` mesh + cross-chunk Engram prefetch) |
+| `EXL3_DSV4_DECODER_REPLAY` | `144` (`0` disables) | — | Bounded decoder replay window for layers `20..39` during DS4.1 prefill (`0035`) |
+| `EXL3_TP_PREFILL_OVERLAP` | `1` | `1` | 2-half `TransformerBlock` compute/comm pipeline over async `odl_ar3` big mesh (`0035`) |
+| `EXL3_ROCM_DSA_WMMA` | `1` | — | Native RDNA 3.5 WMMA DSA prefill attention & indexer kernels (`0036`) |
+| `EXL3_ROW_CACHE_MB` / `FADV_RANDOM` | `256` / `1` | `256` / `1` | Bounded direct-mapped host `Engram` raw-row cache (MiB) + `POSIX_FADV_RANDOM` (`0036`) |
+| `EXL3_TP_IRQ_AFFINITY` | `1` | `1` | Exclude USB4/Thunderbolt DMA ring MSI-X IRQ CPUs (and SMT siblings) from worker threads |
 | `EXL3_NATIVE_FP8_FP4` | `1` (`1214`) | `1` | Load native `MXFP4` + `[32,32]` UE8M0 `FP8` weights without dequantizing to FP16 |
 | `EXL3_TP_COMPUTE_WEIGHTS` | Uniform | `1.06,1.06,0.88` | Asymmetric head/channel split (`3/3/2` KV heads on Ergo to keep Box3 light) |
 | `EXL3_TP_CACHE_TOKENS` / `SAFE_CTX` | `1048576` | `1048576` | Shared KV pool & advertised max context |
@@ -380,7 +401,13 @@ Full knob reference: [tools/ds41/README.md](tools/ds41/README.md#knobs-and-defau
 
 ---
 
-## Key Engineering Highlights (`patches/exllamav3/0001..0033`)
+## Key Engineering Highlights (`patches/exllamav3/0001..0036`)
+
+- **DS4.1-1214 Prefill Acceleration Stack (`0034`–`0036`, `odl_ar3`, Linux `7.4`):** Lifted cold prefill from `491–498 tok/s` to **`1,120–1,479 tok/s`** (`8.5K–29.9K` tokens, **2.97×** at `29.9K`; `733–778 tok/s` even with exact 40-layer `replay=0`) with **`KL=0.00000000`** run-to-run determinism and zero decode regression:
+  - **Linux `7.4` + OdinLink compatibility (`patches/linux/0001`, `patches/odinlink/0014`, `odinlink-multilink/build.sh`):** Updated `thunderbolt` XDomain patch and `odl_tb5` `tb_service` probe API (`LINUX_VERSION_CODE >= 7.4`) plus `objtool`/`sign-file` `kbuild` helper builds for Fedora Koji `7.4.0-59.fc46`, and added automatic USB4 DMA IRQ CPU affinity (`EXL3_TP_IRQ_AFFINITY=1`).
+  - **Deterministic RDNA 3.5 WMMA MXFP4 MoE Prefill (`0034`):** Zero-spill 2-tier `BM=32/64` kernels (`small_up/down` + `wmma_up_v2/wmma_down_v2` with XOR-swizzled LDS, expert-ID K-swizzle, `waves_per_eu(6)`), replacing non-deterministic `atomicAdd` with coalesced FP32 `out_sorted` + `d_inv_slots` + canonical fixed-`k` `float4` gather (`66.2 -> 24.4 ms` at `M=4096`, **2.71×**, `0.000e+00` variance, `rel_err=3.46e-5`).
+  - **Bounded Decoder Replay + 2-Half `odl_ar3` Overlap (`0035`, `odl_ar3.hip`):** Skips redundant decoder-layer (`20..39`) rows prior to `prompt_len - 144` (`EXL3_DSV4_DECODER_REPLAY=144`, `KL=0.0049` vs exact `replay=0`, identical DSpark acceptance), splits `odl3_big_wait_kernel<<<1, 1>>>` so GPU polling uses 1 lane instead of 40 CUs, and overlaps 3 of 4 big all-reduces per layer behind `[0:mid]`/`[mid:seq]` `o_proj`/MoE compute (`EXL3_TP_PREFILL_OVERLAP=1`, `+10–14%`).
+  - **Native RDNA 3.5 WMMA DSA Attention/Indexer + Host Engram Row Cache (`0036`):** Replaces Triton prefill attention (`H=32`: `27.4 -> 10.4 ms` **2.63×**, `H=16`: `24.4 -> 5.95 ms` **4.10×**, `max_diff=3e-5`) and lightning indexer (`T=16K`: `24.2 -> 9.64 ms` **2.51×**, bit-exact) with dedicated `gfx1151` HIP WMMA kernels (`EXL3_ROCM_DSA_WMMA=1`), and adds `POSIX_FADV_RANDOM` + a collision-free `256 MiB` host raw-row cache in `RowTable` (`EXL3_ROW_CACHE_MB=256`).
 
 - **DS4.1-1214 Prefill Speedups (`0030`, `0033` + `tp_engine.py`):** Sustained cold prefill lifted from `~405–420` to **~491–498 tok/s** (`+22–26%`, zero `odl_ar3` NACKs, zero decode regression) via per-`H` `dsa_mqa` prefill tiling (`EXL3_DSA_MQA_TUNE=1`, `2.28×` faster `H=16` on `box3`), `EXL3_TP_SPAN=4096` filling `BM=64` MXFP4 WMMA tiles (`384` experts `top-6` = `64` rows/expert), multi-chunk `odl3_enqueue_big` (`EXL3_TP_ODL_AR3_BIG_MULTI=4`) keeping `>10.48M`-element collectives on the 1-hop OdinLink Thunderbolt mesh, and cross-chunk asynchronous `Engram` NVMe `RowTable` prefetching (`EXL3_ENGRAM_NEXT_PREFETCH=1`) behind trailing layers.
 
@@ -422,8 +449,8 @@ tools/ds41/                   OpenAI HTTP server, TP engine, launchers, and 700+
   tp_engine.py                Lockstep TP runtime, DSpark loop, prefix caching, session & disk managers
   ergo_chat.py, ergo_parse.py Ergo chat template and streaming reasoning/tool-call parser
   odl_peer_probe.py           Per-boot OdinLink cable-map prober
-patches/exllamav3/            33 ExLlamaV3 patches (git am) on PR #449 (d45e8961)
-patches/odinlink/             12 OdinLink-Five patches (driver fixes, multi-cable demux, RCCL plugin)
+patches/exllamav3/            36 ExLlamaV3 patches (git am) on PR #449 (d45e8961)
+patches/odinlink/             13 OdinLink-Five patches (driver fixes, multi-cable demux, Linux 7.4 API, RCCL plugin)
 patches/linux/                Linux thunderbolt core source-XDomain protocol patch
 odinlink-multilink/           Kernel module build/install scripts and RUNBOOK
 odl_ar2/, odl_ar3/            1-hop OdinLink all-reduce libraries for TP=2 and TP=3

@@ -1,0 +1,1660 @@
+From 0e0f2cb0e1fdf90f82fa0e1a56bc38121f750ada Mon Sep 17 00:00:00 2001
+From: David Canar <davidcanar@gmail.com>
+Date: Thu, 31 Dec 2026 09:52:26 -0700
+Subject: [PATCH 35/36] DS4.1: bounded decoder replay prefill and 2-half
+ odl_ar3 block overlap
+
+Skip redundant decoder-layer (20..39) prefill compute before prompt_len - EXL3_DSV4_DECODER_REPLAY (default 144, preserving exact KV compression on layer 20 and sliding-window bounds), drop unused y_sorted scratch in MXFP4 MoE prefill, and pipeline row-independent attention o_proj / mHC / MoE+shared in two [0:mid]/[mid:seq] halves (EXL3_TP_PREFILL_OVERLAP=1) overlapping async odl_ar3 big-mesh all-reduces on a dedicated non-blocking HIP stream behind GPU compute.
+---
+ exllamav3/architecture/deepseek_v41.py |  14 +
+ exllamav3/model/model_tp_backend.py    |  33 ++
+ exllamav3/model/model_tp_fn.py         | 149 +++++---
+ exllamav3/model/model_tp_odl.py        |  52 ++-
+ exllamav3/modules/block_sparse_mlp.py  | 488 ++++---------------------
+ exllamav3/modules/dsv4.py              |  84 ++++-
+ exllamav3/modules/transformer.py       | 284 +++++++-------
+ 7 files changed, 511 insertions(+), 593 deletions(-)
+
+diff --git a/exllamav3/architecture/deepseek_v41.py b/exllamav3/architecture/deepseek_v41.py
+index 703d2058..40dd1773 100644
+--- a/exllamav3/architecture/deepseek_v41.py
++++ b/exllamav3/architecture/deepseek_v41.py
+@@ -271,6 +271,20 @@ class DeepseekV41Model(Model):
+ 
+         self.last_kv_module_idx = len(self.modules) - 1
+ 
++        # Bounded decoder replay boundary (gufo): on V4.1, the last KV source layer
++        # (layer 20, compress_ratio=1) owns the sole global KV pool read by all decoder
++        # layers 20..N-1. When all Engram layers precede it and all DSpark target layers
++        # lie at or after it, prefill prefix rows only need layer 20's compressor + indexer
++        # keys and can skip layers 20..N-1 until the final replay tail.
++        self.decoder_replay_layer_idx = None
++        if (
++            config.kv_source_layer_ids
++            and config.compress_ratios[config.kv_source_layer_ids[-1]] == 1
++            and all(i < config.kv_source_layer_ids[-1] for i in config.engram_layer_ids)
++            and all(i >= config.kv_source_layer_ids[-1] for i in config.dspark_target_layer_ids)
++        ):
++            self.decoder_replay_layer_idx = int(config.kv_source_layer_ids[-1])
++
+         self.modules += [
+             HyperHead(
+                 config = config,
+diff --git a/exllamav3/model/model_tp_backend.py b/exllamav3/model/model_tp_backend.py
+index 14548444..3c570118 100644
+--- a/exllamav3/model/model_tp_backend.py
++++ b/exllamav3/model/model_tp_backend.py
+@@ -80,6 +80,15 @@ class TPBackendNull:
+     def all_reduce(self, tensor: torch.Tensor, contribution: bool = True):
+         pass
+ 
++    def can_all_reduce_async_numel(self, numel: int) -> bool:
++        return False
++
++    def all_reduce_async(self, tensor: torch.Tensor, contribution: bool = True):
++        return None
++
++    def wait_all_reduce(self, handle, device):
++        pass
++
+     def gather(self, tensor, out_tensor, gather_devices, output_device, ldims):
+         pass
+ 
+@@ -283,6 +292,30 @@ class TPBackendNCCL:
+             _pr.stop(_t)
+ 
+ 
++    def can_all_reduce_async_numel(self, numel: int) -> bool:
++        return bool(
++            self.cross_host
++            and self.odl is not None
++            and hasattr(self.odl, "can_big_async_numel")
++            and self.odl.can_big_async_numel(numel)
++        )
++
++    def all_reduce_async(self, tensor: torch.Tensor, contribution: bool = True):
++        if (
++            self.cross_host
++            and self.odl is not None
++            and hasattr(self.odl, "can_big_async")
++            and self.odl.can_big_async(tensor)
++        ):
++            self._trace_collective("all_reduce_async", tensor, f"contribution={contribution}")
++            return self.odl.all_reduce_big_async_(tensor)
++        self.all_reduce(tensor, contribution = contribution)
++        return None
++
++    def wait_all_reduce(self, handle, device):
++        if handle is not None:
++            torch.cuda.current_stream(device).wait_event(handle)
++
+     def all_reduce_fp32_exact(self, tensor: torch.Tensor):
+         _pr = _tp_prof.PROF if (_tp_prof.ENABLED and _tp_prof.PROF.active) else None
+         if self.cross_host and self.odl is not None and hasattr(self.odl, "try_all_reduce_fp32_exact_"):
+diff --git a/exllamav3/model/model_tp_fn.py b/exllamav3/model/model_tp_fn.py
+index 9e5b7b1f..1cb7e44b 100644
+--- a/exllamav3/model/model_tp_fn.py
++++ b/exllamav3/model/model_tp_fn.py
+@@ -313,10 +313,10 @@ def mp_model_forward(
+                 params["next_input_ids_cpu"] = consumer.recv(p, cuda = False)
+                 params.pop("next_input_ids", None)
+                 continue
+-            if tensor_param in ("input_ids", "cache_seqlens"):
+-                # Host copy for CPU-side consumers (Engram hashing, BC_Attention::split_config):
+-                # reading the device copy back would be a device sync in the middle of the module walk
+-                params[f"{tensor_param}_cpu"] = consumer.recv(p, cuda = False)
++            if tensor_param == "input_ids":
++                # Host copy for CPU-side consumers (Engram hashing): reading the device copy back
++                # would be a device sync in the middle of the module walk
++                params["input_ids_cpu"] = consumer.recv(p, cuda = False)
+             params[tensor_param] = consumer.recv(p, cuda = True)
+ 
+     p = params.get("indexed_embeddings")
+@@ -349,46 +349,111 @@ def mp_model_forward(
+     if stream_hash:
+         local_context["_hash_passes"] = local_context.get("_hash_passes", 0) + 1
+ 
+-    for idx, module in enumerate(modules):
+-        logits_layer = module.caps.get("logits_output")
+-        if logits_layer and (num := params.get("last_tokens_only")):
+-            x = x[..., -num:, :].contiguous()
+-        if prefill:
+-            params["prefill"] = (idx == last_kv_module_idx)
+-        x = module.prepare_for_device(x, params)
+-        if _do_prof:
+-            _cname = type(module).__name__
+-            if _cname == "TransformerBlock":
+-                x = module.forward(x, params)
+-            else:
+-                _tag = "lm_head" if module.key == "head" else ("lm_gather" if _cname == "Gather" else _cname.lower())
+-                _tp_prof.PROF.stage = _tag
+-                _mt = _tp_prof.PROF.start(_tag)
+-                x = module.forward(x, params)
+-                _tp_prof.PROF.stop(_mt)
+-                _tp_prof.PROF.stage = ""
+-        else:
+-            x = module.forward(x, params)
+-        if stream_hash and x is not None:
+-            hc_flush(params)
+-            import hashlib
+-            h = hashlib.sha1(x.detach().contiguous().cpu().numpy().tobytes()).hexdigest()[:12]
+-            print(f"stream-hash dev={local_context['device']} pass={local_context['_hash_passes']} {idx:3d} {module.key:<44} {h} {tuple(x.shape)} {x.dtype}", flush = True)
+-        if prefill and idx == last_kv_module_idx:
+-            hc_flush(params)
+-            if params.get("export_states"):
++    dec_keep_from = params.get("decoder_keep_from") if (prefill and not warmup and single_idx is None) else None
++    dec_replay_layer = int(params.get("decoder_replay_layer", 20)) if dec_keep_from else None
++    _dec_rs_saved = None
++    _dec_hc_saved = None
++
++    def _dec_restore():
++        nonlocal _dec_rs_saved, _dec_hc_saved
++        if _dec_rs_saved is not None:
++            _r0, _orig_pos, _orig_wshift = _dec_rs_saved
++            _r0.position = _orig_pos
++            _r0.wshift = _orig_wshift
++            _dec_rs_saved = None
++        if _dec_hc_saved is not None:
++            params["hc_pre"] = _dec_hc_saved
++            _dec_hc_saved = None
++        params.pop("decoder_ring_target_beg", None)
++        params.pop("decoder_win_floor", None)
++
++    try:
++        for idx, module in enumerate(modules):
++            if (
++                dec_keep_from is not None
++                and dec_keep_from > 0
++                and getattr(module, "layer_idx", None) == dec_replay_layer
++                and hasattr(module, "compress_only")
++                and getattr(module, "attn", None) is not None
++                and getattr(module.attn, "compressor", None) is not None
++            ):
+                 _rs = params.get("recurrent_states")
+-                _es = params["export_states"]
+-                _exp_map = local_context.setdefault("last_export_states", {})
+-                if _rs and len(_rs) > 1 and _es[0].shape[0] >= len(_rs):
+-                    for _i, _r in enumerate(_rs):
+-                        _exp_map[int(_r.slot)] = [_t[_i : _i + 1] for _t in _es]
++                if _rs and len(_rs) == 1 and x.ndim >= 2 and x.shape[0] == 1:
++                    _r0 = _rs[0]
++                    _pos0 = int(_r0.position)
++                    _seq = int(x.shape[1])
++                    _skip = max(0, min(_pos0 + _seq, int(dec_keep_from)) - _pos0)
++                    _kept = _seq - _skip
++                    if _skip > 0:
++                        hc_flush(params)
++                        _dec_hc_saved = params.get("hc_pre")
++                        if _dec_hc_saved is not None:
++                            params["hc_pre"] = _dec_hc_saved[:, :_skip].contiguous()
++                        _x_skip = x[:, :_skip].contiguous() if _kept > 0 else x
++                        module.compress_only(_x_skip, params)
++                        if _kept == 0:
++                            assert not params.get("export_state_layers"), \
++                                "bounded decoder replay: export_state_layers set on fully skipped chunk"
++                            _dec_restore()
++                            backend.end_cpu_reduce_jobs()
++                            params.pop("prefill", None)
++                            return _wshift_readback_result(local_context, params, warmup, single_idx)
++                        _dec_rs_saved = (_r0, _r0.position, _r0.wshift)
++                        _target_beg = int(_r0.window_beg) + int(_r0.wshift)
++                        _r0.position = _pos0 + _skip
++                        params["decoder_ring_target_beg"] = _target_beg
++                        params["decoder_win_floor"] = int(dec_keep_from)
++                        x = x[:, _skip:].contiguous()
++                        if _dec_hc_saved is not None:
++                            params["hc_pre"] = _dec_hc_saved[:, _skip:].contiguous()
++                        _sh_slot = params.get("dsv4_shared", {}).get(_r0.slot)
++                        if _sh_slot is not None:
++                            _sh_slot.pop("topk", None)
++                    else:
++                        params["decoder_win_floor"] = int(dec_keep_from)
++
++            logits_layer = module.caps.get("logits_output")
++            if logits_layer and (num := params.get("last_tokens_only")):
++                x = x[..., -num:, :].contiguous()
++            if prefill:
++                params["prefill"] = (idx == last_kv_module_idx)
++            x = module.prepare_for_device(x, params)
++            if _do_prof:
++                _cname = type(module).__name__
++                if _cname == "TransformerBlock":
++                    x = module.forward(x, params)
+                 else:
+-                    _slot = int(_rs[0].slot) if _rs else 0
+-                    _exp_map[_slot] = _es
+-            backend.end_cpu_reduce_jobs()
+-            del params["prefill"]
+-            return _wshift_readback_result(local_context, params, warmup, single_idx)
++                    _tag = "lm_head" if module.key == "head" else ("lm_gather" if _cname == "Gather" else _cname.lower())
++                    _tp_prof.PROF.stage = _tag
++                    _mt = _tp_prof.PROF.start(_tag)
++                    x = module.forward(x, params)
++                    _tp_prof.PROF.stop(_mt)
++                    _tp_prof.PROF.stage = ""
++            else:
++                x = module.forward(x, params)
++            if stream_hash and x is not None:
++                hc_flush(params)
++                import hashlib
++                h = hashlib.sha1(x.detach().contiguous().cpu().numpy().tobytes()).hexdigest()[:12]
++                print(f"stream-hash dev={local_context['device']} pass={local_context['_hash_passes']} {idx:3d} {module.key:<44} {h} {tuple(x.shape)} {x.dtype}", flush = True)
++            if prefill and idx == last_kv_module_idx:
++                hc_flush(params)
++                if params.get("export_states"):
++                    _rs = params.get("recurrent_states")
++                    _es = params["export_states"]
++                    _exp_map = local_context.setdefault("last_export_states", {})
++                    if _rs and len(_rs) > 1 and _es[0].shape[0] >= len(_rs):
++                        for _i, _r in enumerate(_rs):
++                            _exp_map[int(_r.slot)] = [_t[_i : _i + 1] for _t in _es]
++                    else:
++                        _slot = int(_rs[0].slot) if _rs else 0
++                        _exp_map[_slot] = _es
++                _dec_restore()
++                backend.end_cpu_reduce_jobs()
++                del params["prefill"]
++                return _wshift_readback_result(local_context, params, warmup, single_idx)
++    finally:
++        _dec_restore()
+ 
+     if params.get("export_states"):
+         _rs = params.get("recurrent_states")
+diff --git a/exllamav3/model/model_tp_odl.py b/exllamav3/model/model_tp_odl.py
+index d42e8951..40279a32 100644
+--- a/exllamav3/model/model_tp_odl.py
++++ b/exllamav3/model/model_tp_odl.py
+@@ -109,13 +109,16 @@ class OdlAllReduceMesh:
+         self.world = world
+         self.fp32_wire = fp32_wire
+         self.max_wire = min(int(lib.odl3_max_bytes()), int(os.environ.get("EXL3_TP_ODL_AR3_MAX", str(64 * 1024))))
+-        self.chunk_max_wire = max(self.max_wire, int(os.environ.get("EXL3_TP_ODL_AR3_CHUNK_MAX", str(512 * 1024))))
++        # Multi-chunk 1-hop latency path: splits 64 KiB < wire_bytes <= chunk_max_wire into
++        # back-to-back stream-ordered odl3_enqueue calls instead of 2-phase odl3_enqueue_big.
++        self.chunk_max_wire = int(os.environ.get("EXL3_TP_ODL_AR3_CHUNK_MAX", str(512 * 1024)))
+         # big path (EXL3_TP_ODL_AR3_BIG=1): prefill-sized fp32 all-reduces as a mesh reduce-scatter +
+         # all-gather over every cable at once, stream-ordered; fp32 tensors only (bf16 wire)
+         self.big = bool(big) and not fp32_wire
+         self.big_max = int(lib.odl3_big_max_elems()) if self.big else 0
+         self.ops = 0
+         self.big_ops = 0
++        self._comm_stream = None
+ 
+     @classmethod
+     def create(cls, rank: int, world: int, device: int, fp32_wire: bool = False, enabled: bool = True):
+@@ -188,7 +191,7 @@ class OdlAllReduceMesh:
+                           for i in range(lib.odl3_num_devs()) if lib.odl3_peer_rank_of_dev(i) >= 0)
+         self = cls(lib, rank, world, fp32_wire, big = big)
+         print(f" -- odl_ar3: rank {rank} decode all-reduces over the OdinLink mesh ({peers}; "
+-              f"<= {self.max_wire} wire bytes, chunked <= {self.chunk_max_wire})"
++              f"<= {self.max_wire} wire bytes)"
+               + (f"; prefill all-reduces as mesh reduce-scatter + all-gather (<= {self.big_max} fp32 elements)"
+                  if self.big else ""), flush = True)
+         return self
+@@ -282,6 +285,51 @@ class OdlAllReduceMesh:
+         self.ops += 1
+         return True
+ 
++    def can_big_async_numel(self, numel: int) -> bool:
++        if not (self.big and not self.fp32_wire and numel > 0):
++            return False
++        wire_bytes = int(numel) * 2
++        big_chunk_max = int(os.environ.get("EXL3_TP_ODL_AR3_BIG_MULTI", "4")) * self.big_max
++        return wire_bytes > self.chunk_max_wire and int(numel) <= big_chunk_max
++
++    def can_big_async(self, t: torch.Tensor) -> bool:
++        return bool(
++            t.is_cuda and t.is_contiguous() and t.dtype == torch.float32
++            and self.can_big_async_numel(t.numel())
++        )
++
++    def all_reduce_big_async_(self, t: torch.Tensor):
++        """Launch in-place big-mesh SUM all-reduce on a dedicated non-blocking HIP comm stream.
++        Returns a torch.cuda.Event recorded on the comm stream; caller must wait_event before reading t."""
++        if self.lib.odl3_last_error():
++            raise RuntimeError("odl_ar3: transport error latched by a previous all-reduce "
++                               "(peer gone or link down); restart all ranks")
++        cur = torch.cuda.current_stream(t.device)
++        ev_ready = torch.cuda.Event()
++        ev_ready.record(cur)
++        if self._comm_stream is None:
++            self._comm_stream = torch.cuda.Stream(device = t.device)
++        cs = self._comm_stream
++        cs.wait_event(ev_ready)
++        stream_ptr = cs.cuda_stream
++        base_ptr = t.data_ptr()
++        elt_bytes = t.element_size()
++        total_elems = t.numel()
++        off = 0
++        while off < total_elems:
++            n = min(self.big_max, total_elems - off)
++            ptr = base_ptr + off * elt_bytes
++            rc = self.lib.odl3_enqueue_big(ctypes.c_void_p(stream_ptr), ctypes.c_void_p(ptr),
++                                           ctypes.c_void_p(ptr), n * elt_bytes, _DT_FP32_BF16WIRE)
++            if rc != 0:
++                raise RuntimeError(f"odl_ar3: big async enqueue failed ({rc})")
++            self.big_ops += 1
++            off += n
++        t.record_stream(cs)
++        ev_done = torch.cuda.Event()
++        ev_done.record(cs)
++        return ev_done
++
+     def close(self):
+         if self.lib is not None:
+             self.lib.odl3_shutdown()
+diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
+index c65810ef..4645345b 100644
+--- a/exllamav3/modules/block_sparse_mlp.py
++++ b/exllamav3/modules/block_sparse_mlp.py
+@@ -44,9 +44,7 @@ FUSED_ROWS_WIDE = int(os.environ.get("EXL3_MOE_FUSED_ROWS_WIDE", 256))
+ # Deterministic (slot + gather) accumulation for the fused kernel's outputs; EXL3_MOE_FUSED_DET=0
+ # restores the atomic adds
+ FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"
+-MAX_BSZN = 8
+-_rocm_ergo_moe = os.environ.get("EXL3_ROCM_ERGO_MOE", "1") != "0"  # must match MAX_BSZN in exllamav3_ext/libtorch/blocksparse_mlp.h
+-_moe_mixed_fused = os.environ.get("EXL3_MOE_MIXED_FUSED", "1") != "0"
++MAX_BSZN = 8  # must match MAX_BSZN in exllamav3_ext/libtorch/blocksparse_mlp.h
+ 
+ @dataclass
+ class FusedBuffers:
+@@ -181,10 +179,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         key_e_score_bias_vl: str | None = None,
+         key_tid2eid: str | None = None,
+         key_per_expert_scale: str | None = None,
+-        key_experts_prefix: str | None = None,
+-        key_expert_output_norm: str | None = None,
+-        expert_output_norm_eps: float = 1e-12,
+-        routing_gate_transposed_load: bool = True,
+         qmap: str | None = None,
+         out_dtype: torch.dtype = None,
+         activation_fn: str = "silu",
+@@ -271,7 +265,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 qmap = None,
+                 out_dtype = torch.half,
+                 pad_to = 1,
+-                transposed_load = routing_gate_transposed_load,
+             )
+             self.register_submodule(self.routing_gate)
+         else:
+@@ -366,10 +359,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                     None
+                 )
+ 
+-                exp_prefix = key_experts_prefix or key
+                 gate = None if not self.gated else Linear(
+                     config = config,
+-                    key = f"{exp_prefix}.{key_gate}".replace("{expert_idx}", str(idx)),
++                    key = f"{key}.{key_gate}".replace("{expert_idx}", str(idx)),
+                     fkey = fkey_gate,
+                     fidx = idx,
+                     frange = (0, intermediate_size) if key_gate_up_split else None,
+@@ -387,7 +379,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 )
+                 up = Linear(
+                     config = config,
+-                    key = f"{exp_prefix}.{key_up}".replace("{expert_idx}", str(idx)),
++                    key = f"{key}.{key_up}".replace("{expert_idx}", str(idx)),
+                     fkey = fkey_up,
+                     fidx = idx,
+                     frange = (intermediate_size, intermediate_size * 2) if key_gate_up_split else None,
+@@ -406,7 +398,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 )
+                 down = Linear(
+                     config = config,
+-                    key = f"{exp_prefix}.{key_down}".replace("{expert_idx}", str(idx)),
++                    key = f"{key}.{key_down}".replace("{expert_idx}", str(idx)),
+                     fkey = fkey_down,
+                     fidx = idx,
+                     in_features = intermediate_size,
+@@ -486,9 +478,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         self.tid2eid_key = key_tid2eid
+         self.per_expert_scale = None
+         self.per_expert_scale_key = key_per_expert_scale
+-        self.expert_output_norm = None
+-        self.expert_output_norm_key = key_expert_output_norm
+-        self.expert_output_norm_eps = expert_output_norm_eps
+ 
+         self.shared_experts = shared_experts
+         if shared_experts is not None:
+@@ -520,7 +509,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         self.mtile_ok = False
+         self.fused_rows = TEMP_ROWS_FUSED
+         self.batch_recon = None
+-        self.mixed_fused_groups = None
+         self.is_mxfp4 = False
+         self.mxfp4_cfg = None
+         self._cpu_init_state()
+@@ -606,7 +594,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                     self.support_bc_bszn = False
+                     self.multi_gate = self.multi_up = self.multi_down = None
+ 
+-        support_mixed_fused = False
+         if (self.support_quant_paths or self.support_bc_bszn) and self.multi_up is not None and not self.config.infer_params.no_reconstruct:
+             # Enable fully fused kernel if possible (uniform K and uniform mcg or mul1 codebook across
+             # gate/up/down, and an activation the fused kernel implements)
+@@ -615,19 +602,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 self.multi_up.q_cb(),
+                 self.multi_down.q_cb(),
+             )
+-            cb_ok = cbs[0] == cbs[1] == cbs[2] and cbs[0] in ((True, False), (False, True))
+             self.support_fused = (
+                 not self.mixed_K and
+-                cb_ok and
++                cbs[0] == cbs[1] == cbs[2] and cbs[0] in ((True, False), (False, True)) and
+                 self.support_quant_paths
+             )
+-            support_mixed_fused = (
+-                _moe_mixed_fused and
+-                self.mixed_K and
+-                cb_ok and
+-                self.support_quant_paths and
+-                self.expert_output_norm is None
+-            )
+ 
+         # Temp buffers for graph, dq and fused-bsz1 paths
+         numex = self.num_experts_per_tok
+@@ -810,39 +789,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             # N = 128 kernel instances) exist for the mul1 codebook; with them the fused tier's
+             # row capacity rises to FUSED_ROWS_WIDE. Dims that are multiples of 256 keep the
+             # N = 256 instance for the <= 16-row launch only (it is the faster 16-row tiling)
+-            ergo_fused_ok = (
+-                self.expert_output_norm is None
+-                or (not self.gated and self.activation_fn == "relu2" and os.environ.get("EXL3_ERGO_FUSED_MOE", "1") != "0")
+-            )
+-            if (self.support_fused or support_mixed_fused) and ergo_fused_ok:
+-                if support_mixed_fused:
+-                    from collections import defaultdict
+-                    k_buckets = defaultdict(list)
+-                    for e_i in range(len(self.ups)):
+-                        k_g = self.gates[e_i].inner.K if self.gated else self.ups[e_i].inner.K
+-                        k_u = self.ups[e_i].inner.K
+-                        k_d = self.downs[e_i].inner.K
+-                        k_buckets[(k_g, k_u, k_d)].append(e_i)
+-                    mg_groups = []
+-                    n_loc = len(self.ups)
+-                    for kt, eids in sorted(k_buckets.items(), key = lambda kv: -len(kv[1])):
+-                        mu_g = MultiLinear(device, [self.ups[e_i] for e_i in eids], allow_bias = True)
+-                        mg_g = MultiLinear(device, [self.gates[e_i] for e_i in eids], allow_bias = True) if self.gated else mu_g
+-                        md_g = MultiLinear(device, [self.downs[e_i] for e_i in eids], allow_bias = True)
+-                        eids_t = torch.tensor(eids, dtype = torch.long, device = device)
+-                        gid_map = torch.full((n_loc + 1,), -1, dtype = torch.long, device = device)
+-                        for li, e_i in enumerate(eids):
+-                            gid_map[e_i] = li
+-                        mg_groups.append((eids, eids_t, mg_g, mu_g, md_g, gid_map))
+-                    self.mixed_fused_groups = mg_groups
+-                    self.mtile_ok = False
+-                    self.fused_rows = TEMP_ROWS_FUSED
+-                else:
+-                    self.mtile_ok = MTILE and bool(self.multi_up.mul1)
+-                    if self.expert_output_norm is not None:
+-                        self.fused_rows = int(os.environ.get("EXL3_ERGO_FUSED_ROWS", "256"))
+-                    else:
+-                        self.fused_rows = FUSED_ROWS_WIDE if self.mtile_ok else TEMP_ROWS_FUSED
++            if self.support_fused:
++                self.mtile_ok = MTILE and bool(self.multi_up.mul1)
++                self.fused_rows = FUSED_ROWS_WIDE if self.mtile_ok else TEMP_ROWS_FUSED
+                 R = self.fused_rows
+                 C = ext.exl3_moe_max_concurrency(torch.device(device).index)
+                 self.fused_mode_buffers = FusedBuffers(
+@@ -992,15 +941,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 optional = True,
+                 allow_bf16 = True,
+             )
+-        if self.expert_output_norm_key:
+-            eon = self.config.stc.get_tensor(
+-                f"{self.key}.{self.expert_output_norm_key}",
+-                self.device,
+-                float2half = False,
+-                allow_bf16 = True,
+-                no_defer = True,
+-            )
+-            self.expert_output_norm = eon.float().contiguous()
+         if device is not None and torch.device(device).type == "cuda":
+             self.cpu_post_load()
+             self.load_local(**kwargs)
+@@ -1014,13 +954,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         if self.batch_recon is False:
+             return None
+         if self.batch_recon is None:
+-            eon_ok = self.expert_output_norm is None or (not self.gated and self.activation_fn == "relu2")
+-            use_batch_recon = BATCH_RECON or (
+-                self.expert_output_norm is not None and os.environ.get("EXL3_MOE_BATCH_RECON", "1") != "0"
+-            )
+             ok = (
+-                eon_ok and
+-                use_batch_recon and self.bc is not None and self.support_quant_paths and
++                BATCH_RECON and self.bc is not None and self.support_quant_paths and
+                 self.interm_dtype in (torch.half, None, torch.float) and self.multi_up is not None and
+                 self.multi_up.in_features == y.shape[1] and
+                 self.multi_down.out_features == y.shape[1] and
+@@ -1033,21 +968,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             mg, mu, md = self.multi_gate, self.multi_up, self.multi_down
+             scales = {p: ([l.inner.suh for l in m.linears], [l.inner.svh for l in m.linears])
+                       for p, m in (("g", mg), ("u", mu), ("d", md)) if m is not None}
+-            folded = None
+-            if self.expert_output_norm is not None:
+-                # At prefill chunk sizes (cmax ~ 8..64), unfolded reconstruct_batch + had_r_128_batch
+-                # is ~4x faster than reconstruct_had_batch and avoids folded-weight fp16 rounding.
+-                folded = os.environ.get("EXL3_ERGO_RECON_FOLDED", "0") != "0"
+             self.batch_recon = BatchReconLayer(
+                 (mg.in_features, mg.out_features, mg.K) if mg is not None else None,
+                 (mu.in_features, mu.out_features, mu.K),
+                 (md.in_features, md.out_features, md.K),
+                 mg.q_cb() if mg is not None else None, mu.q_cb(), md.q_cb(),
+                 self.activation_fn, self.act_limit, self.device, scales,
+-                folded = folded,
+-                interm_fp32 = self.interm_dtype != torch.half,
+-                expert_output_norm = self.expert_output_norm,
+-                expert_output_norm_eps = self.expert_output_norm_eps)
++                interm_fp32 = self.interm_dtype != torch.half)
+             self.batch_recon.set_static_pointers(
+                 mg.ptrs_trellis if mg is not None else None, mu.ptrs_trellis, md.ptrs_trellis)
+         return self.batch_recon
+@@ -1173,13 +1100,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         self.batch_recon = None
+         self.is_mxfp4 = False
+         self.mxfp4_cfg = None
+-        if self.mixed_fused_groups is not None:
+-            for _, _, mg_g, mu_g, md_g, _ in self.mixed_fused_groups:
+-                if mg_g is not mu_g:
+-                    mg_g.unload()
+-                mu_g.unload()
+-                md_g.unload()
+-            self.mixed_fused_groups = None
+         if self.multi_gate is not None:
+             self.multi_gate.unload()
+             self.multi_gate = None
+@@ -1195,7 +1115,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         self.e_score_bias_vl = None
+         self.tid2eid = None
+         self.per_expert_scale = None
+-        self.expert_output_norm = None
+         self.bcast_sel_bsz1 = None
+         self.bcast_weights_bsz1 = None
+         super().unload()
+@@ -1206,7 +1125,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         self,
+         x: torch.Tensor,
+         params: dict,
+-        out_dtype: torch.dtype | None = None
++        out_dtype: torch.dtype | None = None,
++        skip_tp_collect: bool = False,
+     ) -> torch.Tensor:
+ 
+         if self.alt_residual_channel:
+@@ -1226,7 +1146,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         # f_threshold-1 instead of MAX_BSZN). Expert-range shards (CPU split, TP) are masked
+         # inside the kernel (out-of-range picks contribute exact zeros). Shared experts run
+         # through BC_GatedMLP's own multi-row graph ahead of the kernel (see mlp.py)
+-        bszn_eligible = self.bc is not None and bsz <= MAX_BSZN and self.expert_output_norm is None
++        bszn_eligible = self.bc is not None and bsz <= MAX_BSZN
+         mxfp4_rocm_ok = (
+             self.mxfp4_cfg is not None and
+             getattr(ext, "HAS_ROCM_FP8_MXFP4", False) and
+@@ -1334,15 +1254,18 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             )
+             final_hidden_states = mc["out"][:bsz].view(eshape)
+ 
+-        # Native RDNA MXFP4 zero-sync C++/HIP WMMA prefill fastpath
++        # Native RDNA MXFP4 fused C++/HIP prefill fastpath (bsz > max_bsz: parallel bucketing +
++        # on-the-fly y gather + BM=128 x BN=128/256 RDNA 3.5 WMMA v2 + coalesced atomicAdd)
+         elif mxfp4_rocm_ok:
+             mc = self.mxfp4_cfg
+             I_mx, H_mx = mc["I"], mc["H"]
+             yh_in = y if (y.dtype == torch.half and y.is_contiguous()) else y.half().contiguous()
+             P_tot = bsz * selected_experts.shape[1]
+             E_loc      = mc["u_w_ptrs"].numel()
+-            meta_len   = 2 * P_tot + 1040 + 4 * ((P_tot // 64) + E_loc + 2)
+-            y_sorted   = g_tensor_cache.get_scratch(y.device, P_tot * H_mx, torch.half, "mxfp4_pf_ys", bsz).view(P_tot, H_mx)
++            meta_len   = 2 * P_tot + 1544 + 4 * ((P_tot // 128) + E_loc + 2)
++            # y_sorted is unused by WMMA v2 (on-the-fly gather saves ~275 MiB at SPAN=4096);
++            # out_sorted holds per-slot fp32 down outputs for bit-exact deterministic k-order gather
++            y_sorted   = g_tensor_cache.get_scratch(y.device, 1, torch.half, "mxfp4_pf_ys", 1)
+             act_sorted = g_tensor_cache.get_scratch(y.device, P_tot * I_mx, torch.half, "mxfp4_pf_as", bsz).view(P_tot, I_mx)
+             out_sorted = g_tensor_cache.get_scratch(y.device, P_tot * H_mx, torch.float, "mxfp4_pf_os", bsz).view(P_tot, H_mx)
+             meta_i32   = g_tensor_cache.get_scratch(y.device, meta_len, torch.int32, "mxfp4_pf_meta", bsz)
+@@ -1370,156 +1293,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             )
+             final_hidden_states = fhs_out.view(eshape)
+ 
+-        # Fast decode path for gateless relu2 experts with per-expert output RMSNorm (Ergo):
+-        # 5-launch fused RDNA HIP pipeline (had_u, dot_u, had_relu2_scale, dot_d, rmsnorm_reduce)
+-        # with fallback to separate exl3_mgemm + torch ops when EXL3_ROCM_ERGO_MOE=0 or non-ROCm.
+-        elif (
+-            self.expert_output_norm is not None
+-            and (bsz <= MAX_BSZN or (_rocm_ergo_moe and bsz <= int(os.environ.get("EXL3_ERGO_DECODE_MAX_BSZ", "24")) and hasattr(ext, "exl3_rocm_ergo_moe_decode")))
+-            and self.bc is not None
+-            and self.is_quantized
+-            and self.support_quant_paths
+-            and not self.gated
+-            and self.activation_fn == "relu2"
+-        ):
+-            top_k = self.num_experts_per_tok
+-            H = self.expert_size
+-            Hi = self.ups[0].in_features
+-            Ho = self.downs[0].out_features
+-            y_in = y if H == Hi else F.pad(y, (0, Hi - H))
+-            if (
+-                _rocm_ergo_moe
+-                and hasattr(ext, "exl3_rocm_ergo_moe_decode")
+-                and self.multi_up.K > 0
+-                and self.multi_down.K > 0
+-                and MAX_BSZN * top_k <= 128
+-            ):
+-                if not hasattr(self, "_ergo_row_scale") or self._ergo_row_scale.device != y.device:
+-                    self._ergo_row_scale = g_tensor_cache.get(
+-                        y.device, (MAX_BSZN * top_k,), torch.float, "ergo_moe_row_scale"
+-                    )
+-                cb_u = 2 if self.multi_up.mul1 else (1 if self.multi_up.mcg else 0)
+-                cb_d = 2 if self.multi_down.mul1 else (1 if self.multi_down.mcg else 0)
+-                if bsz <= MAX_BSZN:
+-                    S = bsz * top_k
+-                    out_buf = self.experts_cfg.out_bszn[:bsz]
+-                    ext.exl3_rocm_ergo_moe_decode(
+-                        y_in.contiguous(),
+-                        selected_experts.contiguous(),
+-                        routing_weights.contiguous(),
+-                        self.multi_up.ptrs_trellis,
+-                        self.multi_up.ptrs_suh,
+-                        self.multi_up.ptrs_svh,
+-                        self.multi_down.ptrs_trellis,
+-                        self.multi_down.ptrs_suh,
+-                        self.multi_down.ptrs_svh,
+-                        self.expert_output_norm,
+-                        self.experts_cfg.yh[:S],
+-                        self.experts_cfg.interm_u[:S],
+-                        self.experts_cfg.interm_a[:S],
+-                        self.experts_cfg.out_d[:S],
+-                        self._ergo_row_scale[:S],
+-                        out_buf,
+-                        self.multi_up.K,
+-                        cb_u,
+-                        self.multi_down.K,
+-                        cb_d,
+-                        self.expert_output_norm_eps,
+-                        self.experts_cfg.min_expert,
+-                        self.experts_cfg.max_expert,
+-                    )
+-                    final_hidden_states = out_buf.reshape(eshape)
+-                else:
+-                    out_all = torch.empty((bsz, H), dtype = torch.float, device = y.device)
+-                    for b0 in range(0, bsz, MAX_BSZN):
+-                        b1 = min(b0 + MAX_BSZN, bsz)
+-                        nb = b1 - b0
+-                        S = nb * top_k
+-                        out_c = self.experts_cfg.out_bszn[:nb]
+-                        ext.exl3_rocm_ergo_moe_decode(
+-                            y_in[b0:b1].contiguous(),
+-                            selected_experts[b0:b1].contiguous(),
+-                            routing_weights[b0:b1].contiguous(),
+-                            self.multi_up.ptrs_trellis,
+-                            self.multi_up.ptrs_suh,
+-                            self.multi_up.ptrs_svh,
+-                            self.multi_down.ptrs_trellis,
+-                            self.multi_down.ptrs_suh,
+-                            self.multi_down.ptrs_svh,
+-                            self.expert_output_norm,
+-                            self.experts_cfg.yh[:S],
+-                            self.experts_cfg.interm_u[:S],
+-                            self.experts_cfg.interm_a[:S],
+-                            self.experts_cfg.out_d[:S],
+-                            self._ergo_row_scale[:S],
+-                            out_c,
+-                            self.multi_up.K,
+-                            cb_u,
+-                            self.multi_down.K,
+-                            cb_d,
+-                            self.expert_output_norm_eps,
+-                            self.experts_cfg.min_expert,
+-                            self.experts_cfg.max_expert,
+-                        )
+-                        out_all[b0:b1].copy_(out_c)
+-                    final_hidden_states = out_all.reshape(eshape)
+-            else:
+-                S = bsz * top_k
+-                r_first = self.routing_first or 0
+-                local_e = selected_experts - r_first
+-                active_flat = ((local_e >= 0) & (local_e < self.num_local_experts)).reshape(S)
+-                masked_idx = torch.where(active_flat, local_e.reshape(S), -1).view(1, S)
+-
+-                A_up = y_in.view(1, 1, Hi) if bsz == 1 else y_in.repeat_interleave(top_k, dim = 0).view(S, 1, Hi)
+-                up_out = self.experts_cfg.interm_u[:S]
+-                ext.exl3_mgemm(
+-                    A_up,
+-                    self.multi_up.ptrs_trellis,
+-                    up_out,
+-                    self.multi_up.ptrs_suh,
+-                    self.experts_cfg.yh[:S],
+-                    self.multi_up.ptrs_svh,
+-                    masked_idx,
+-                    None,
+-                    self.multi_up.K,
+-                    -1,
+-                    self.multi_up.mcg,
+-                    self.multi_up.mul1,
+-                    -1,
+-                    -1,
+-                    0,
+-                    1,
+-                )
+-                up_clean = torch.where(active_flat.view(S, 1, 1), up_out, 0.0)
+-                act32 = F.relu(up_clean).float().square()
+-                row_scale = (act32.amax(dim = -1, keepdim = True) / 4096.0).clamp(min = 1.0)
+-                act = (act32 / row_scale).to(torch.half)
+-                dn_out = self.experts_cfg.out_d[:S]
+-                ext.exl3_mgemm(
+-                    act,
+-                    self.multi_down.ptrs_trellis,
+-                    dn_out,
+-                    self.multi_down.ptrs_suh,
+-                    self.experts_cfg.interm_g[:S],
+-                    self.multi_down.ptrs_svh,
+-                    masked_idx,
+-                    None,
+-                    self.multi_down.K,
+-                    -1,
+-                    self.multi_down.mcg,
+-                    self.multi_down.mul1,
+-                    -1,
+-                    -1,
+-                    0,
+-                    1,
+-                )
+-                dn_flat = dn_out.view(S, Ho)[:, :H] * row_scale.view(S, 1)
+-                dn_clean = torch.where(active_flat.unsqueeze(1), dn_flat, 0.0)
+-                local_e_clamped = local_e.reshape(S).clamp(0, self.num_local_experts - 1)
+-                normed = F.rms_norm(dn_clean, (H,), eps = self.expert_output_norm_eps) * self.expert_output_norm[local_e_clamped]
+-                w_flat = torch.where(active_flat, routing_weights.reshape(S).float(), 0.0).unsqueeze(1)
+-                final_hidden_states = (normed.to(torch.half).float() * w_flat).view(bsz, top_k, H).sum(dim = 1).reshape(eshape)
+-
+         # Torch/C++/fused path
+         elif (
+             (bsz >= self.f_threshold and not bszn_eligible) or not self.is_quantized or
+@@ -1589,10 +1362,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                         fused_total = sum(c for c in expert_count_list[:num_ex] if 0 < c <= self.fused_rows)
+                     recon = self._batch_recon_layer(y)
+                     if recon is not None:
+-                        if self.expert_output_norm is not None:
+-                            lim = max(min_rows, int(os.environ.get("EXL3_ERGO_RECON_MIN_ROWS", "24")))
+-                        else:
+-                            lim = max(min_rows, 8 if self.mixed_K else TEMP_ROWS_GRAPH)
++                        lim = max(min_rows, 8 if self.mixed_K else TEMP_ROWS_GRAPH)
+                         heavy = [e for e in range(num_ex) if lim < expert_count_list[e] <= recon.max_rows]
+                         if heavy:
+                             from .moe_batch_recon import plan_groups
+@@ -1615,10 +1385,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 # all-fused fast path builds them on the device. Scratch is prefill-shaped and per
+                 # call. Its traffic (written once by the GEMMs, read once by the gather) matches
+                 # what the atomic index_add_ path moved
+-                ergo_fused = self.expert_output_norm is not None and self.fused_mode_buffers is not None
+                 scratch = tables = inv_order = None
+-                n_slots = 0
+-                if (FUSED_DET or ergo_fused) and (fused_total or groups):
++                if FUSED_DET and (fused_total or groups):
+                     A = flat_expert_local.shape[0]
+                     inv_order = torch.empty_like(order).scatter_(
+                         0, order, torch.arange(A, device = order.device))
+@@ -1629,11 +1397,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                         expert_start = torch.cumsum(expert_count, 0) - expert_count
+                         tables = torch.stack([expert_start, expert_start, (expert_count > 0).long()])
+                         n_slots = fused_total
+-                        scratch = (
+-                            torch.zeros((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
+-                            if ergo_fused
+-                            else torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
+-                        )
+                     else:
+                         import numpy as np
+                         E1 = len(expert_count_list)
+@@ -1652,13 +1415,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                                 base[e] = n_slots + b * cmax; kind[e] = 2
+                             n_slots += len(grp) * cmax
+                         tables = host_to_device(torch.from_numpy(np.stack([base, starts_np, kind])), y.device)
+-                        scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
++                    scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
+ 
+                 def run_fused(num_active, count_lo = 1, count_hi = self.fused_rows, m_tile = 16):
+                     # Gateless: the up module stands in for the gate pointer tables (the kernel
+-                    # skips the gate GEMM when activation_fn_idx is MOE_ACT_RELU2_NOGATE / MOE_ACT_ERGO_RELU2)
++                    # skips the gate GEMM when activation_fn_idx is MOE_ACT_RELU2_NOGATE)
+                     multi_gate = self.multi_gate if self.gated else self.multi_up
+-                    act_fn_idx = 4 if ergo_fused else self.activation_fn_idx
+                     ext.exl3_moe(
+                         y,
+                         final_hidden_states,
+@@ -1669,7 +1431,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                         self.fused_mode_buffers.temp_state_u,
+                         self.fused_mode_buffers.temp_intermediate_g,
+                         self.fused_mode_buffers.temp_intermediate_u,
+-                        act_fn_idx,
++                        self.activation_fn_idx,
+                         multi_gate.K,
+                         self.multi_up.K,
+                         self.multi_down.K,
+@@ -1696,62 +1458,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+ 
+                 # num_active -1 = unknown (all fused), kernel launches at max concurrency
+                 if self.fused_mode_buffers is not None:
+-                    if self.mixed_fused_groups is not None:
+-                        flat_sorted = flat_expert_local[order]
+-                        act_fn_idx = 4 if ergo_fused else self.activation_fn_idx
+-                        zero1 = expert_count.new_zeros(1)
+-                        for eids, eids_t, mg_g, mu_g, md_g, gid_map in self.mixed_fused_groups:
+-                            if expert_count_list is not None:
+-                                n_act_g = sum(1 for e_i in eids if 0 < expert_count_list[e_i] <= self.fused_rows)
+-                                if n_act_g == 0:
+-                                    continue
+-                            else:
+-                                n_act_g = -1
+-                            sel_mask = gid_map[flat_sorted] >= 0
+-                            tok_g = token_sorted[sel_mask]
+-                            if tok_g.numel() == 0:
+-                                continue
+-                            w_g = weight_sorted[sel_mask]
+-                            ec_g = torch.cat((expert_count[eids_t], zero1))
+-                            base_g = tables[0, eids_t] if tables is not None else None
+-                            ext.exl3_moe(
+-                                y,
+-                                final_hidden_states,
+-                                ec_g,
+-                                tok_g,
+-                                w_g,
+-                                self.fused_mode_buffers.temp_state_g,
+-                                self.fused_mode_buffers.temp_state_u,
+-                                self.fused_mode_buffers.temp_intermediate_g,
+-                                self.fused_mode_buffers.temp_intermediate_u,
+-                                act_fn_idx,
+-                                mg_g.K,
+-                                mu_g.K,
+-                                md_g.K,
+-                                mg_g.ptrs_trellis,
+-                                mg_g.ptrs_suh,
+-                                mg_g.ptrs_svh,
+-                                mu_g.ptrs_trellis,
+-                                mu_g.ptrs_suh,
+-                                mu_g.ptrs_svh,
+-                                md_g.ptrs_trellis,
+-                                md_g.ptrs_suh,
+-                                md_g.ptrs_svh,
+-                                mg_g.mcg,
+-                                mg_g.mul1,
+-                                mu_g.mcg,
+-                                mu_g.mul1,
+-                                md_g.mcg,
+-                                md_g.mul1,
+-                                self.act_limit,
+-                                n_act_g,
+-                                scratch,
+-                                base_g,
+-                                1,
+-                                self.fused_rows,
+-                                16,
+-                            )
+-                    elif expert_count_list is None:
++                    if expert_count_list is None:
+                         run_fused(-1)
+                     else:
+                         counts = [c for c in expert_count_list[:num_ex] if 0 < c <= self.fused_rows]
+@@ -1769,12 +1476,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                         else:
+                             run_fused(len(counts))
+ 
+-                if ergo_fused and scratch is not None:
+-                    n_norm = n_slots if expert_count_list is None else fused_total
+-                    if n_norm > 0:
+-                        s_f = scratch[:n_norm]
+-                        ext.rms_norm(s_f, None, s_f, self.expert_output_norm_eps, 0.0, 1.0, False, False, 1)
+-
+                 # Batched reconstruct tier (into slots when deterministic, else accumulating)
+                 batched = ()
+                 if groups:
+@@ -1784,14 +1485,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+ 
+                 # One fixed-order gather over every slot
+                 if scratch is not None:
+-                    if ergo_fused:
+-                        ext.exl3_moe_gather_ergo(
+-                            final_hidden_states, scratch, self.expert_output_norm,
+-                            flat_expert_local, inv_order,
+-                            tables[1, :num_ex], tables[0, :num_ex], tables[2, :num_ex], weight_sorted)
+-                    else:
+-                        ext.exl3_moe_gather(final_hidden_states, scratch, flat_expert_local, inv_order,
+-                                            tables[1, :num_ex], tables[0, :num_ex], tables[2, :num_ex], weight_sorted)
++                    ext.exl3_moe_gather(final_hidden_states, scratch, flat_expert_local, inv_order,
++                                        tables[1, :num_ex], tables[0, :num_ex], tables[2, :num_ex], weight_sorted)
+ 
+                 out_state = None
+                 interm = None
+@@ -1812,13 +1507,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+ 
+                     current_state = y.index_select(0, top_x)
+ 
+-                    if self.expert_output_norm is not None:
+-                        u = self.ups[expert_idx].forward(current_state, params)
+-                        a32 = F.relu(u).float().square()
+-                        row_scale = (a32.amax(dim = -1, keepdim = True) / 4096.0).clamp(min = 1.0)
+-                        a16 = (a32 / row_scale).to(torch.half)
+-                        current_state = self.downs[expert_idx].forward(a16, params).float() * row_scale
+-                    elif self.bc is not None and self.support_quant_paths:
++                    if self.bc is not None and self.support_quant_paths:
+                         # Graph path
+                         if count <= TEMP_ROWS_GRAPH:
+                             self.bc.run_single_expert(current_state, expert_idx)
+@@ -1923,12 +1612,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+ 
+                         current_state = mlp(expert_idx, current_state)
+ 
+-                    if self.expert_output_norm is not None:
+-                        cs_f = current_state.float() if current_state.dtype != torch.float else current_state
+-                        cs_h = torch.empty((count, self.expert_size), dtype = torch.half, device = y.device)
+-                        ext.rms_norm(cs_f, self.expert_output_norm[expert_idx], cs_h,
+-                                     self.expert_output_norm_eps, 0.0, 1.0, False, False, 1)
+-                        current_state = cs_h.float()
+                     current_state.mul_(w)
+                     final_hidden_states.index_add_(0, top_x, current_state)
+                     start = end
+@@ -1974,70 +1657,47 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             self.routed_post_norm is not None or
+             (self.shared_experts is not None and self.shared_experts_post_norm is not None and not bc_sh_exp)
+         )
+-        # Combined single-collective path when routed_post_norm is absent (Ergo): run shared_experts
+-        # locally first, all-reduce [routed, shared] in ONE mesh collective (saving 63 barriers/step),
+-        # and fuse shared_experts_post_norm + residual add into one RES_POST kernel.
+-        if (
+-            pre_norm_reduce
+-            and self.routed_post_norm is None
+-            and self.shared_experts is not None
+-            and not bc_sh_exp
+-            and not getattr(self.shared_experts, "tp_reduce", False)
+-            and self.shared_gate is None
+-        ):
+-            y_sh = shared_hidden_states
+-            if y_sh is None:
+-                y_sh = self.shared_experts.forward(x, params)
+-            packed = torch.stack((final_hidden_states, y_sh.to(final_hidden_states.dtype)), dim = 0)
+-            self.tp_collect(params["backend"], packed, True)
+-            final_hidden_states = packed[0]
+-            y_sh_red = packed[1]
+-            if self.shared_experts_post_norm is not None:
+-                self.shared_experts_post_norm.forward(y_sh_red, params, residual = final_hidden_states)
+-            else:
+-                final_hidden_states += y_sh_red
+-        else:
+-            if pre_norm_reduce:
+-                self.tp_collect(
+-                    params["backend"],
+-                    final_hidden_states,
+-                    self.intermediate_size > 0 and self.num_local_experts > 0
+-                )
++        if pre_norm_reduce:
++            self.tp_collect(
++                params["backend"],
++                final_hidden_states,
++                self.intermediate_size > 0 and self.num_local_experts > 0
++            )
+ 
+-            # Extra norm (Gemma4)
+-            if self.routed_post_norm:
+-                final_hidden_states = self.routed_post_norm.forward(final_hidden_states, params)
+-
+-            # Shared experts
+-            if self.shared_experts and not bc_sh_exp:
+-                if (
+-                    shared_hidden_states is None and
+-                    not pre_norm_reduce and
+-                    not self.shared_experts_post_norm and
+-                    not self.shared_gate and
+-                    hasattr(self.shared_experts, "forward_accumulate") and
+-                    self.shared_experts.forward_accumulate(x, final_hidden_states, params)
+-                ):
+-                    pass
+-                else:
+-                    y = shared_hidden_states
+-                    if y is None:
+-                        y = self.shared_experts.forward(x, params)
+-                    if pre_norm_reduce:
+-                        self.tp_collect(params["backend"], y, True)
+-                    if self.shared_experts_post_norm:
+-                        y = self.shared_experts_post_norm.forward(y, params)
+-                    if self.shared_gate:
+-                        if bsz > 32:
+-                            z = self.shared_gate.forward(x, params)
+-                            ext.add_sigmoid_gate(y, z, final_hidden_states)
+-                        else:
+-                            ext.add_sigmoid_gate_proj(y, x, final_hidden_states, self.shared_gate.inner.weight)
++        # Extra norm (Gemma4)
++        if self.routed_post_norm:
++            final_hidden_states = self.routed_post_norm.forward(final_hidden_states, params)
++
++        # Shared experts
++        if self.shared_experts and not bc_sh_exp:
++            if (
++                shared_hidden_states is None and
++                not pre_norm_reduce and
++                not self.shared_experts_post_norm and
++                not self.shared_gate and
++                hasattr(self.shared_experts, "forward_accumulate") and
++                self.shared_experts.forward_accumulate(x, final_hidden_states, params)
++            ):
++                pass
++            else:
++                y = shared_hidden_states
++                if y is None:
++                    y = self.shared_experts.forward(x, params)
++                if pre_norm_reduce:
++                    self.tp_collect(params["backend"], y, True)
++                if self.shared_experts_post_norm:
++                    y = self.shared_experts_post_norm.forward(y, params)
++                if self.shared_gate:
++                    if bsz > 32:
++                        z = self.shared_gate.forward(x, params)
++                        ext.add_sigmoid_gate(y, z, final_hidden_states)
+                     else:
+-                        final_hidden_states += y
++                        ext.add_sigmoid_gate_proj(y, x, final_hidden_states, self.shared_gate.inner.weight)
++                else:
++                    final_hidden_states += y
+ 
+         # Output reduction
+-        if self.tp_reduce and not pre_norm_reduce:
++        if self.tp_reduce and not pre_norm_reduce and not skip_tp_collect:
+             self.tp_collect(
+                 params["backend"],
+                 final_hidden_states,
+@@ -2060,8 +1720,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             t[f"{self.key}.{self.tid2eid_key}"] = self.tid2eid.contiguous()
+         if self.per_expert_scale is not None:
+             t[f"{self.key}.{self.per_expert_scale_key}"] = self.per_expert_scale.contiguous()
+-        if self.expert_output_norm is not None:
+-            t[f"{self.key}.{self.expert_output_norm_key}"] = self.expert_output_norm.contiguous()
+         return t
+ 
+ 
+@@ -2120,8 +1778,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         for g in self.gates: storage += g.storage_size()
+         for u in self.ups: storage += u.storage_size()
+         for d in self.downs: storage += d.storage_size()
+-        if self.expert_output_norm_key is not None:
+-            storage += self.num_experts * self.expert_size * 4
+         # The latent projections are replicated on every rank, and so is the routing gate (with
+         # its transposed and int8 copies, see block_sparse_mlp_routing._gate_t)
+         storage_d = 3 * self.routing_gate.storage_size()
+@@ -2134,7 +1790,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             self.ups[0].recons_size(),
+             self.downs[0].recons_size()
+         )
+-        use_tp_split = False if self.expert_output_norm_key is not None else options.get("moe_tensor_split", False)
++        use_tp_split = options.get("moe_tensor_split", False)
+         tpa = MoETPAllocation(
+             module = self,
+             tensor_split = use_tp_split,
+@@ -2190,8 +1846,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 "alt_residual_channel": self.alt_residual_channel,
+                 "key_tid2eid": self.tid2eid_key,
+                 "key_e_score_bias_vl": self.e_score_bias_vl_key,
+-                "key_expert_output_norm": self.expert_output_norm_key,
+-                "expert_output_norm_eps": self.expert_output_norm_eps,
+             },
+             # Hash-MoE bootstrap layers (DeepSeek-V4): frozen token->experts table, needed
+             # wherever routing runs (the output device, like the routing gate)
+@@ -2203,7 +1857,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             "e_score_correction_bias": producer.send(self.e_score_correction_bias),
+             "e_score_bias_vl": producer.send(self.e_score_bias_vl) if self.e_score_bias_vl is not None else None,
+             "per_expert_scale": producer.send(self.per_expert_scale),
+-            "expert_output_norm": producer.send(self.expert_output_norm) if self.expert_output_norm is not None else None,
+             "gates": [(_export(self.gates[i]) if (getattr(self, "_tp_load_expert_range", None) is None or self._tp_load_expert_range[0] <= i < self._tp_load_expert_range[1]) else None) for i in range(self.num_experts)] if self.gated else None,
+             "ups": [(_export(self.ups[i]) if (getattr(self, "_tp_load_expert_range", None) is None or self._tp_load_expert_range[0] <= i < self._tp_load_expert_range[1]) else None) for i in range(self.num_experts)],
+             "downs": [(_export(self.downs[i]) if (getattr(self, "_tp_load_expert_range", None) is None or self._tp_load_expert_range[0] <= i < self._tp_load_expert_range[1]) else None) for i in range(self.num_experts)],
+@@ -2313,15 +1966,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         if exported.get("e_score_bias_vl") is not None:
+             module.e_score_bias_vl = consumer.recv(exported["e_score_bias_vl"], cuda = True)
+         module.per_expert_scale = consumer.recv(exported["per_expert_scale"], cuda = True)
+-        if exported.get("expert_output_norm") is not None:
+-            assert unit == "experts", "BlockSparseMLP: expert_output_norm requires expert-range TP split"
+-            module.expert_output_norm = consumer.recv(
+-                exported["expert_output_norm"],
+-                cuda = True,
+-                slice_dim = 0,
+-                first = first,
+-                last = last,
+-            )
+         if exported.get("tid2eid") is not None and (replicate or device == output_device):
+             module.tid2eid = consumer.recv(exported["tid2eid"], cuda = True)
+         if unit == "channels" or num_local_experts > 0:
+diff --git a/exllamav3/modules/dsv4.py b/exllamav3/modules/dsv4.py
+index 72bbe4c7..34005974 100644
+--- a/exllamav3/modules/dsv4.py
++++ b/exllamav3/modules/dsv4.py
+@@ -1528,7 +1528,7 @@ class DSV4Attention(Module):
+         del t
+ 
+ 
+-    def _forward_cached(self, x, params, out_dtype):
++    def _forward_cached(self, x, params, out_dtype, return_o = False):
+         """attn_mode flash_attn: kernel-based path over the per-job ring state and the paged
+         pools. Each batch row appends to its slot's ring and, through its block-table row,
+         to its pool pages, then attends over [sliding ring ++ selected/dense pool entries]
+@@ -1568,6 +1568,7 @@ class DSV4Attention(Module):
+         if bsz == 1:
+             return self._forward_cached_one(
+                 x, params, rsg[0], self._get_rsl(rsg[0], layer_instance), out_dtype,
++                return_o = return_o,
+                 kl = kl, bt_row = bt[:1] if bt is not None else None)
+         if not dsv4_batch_eager or not self.q_head_norm:
+             if dsv4_batch_proj and not any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct")):
+@@ -2004,7 +2005,8 @@ class DSV4Attention(Module):
+         # Whole-step graph path (EXL3_BC_DSA=1); not used when the batched path already
+         # projected this job's rows (pre)
+         if pre is None and \
+-                bc_dsa_enable and seq <= 16 and x.dtype == torch.half and x.is_contiguous():
++                bc_dsa_enable and seq <= 16 and x.dtype == torch.half and x.is_contiguous() and \
++                params.get("decoder_win_floor") is None and params.get("decoder_ring_target_beg") is None:
+             if not hasattr(self, "_bc_dsa"):
+                 self._bc_dsa = {}
+             key = (id(rsl), rs.slot)
+@@ -2119,6 +2121,9 @@ class DSV4Attention(Module):
+         w = self.sliding_window
+         n_prev = min(w - 1, pos0 - rs.window_beg, pos0)
+         win_floor = pos0 - n_prev
++        dec_wf = params.get("decoder_win_floor")
++        if dec_wf is not None and dec_wf > win_floor:
++            win_floor = int(dec_wf)
+         ring = rsl.ring[slot]
+         ring_beg = rs.window_beg
+ 
+@@ -2247,9 +2252,21 @@ class DSV4Attention(Module):
+         if _pr:
+             _pr.stop(_ta)
+         _tr = _pr.start("attn_ring") if _pr else None
++        dec_tbeg = params.get("decoder_ring_target_beg")
+         offset = pos0 - rs.window_beg
+         pos_end = pos0 + seq
+-        if offset + seq <= rsl.ring_rows:
++        if dec_tbeg is not None:
++            # Split chunk during bounded decoder replay: layers 0..first_decoder-1 already
++            # computed the authoritative rs.wshift (target_beg = rs.window_beg + rs.wshift).
++            # Place only the replayed rows [max(pos0, target_beg), pos_end) into their exact
++            # post-advance ring slots without altering rs.wshift.
++            write_start = max(pos0, int(dec_tbeg))
++            cnt = pos_end - write_start
++            if cnt > 0:
++                dst0 = write_start - int(dec_tbeg)
++                src0 = write_start - pos0
++                ring[dst0 : dst0 + cnt].copy_(kv[0, src0 : src0 + cnt])
++        elif offset + seq <= rsl.ring_rows:
+             ring[offset : offset + seq].copy_(kv[0])
+         elif seq < PAGE_SIZE:
+             need = offset + seq - rsl.ring_rows
+@@ -2279,3 +2296,64 @@ class DSV4Attention(Module):
+             _pr.stop(_to)
+         return _res
+ 
++
++    def compress_only(self, x: torch.Tensor, params: dict):
++        """Bounded decoder replay boundary: populate this KV-source layer's paged compressed KV
++        and indexer-key pools for prefix rows `x` (1, skip, hidden) fp16 without running Q/K/V,
++        attention, SWA ring update, or grouped o_proj."""
++        if self.num_q_heads == 0 or self.compressor is None:
++            return
++        assert params.get("attn_mode") == "flash_attn", "DSV4Attention.compress_only requires flash_attn"
++        rsg = params["recurrent_states"]
++        bsz, seq, _ = x.shape
++        assert bsz == 1 and len(rsg) >= 1
++        if seq <= 0:
++            return
++        rs = rsg[0]
++        device = x.device
++        pos0 = rs.position
++        slot = rs.slot
++        layer_instance = (self.layer_idx, params.get("layer_instance", 0))
++        rsl = self._get_rsl(rs, layer_instance)
++        owner = self.kv_owner if self.kv_owner is not None else self
++        kl = owner.tp_cache_lookup[rs.cache] if self.tp_mode \
++            else rs.cache.layers[(self.kv_source, layer_instance[1])]
++        if "block_table" in params:
++            bt_row = get_for_device(params, "block_table", self.device)[:1]
++        else:
++            assert not self.tp_mode, "DSV4Attention: TP forward requires a block table"
++            sbt = kl.slot_bt(rs.cache.num_slots)
++            bt_row = sbt[[slot]]
++        m = self.compress_rate
++        epp = kl.epp
++        ec = (pos0 + seq) // m
++        assert ec <= bt_row.shape[1] * epp, \
++            f"DSA pool overflow: entry {ec} beyond block table ({bt_row.shape[1]} pages)"
++        pool_r_flat = kl.pool_r.view(-1, kl.D_r)
++        if kl.quant or self.idx_wk is not None:
++            stage = g_tensor_cache.get(device, (seq // m + 1, self.head_dim), torch.half, "dsv4_stage")
++            dest_a, dest_b, dbt, depp, rel = stage, None, None, 0, True
++        else:
++            dest_a, dest_b, dbt, depp, rel = kl.pool_c.view(-1, kl.D_c), pool_r_flat, bt_row, epp, False
++        self.compressor.forward_fused(
++            x, params, rsl.comp_buf_kv[slot], rsl.comp_buf_gate[slot],
++            rsl.comp_ovl[slot] if rsl.comp_ovl is not None else None,
++            dest_a, dest_b, pos0, dbt, depp, stage_rel = rel)
++        if self.layer_type == "csa":
++            self.indexer.forward_fused(
++                x, params, rsl.idx_buf_kv[slot], rsl.idx_buf_gate[slot],
++                rsl.idx_ovl[slot], kl.pool_idx.view(-1, kl.D_i), None, pos0,
++                bt_row, epp)
++        if self.idx_wk is not None and ec > pos0 // m:
++            e0 = pos0 // m
++            rows = torch.arange(e0, ec, device = device)
++            rows = bt_row[0, rows // epp].long() * epp + rows % epp
++            kl.pool_idx.view(-1, kl.D_i)[rows] = self._indexer_keys(stage[:ec - e0], params, e0)
++            if not kl.quant:
++                kl.pool_c.view(-1, kl.D_c)[rows] = stage[:ec - e0, :kl.D_c]
++                pool_r_flat[rows] = stage[:ec - e0, kl.D_c:]
++        if kl.quant:
++            ext.dsv4_pool_quant_scatter(
++                stage, kl.pool_c_view(), kl.pool_s.view(-1, kl.G), pool_r_flat,
++                bt_row, pos0, None, m, seq, epp)
++
+diff --git a/exllamav3/modules/transformer.py b/exllamav3/modules/transformer.py
+index 8a067a9f..9057ae4a 100644
+--- a/exllamav3/modules/transformer.py
++++ b/exllamav3/modules/transformer.py
+@@ -1,15 +1,16 @@
+ from __future__ import annotations
+ from typing_extensions import override
++import os
+ import torch
+-import torch.nn.functional as F
+ from ..util.tensor import to2
+ from ..model.config import Config
+ from . import Module, RMSNorm, LayerNorm, Attention, GatedDeltaNet, GatedMLP, MLP, BlockSparseMLP, Linear
+ from .hyperconnections import HyperConnection, hc_flush
+ from ..util import profile_opt
+-from ..ext import exllamav3_ext as ext
+ from ..util import tp_prof as _tp_prof
+ 
++_prefill_overlap_default = os.environ.get("EXL3_TP_PREFILL_OVERLAP", "1") != "0"
++
+ class TransformerBlock(Module):
+ 
+     def __init__(
+@@ -28,8 +29,6 @@ class TransformerBlock(Module):
+         key_layer_scalar: str | None = None,
+         key_attn_resid_scalar: str | None = None,
+         key_mlp_resid_scalar: str | None = None,
+-        key_attn_resid_gate: str | None = None,
+-        key_mlp_resid_gate: str | None = None,
+         qmap: str | None = None,
+         qbits_key: str = "bits",
+         out_dtype: torch.dtype = None
+@@ -51,16 +50,10 @@ class TransformerBlock(Module):
+         self.key_layer_scalar = key_layer_scalar
+         self.key_attn_resid_scalar = key_attn_resid_scalar
+         self.key_mlp_resid_scalar = key_mlp_resid_scalar
+-        self.key_attn_resid_gate = key_attn_resid_gate
+-        self.key_mlp_resid_gate = key_mlp_resid_gate
+         self.layer_scalar_t = None
+         self.layer_scalar_f = None
+         self.attn_resid_scalar = None
+         self.mlp_resid_scalar = None
+-        self.attn_resid_gate_a = None
+-        self.attn_resid_gate_b = None
+-        self.mlp_resid_gate_a = None
+-        self.mlp_resid_gate_b = None
+ 
+         # Hyperconnection sites (mHC): the block's residual is (bsz, seq, hc_mult, hidden)
+         # fp32 streams, mixed at each sublayer site instead of the plain residual add
+@@ -70,7 +63,6 @@ class TransformerBlock(Module):
+             assert all(v is None for v in (
+                 attn_post_norm, mlp_post_norm,
+                 key_layer_scalar, key_attn_resid_scalar, key_mlp_resid_scalar,
+-                key_attn_resid_gate, key_mlp_resid_gate,
+             )), \
+                 "hyperconnections cannot combine with residual scalars/post-norms"
+ 
+@@ -120,40 +112,12 @@ class TransformerBlock(Module):
+                 allow_bf16 = True,
+                 no_defer = True,
+             )
+-        if self.key_attn_resid_gate:
+-            w = self.config.stc.get_tensor(
+-                self.key + "." + self.key_attn_resid_gate,
+-                device,
+-                float2half = False,
+-                allow_bf16 = True,
+-                no_defer = True,
+-            ).float()
+-            a = w.sigmoid()
+-            b = torch.sqrt(1.0 + a) * torch.exp(-0.5 * F.softplus(w))
+-            self.attn_resid_gate_a = a.contiguous()
+-            self.attn_resid_gate_b = b.contiguous()
+-        if self.key_mlp_resid_gate:
+-            w = self.config.stc.get_tensor(
+-                self.key + "." + self.key_mlp_resid_gate,
+-                device,
+-                float2half = False,
+-                allow_bf16 = True,
+-                no_defer = True,
+-            ).float()
+-            a = w.sigmoid()
+-            b = torch.sqrt(1.0 + a) * torch.exp(-0.5 * F.softplus(w))
+-            self.mlp_resid_gate_a = a.contiguous()
+-            self.mlp_resid_gate_b = b.contiguous()
+ 
+     def unload(self):
+         super().unload()
+         self.layer_scalar_t = None
+         self.attn_resid_scalar = None
+         self.mlp_resid_scalar = None
+-        self.attn_resid_gate_a = None
+-        self.attn_resid_gate_b = None
+-        self.mlp_resid_gate_a = None
+-        self.mlp_resid_gate_b = None
+ 
+     def get_tensors(self):
+         t = {}
+@@ -170,9 +134,7 @@ class TransformerBlock(Module):
+             super().weights_numel() +
+             (1 if self.key_layer_scalar is not None else 0) +
+             (self.attn_resid_scalar.numel() if self.attn_resid_scalar is not None else 0) +
+-            (self.mlp_resid_scalar.numel() if self.mlp_resid_scalar is not None else 0) +
+-            (self.attn_resid_gate_a.numel() if self.attn_resid_gate_a is not None else 0) +
+-            (self.mlp_resid_gate_a.numel() if self.mlp_resid_gate_a is not None else 0)
++            (self.mlp_resid_scalar.numel() if self.mlp_resid_scalar is not None else 0)
+         )
+ 
+     @override
+@@ -193,8 +155,133 @@ class TransformerBlock(Module):
+         export_state = params.get("export_state_layers")
+         export_state = export_state and self.layer_idx in export_state and params.get("layer_instance", 0) == 0
+ 
++        # Step 6: 2-half compute/communication pipeline for prefill over odl_ar3 big mesh.
++        # Splits row-independent attention o_proj, mHC apply/mix, and MoE+shared into two
++        # halves [0:mid] and [mid:seq], overlapping 3 of 4 big all-reduces on comm_stream
++        # behind GPU compute on compute_stream (bit-exact with serialized execution).
++        _po = params.get("prefill_overlap")
++        if _po is None:
++            _po = _prefill_overlap_default
++        _backend = params.get("backend")
++        if (
++            _po
++            and _backend is not None
++            and hasattr(_backend, "can_all_reduce_async_numel")
++            and x.ndim == 4
++            and x.shape[0] == 1
++            and x.shape[1] >= 1024
++            and x.dtype == torch.float
++            and x.is_contiguous()
++            and self.attn is not None
++            and self.mlp is not None
++            and self.attn_hc is not None
++            and self.mlp_hc is not None
++            and self.attn_resid_scalar is None
++            and self.mlp_resid_scalar is None
++            and not (params.get("prefill") and not export_state)
++            and params.get("attn_mode") == "flash_attn"
++            and hasattr(self.attn, "_forward_cached")
++            and hasattr(self.attn, "_project_o_grouped")
++            and getattr(self.attn, "tp_reduce", False)
++            and getattr(self.attn, "tp_owner", None) is None
++            and getattr(self.attn, "num_q_heads", 0) > 0
++            and getattr(self.mlp, "tp_reduce", False)
++            and getattr(self.mlp, "tp_owner", None) is None
++            and getattr(self.mlp, "routed_post_norm", None) is None
++            and getattr(self.mlp, "shared_experts_post_norm", None) is None
++            and getattr(self.mlp, "intermediate_size", 0) > 0
++            and getattr(self.mlp, "num_local_experts", 0) > 0
++            and not any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct"))
++            and _backend.can_all_reduce_async_numel((x.shape[1] // 2) * self.attn.hidden_size)
++        ):
++            seq = x.shape[1]
++            mid = seq // 2
++            hc_post_a, hc_comb_a, y_a, normed_a = self.attn_hc.mix_norm(x, params, self.attn_norm)
++            y_a = y_a.half()
++            if self.attn_norm and not normed_a:
++                y_a = self.attn_norm.forward(y_a, params, out_dtype = torch.half)
++            attn_hc_pre = params.get("hc_pre") if self.mlp_hc.carry_pre else None
++
++            o = self.attn._forward_cached(y_a, params, None, return_o = True)
++            del y_a
++
++            # Half 0 attention o_proj -> launch async big all-reduce on comm_stream
++            y_a0 = self.attn._project_o_grouped(o[:, :mid].contiguous().unsqueeze(1), params, None, mgemm_out = False)
++            h_a0 = _backend.all_reduce_async(y_a0)
++
++            # Half 1 attention o_proj (overlaps h_a0) -> launch async big all-reduce on comm_stream
++            y_a1 = self.attn._project_o_grouped(o[:, mid:].contiguous().unsqueeze(1), params, None, mgemm_out = False)
++            del o
++            h_a1 = _backend.all_reduce_async(y_a1)
++
++            # Wait h_a0 -> Half 0 attn_hc.apply_ + mlp_hc.mix_norm + MoE+shared (overlaps h_a1)
++            _backend.wait_all_reduce(h_a0, x.device)
++            x0 = x[:, :mid]
++            x0_out = self.attn_hc.apply_(x0, y_a0, hc_post_a[:, :mid], hc_comb_a[:, :mid], params)
++            if x0_out is not x0:
++                x0.copy_(x0_out)
++            del y_a0
++            if attn_hc_pre is not None:
++                params["hc_pre"] = attn_hc_pre[:, :mid].contiguous()
++            hc_post_m0, hc_comb_m0, ym0, normed_m0 = self.mlp_hc.mix_norm(x0, params, self.mlp_norm)
++            mlp_pre_0 = params.get("hc_pre") if self.mlp_hc.carry_pre else None
++            ym0 = ym0.half()
++            if self.mlp_norm and not normed_m0:
++                ym0 = self.mlp_norm.forward(ym0, params, out_dtype = torch.half)
++            y_m0 = self.mlp.forward(ym0, params, skip_tp_collect = True)
++            del ym0
++            h_m0 = _backend.all_reduce_async(y_m0)
++
++            # Wait h_a1 (hidden behind MoE(H0)) -> Half 1 attn_hc.apply_ + mlp_hc.mix_norm + MoE+shared (overlaps h_m0)
++            _backend.wait_all_reduce(h_a1, x.device)
++            x1 = x[:, mid:]
++            x1_out = self.attn_hc.apply_(x1, y_a1, hc_post_a[:, mid:], hc_comb_a[:, mid:], params)
++            if x1_out is not x1:
++                x1.copy_(x1_out)
++            del y_a1
++            if attn_hc_pre is not None:
++                params["hc_pre"] = attn_hc_pre[:, mid:].contiguous()
++            hc_post_m1, hc_comb_m1, ym1, normed_m1 = self.mlp_hc.mix_norm(x1, params, self.mlp_norm)
++            mlp_pre_1 = params.get("hc_pre") if self.mlp_hc.carry_pre else None
++            if attn_hc_pre is not None:
++                params["hc_pre"] = torch.cat((mlp_pre_0, mlp_pre_1), dim = 1)
++            ym1 = ym1.half()
++            if self.mlp_norm and not normed_m1:
++                ym1 = self.mlp_norm.forward(ym1, params, out_dtype = torch.half)
++            y_m1 = self.mlp.forward(ym1, params, skip_tp_collect = True)
++            del ym1
++            h_m1 = _backend.all_reduce_async(y_m1)
++
++            # Wait h_m0 -> Half 0 mlp_hc.apply_; wait h_m1 -> Half 1 mlp_hc.apply_
++            _backend.wait_all_reduce(h_m0, x.device)
++            x0_out = self.mlp_hc.apply_(x0, y_m0, hc_post_m0, hc_comb_m0, params)
++            if x0_out is not x0:
++                x0.copy_(x0_out)
++            del y_m0
++            _backend.wait_all_reduce(h_m1, x.device)
++            x1_out = self.mlp_hc.apply_(x1, y_m1, hc_post_m1, hc_comb_m1, params)
++            if x1_out is not x1:
++                x1.copy_(x1_out)
++            del y_m1
++
++            if export_state:
++                hc_flush(params)
++                s = params.get("export_states")
++                if not s:
++                    s = params["export_states"] = []
++                x_ = x.mean(dim = 2) if self.attn_hc else x
++                if x_.dtype == torch.half:
++                    s.append(x_.clamp_(-65504.0, 65504.0))
++                else:
++                    x_ = x_.half()
++                    x_.clamp_(-65504.0, 65504.0)
++                    s.append(x_)
++            if self.layer_scalar_f is not None:
++                hc_flush(params)
++                x *= self.layer_scalar_f
++            return to2(x, out_dtype, self.out_dtype)
++
+         y_resid = None  # pending attn output whose residual add is folded into the MLP input norm
+-        y_mlp_fused = None  # pre-computed mlp_norm(x) from fused ergo_post_gate_norm
+ 
+         _pr = _tp_prof.PROF if (_tp_prof.ENABLED and _tp_prof.PROF.active) else None
+ 
+@@ -222,47 +309,7 @@ class TransformerBlock(Module):
+             _t = _pr.start("attn_hc_out") if _pr else None
+             if self.attn_resid_scalar is not None:
+                 y *= self.attn_resid_scalar
+-            if self.attn_resid_gate_a is not None:
+-                if (
+-                    self.attn_post_norm is not None
+-                    and x.is_cuda
+-                    and x.dtype == torch.float
+-                    and y.dtype in (torch.float, torch.half)
+-                    and x.shape[-1] % 4 == 0
+-                ):
+-                    if not x.is_contiguous():
+-                        x = x.contiguous()
+-                    if not y.is_contiguous():
+-                        y = y.contiguous()
+-                    fuse_mlp_pre = (
+-                        self.mlp is not None
+-                        and self.mlp_norm is not None
+-                        and not self.mlp_hc
+-                        and self.mlp_norm.weight is not None
+-                        and self.mlp_norm.weight.dtype == torch.float
+-                    )
+-                    if fuse_mlp_pre:
+-                        y_mlp_fused = torch.empty_like(x, dtype = torch.half)
+-                        ext.ergo_post_gate_norm(
+-                            y, x, self.attn_post_norm.weight,
+-                            self.attn_resid_gate_a, self.attn_resid_gate_b,
+-                            self.attn_post_norm.rms_norm_eps,
+-                            self.mlp_norm.weight, y_mlp_fused, self.mlp_norm.rms_norm_eps,
+-                        )
+-                    else:
+-                        ext.ergo_post_gate_norm(
+-                            y, x, self.attn_post_norm.weight,
+-                            self.attn_resid_gate_a, self.attn_resid_gate_b,
+-                            self.attn_post_norm.rms_norm_eps,
+-                            None, None, 0.0,
+-                        )
+-                else:
+-                    if self.attn_post_norm:
+-                        y = self.attn_post_norm.forward(y.float(), params, out_dtype = torch.float)
+-                    else:
+-                        y = y.float()
+-                    x = self.attn_resid_gate_a * y + self.attn_resid_gate_b * x.float()
+-            elif self.attn_hc:
++            if self.attn_hc:
+                 x = self.attn_hc.apply_(x, y, hc_post, hc_comb, params)
+             elif self.attn_post_norm:
+                 self.attn_post_norm.forward(y, params, residual = x)
+@@ -282,9 +329,7 @@ class TransformerBlock(Module):
+                     y = self.mlp_norm.forward(y, params, out_dtype = torch.half)
+             else:
+                 params["residual"] = x
+-                if y_mlp_fused is not None:
+-                    y = y_mlp_fused
+-                elif y_resid is not None:
++                if y_resid is not None:
+                     y = self.mlp_norm.forward(y_resid, params, out_dtype = torch.half, residual_in = x)
+                 elif self.mlp_norm:
+                     y = self.mlp_norm.forward(x, params, out_dtype = torch.half)
+@@ -301,31 +346,7 @@ class TransformerBlock(Module):
+             _t = _pr.start("mlp_hc_out") if _pr else None
+             if self.mlp_resid_scalar is not None:
+                 y *= self.mlp_resid_scalar
+-            if self.mlp_resid_gate_a is not None:
+-                if (
+-                    self.mlp_post_norm is not None
+-                    and x.is_cuda
+-                    and x.dtype == torch.float
+-                    and y.dtype in (torch.float, torch.half)
+-                    and x.shape[-1] % 4 == 0
+-                ):
+-                    if not x.is_contiguous():
+-                        x = x.contiguous()
+-                    if not y.is_contiguous():
+-                        y = y.contiguous()
+-                    ext.ergo_post_gate_norm(
+-                        y, x, self.mlp_post_norm.weight,
+-                        self.mlp_resid_gate_a, self.mlp_resid_gate_b,
+-                        self.mlp_post_norm.rms_norm_eps,
+-                        None, None, 0.0,
+-                    )
+-                else:
+-                    if self.mlp_post_norm:
+-                        y = self.mlp_post_norm.forward(y.float(), params, out_dtype = torch.float)
+-                    else:
+-                        y = y.float()
+-                    x = self.mlp_resid_gate_a * y + self.mlp_resid_gate_b * x.float()
+-            elif self.mlp_hc:
++            if self.mlp_hc:
+                 x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params)
+             elif self.mlp_post_norm:
+                 self.mlp_post_norm.forward(y, params, residual = x)
+@@ -356,6 +377,33 @@ class TransformerBlock(Module):
+         return to2(x, out_dtype, self.out_dtype)
+ 
+ 
++    def compress_only(self, x: torch.Tensor, params: dict):
++        """Bounded decoder replay boundary: collapse residual streams for this block's attention
++        norm and populate only the KV-source compressor pool (skipping QKV, attention, o_proj, MLP)."""
++        if not self.attn or not hasattr(self.attn, "compress_only"):
++            return
++        hc_flush(params)
++        if self.attn_hc:
++            if self.attn_hc.carry_pre:
++                prev = params.get("hc_pre")
++                if prev is None:
++                    y = x[:, :, 0].half()
++                else:
++                    y = torch.matmul(prev.to(x.device).unsqueeze(-2), x).squeeze(-2).half()
++                if self.attn_norm:
++                    y = self.attn_norm.forward(y, params, out_dtype = torch.half)
++            else:
++                _, _, y, normed = self.attn_hc.mix_norm(x, params, self.attn_norm)
++                y = y.half()
++                if self.attn_norm and not normed:
++                    y = self.attn_norm.forward(y, params, out_dtype = torch.half)
++        elif self.attn_norm:
++            y = self.attn_norm.forward(x, params, out_dtype = torch.half)
++        else:
++            y = x.half()
++        self.attn.compress_only(y, params)
++
++
+     def get_name(self):
+         name = super().get_name()
+         if not self.attn and not self.mlp:
+@@ -379,8 +427,6 @@ class TransformerBlock(Module):
+                 "key_layer_scalar": self.key_layer_scalar,
+                 "key_attn_resid_scalar": self.key_attn_resid_scalar,
+                 "key_mlp_resid_scalar": self.key_mlp_resid_scalar,
+-                "key_attn_resid_gate": self.key_attn_resid_gate,
+-                "key_mlp_resid_gate": self.key_mlp_resid_gate,
+             },
+             **{name: _export(getattr(self, name, None)) for name in (
+                 "attn_hc",
+@@ -396,10 +442,6 @@ class TransformerBlock(Module):
+             "layer_scalar_f": self.layer_scalar_f,
+             "attn_resid_scalar": producer.send(self.attn_resid_scalar),
+             "mlp_resid_scalar": producer.send(self.mlp_resid_scalar),
+-            "attn_resid_gate_a": producer.send(self.attn_resid_gate_a),
+-            "attn_resid_gate_b": producer.send(self.attn_resid_gate_b),
+-            "mlp_resid_gate_a": producer.send(self.mlp_resid_gate_a),
+-            "mlp_resid_gate_b": producer.send(self.mlp_resid_gate_b),
+             "device": self.device,
+         }
+ 
+@@ -430,12 +472,6 @@ class TransformerBlock(Module):
+         module.layer_scalar_f = exported.get("layer_scalar_f")
+         module.attn_resid_scalar = consumer.recv(exported.get("attn_resid_scalar"), cuda = True)
+         module.mlp_resid_scalar = consumer.recv(exported.get("mlp_resid_scalar"), cuda = True)
+-        if exported.get("attn_resid_gate_a") is not None:
+-            module.attn_resid_gate_a = consumer.recv(exported["attn_resid_gate_a"], cuda = True)
+-            module.attn_resid_gate_b = consumer.recv(exported["attn_resid_gate_b"], cuda = True)
+-        if exported.get("mlp_resid_gate_a") is not None:
+-            module.mlp_resid_gate_a = consumer.recv(exported["mlp_resid_gate_a"], cuda = True)
+-            module.mlp_resid_gate_b = consumer.recv(exported["mlp_resid_gate_b"], cuda = True)
+         module.device = device
+         return module
+ 
+-- 
+2.56.0
+

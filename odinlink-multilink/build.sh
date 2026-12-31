@@ -34,24 +34,32 @@ echo "== target kernel: $KVER  (devel: $KDEV) =="
 if [ ! -f "$WORK/src/thunderbolt.h.orig" ]; then
   rm -rf "$WORK/src"; mkdir -p "$WORK/src"
   V=${KVER%%-*}; REL=${KVER#*-}; REL=${REL%.*}
+  V_SHORT=${V%.0}
   SRPM=$CACHE/kernel-$KVER.src.rpm
   URL="https://kojipkgs.fedoraproject.org/packages/kernel/$V/$REL/src/kernel-$V-$REL.src.rpm"
   echo "== kernel source: $URL =="
   if [ ! -f "$SRPM" ] && ! timeout 600 curl -sfL -o "$SRPM" "$URL"; then
     echo "   (kojipkgs unavailable, using kernel.org tarball)"
     MAJ=${V%%.*}; SRPM=""
-    timeout 900 curl -sfL -o "$WORK/src/linux-$V.tar.xz" \
-      "https://cdn.kernel.org/pub/linux/kernel/v$MAJ.x/linux-$V.tar.xz"
-    TARBALL=$WORK/src/linux-$V.tar.xz
+    timeout 900 curl -sfL -o "$WORK/src/linux-$V_SHORT.tar.xz" \
+      "https://cdn.kernel.org/pub/linux/kernel/v$MAJ.x/linux-$V_SHORT.tar.xz"
+    TARBALL=$WORK/src/linux-$V_SHORT.tar.xz
   else
-    ( cd "$WORK/src" && rpm2cpio "$SRPM" | cpio -idm --quiet "./linux-$V.tar.xz" "linux-$V.tar.xz" 2>/dev/null || true )
-    TARBALL=$WORK/src/linux-$V.tar.xz
+    ( cd "$WORK/src" && rpm2cpio "$SRPM" | cpio -idm --quiet "./linux-$V.tar.xz" "linux-$V.tar.xz" "./linux-$V_SHORT.tar.xz" "linux-$V_SHORT.tar.xz" 2>/dev/null || true )
+    if [ -f "$WORK/src/linux-$V.tar.xz" ]; then
+      TARBALL=$WORK/src/linux-$V.tar.xz
+      TOPDIR="linux-$V"
+    else
+      TARBALL=$WORK/src/linux-$V_SHORT.tar.xz
+      TOPDIR="linux-$V_SHORT"
+    fi
   fi
-  tar -xf "$TARBALL" -C "$WORK/src" "linux-$V/drivers/thunderbolt" "linux-$V/include/thunderbolt.h" 2>/dev/null || \
-    tar -xf "$TARBALL" -C "$WORK/src" "linux-$V/drivers/thunderbolt" "linux-$V/include"
-  mv "$WORK/src/linux-$V/drivers/thunderbolt" "$WORK/src/drivers-thunderbolt"
-  mv "$WORK/src/linux-$V/include/linux/thunderbolt.h" "$WORK/src/thunderbolt.h.orig"
-  rm -rf "$WORK/src/linux-$V"
+  TOPDIR=${TOPDIR:-linux-$V_SHORT}
+  tar -xf "$TARBALL" -C "$WORK/src" "$TOPDIR/drivers/thunderbolt" "$TOPDIR/include/linux/thunderbolt.h" 2>/dev/null || \
+    tar -xf "$TARBALL" -C "$WORK/src" "$TOPDIR/drivers/thunderbolt" "$TOPDIR/include"
+  mv "$WORK/src/$TOPDIR/drivers/thunderbolt" "$WORK/src/drivers-thunderbolt"
+  mv "$WORK/src/$TOPDIR/include/linux/thunderbolt.h" "$WORK/src/thunderbolt.h.orig"
+  rm -rf "$WORK/src/$TOPDIR"
 fi
 
 # ── 1/3 patched thunderbolt core ──────────────────────────────────────
@@ -77,6 +85,58 @@ if [ -n "$real" ] && [ -f "$real" ] && [ ! -L "$WORK/kdir/include/config/auto.co
   [ -n "$real" ] && { rm -f "$WORK/kdir/include/config/auto.conf"; cp "$real" "$WORK/kdir/include/config/auto.conf"; }
 fi
 
+# Cross-release Koji/Rawhide kernel-devel binaries (e.g. fc46 on fc44) can link
+# against newer host shared libraries (libopcodes, libcrypto.so.4). Rebuild
+# objtool and sign-file natively from the cached kernel tarball inside $WORK.
+need_objtool=0
+need_signfile=0
+if [ -x "$WORK/kdir/tools/objtool/objtool" ] && ldd "$WORK/kdir/tools/objtool/objtool" 2>/dev/null | grep -q "not found"; then
+  need_objtool=1
+fi
+if [ -x "$WORK/kdir/scripts/sign-file" ] && ldd "$WORK/kdir/scripts/sign-file" 2>/dev/null | grep -q "not found"; then
+  need_signfile=1
+fi
+if [ "$need_objtool" -eq 1 ] || [ "$need_signfile" -eq 1 ]; then
+  V=${KVER%%-*}; V_SHORT=${V%.0}
+  if [ -f "$WORK/src/linux-$V.tar.xz" ]; then
+    TARBALL=$WORK/src/linux-$V.tar.xz; TOPDIR="linux-$V"
+  else
+    TARBALL=$WORK/src/linux-$V_SHORT.tar.xz; TOPDIR="linux-$V_SHORT"
+  fi
+  if [ "$need_objtool" -eq 1 ] && [ ! -x "$WORK/hosttools/objtool" ]; then
+    echo "== rebuilding native objtool for host libc/libelf =="
+    rm -rf "$WORK/hosttools/src"; mkdir -p "$WORK/hosttools/src"
+    tar -xf "$TARBALL" -C "$WORK/hosttools/src" \
+      "$TOPDIR/tools" "$TOPDIR/arch/x86/include" \
+      "$TOPDIR/arch/x86/lib/insn.c" "$TOPDIR/arch/x86/lib/inat.c" \
+      "$TOPDIR/arch/x86/lib/x86-opcode-map.txt" \
+      "$TOPDIR/arch/x86/tools/gen-insn-attr-x86.awk" \
+      "$TOPDIR/include/linux" "$TOPDIR/include/uapi" "$TOPDIR/lib/rbtree.c" \
+      "$TOPDIR/scripts/sign-file.c" "$TOPDIR/scripts/ssl-common.h" 2>/dev/null || true
+    nice -n 19 make -j"$(nproc)" -C "$WORK/hosttools/src/$TOPDIR/tools/objtool" \
+      srctree="$WORK/hosttools/src/$TOPDIR" ARCH=x86 SRCARCH=x86 2>&1 | tail -5
+    cp -f "$WORK/hosttools/src/$TOPDIR/tools/objtool/objtool" "$WORK/hosttools/objtool"
+  fi
+  if [ "$need_signfile" -eq 1 ] && [ ! -x "$WORK/hosttools/sign-file" ]; then
+    if [ ! -f "$WORK/hosttools/src/$TOPDIR/scripts/sign-file.c" ]; then
+      mkdir -p "$WORK/hosttools/src"
+      tar -xf "$TARBALL" -C "$WORK/hosttools/src" \
+        "$TOPDIR/scripts/sign-file.c" "$TOPDIR/scripts/ssl-common.h" 2>/dev/null || true
+    fi
+    gcc -O2 -I"$WORK/hosttools/src/$TOPDIR/scripts" \
+      "$WORK/hosttools/src/$TOPDIR/scripts/sign-file.c" -lcrypto \
+      -o "$WORK/hosttools/sign-file"
+  fi
+  if [ "$need_objtool" -eq 1 ]; then
+    rm -f "$WORK/kdir/tools/objtool/objtool"
+    cp -f "$WORK/hosttools/objtool" "$WORK/kdir/tools/objtool/objtool"
+  fi
+  if [ "$need_signfile" -eq 1 ]; then
+    rm -f "$WORK/kdir/scripts/sign-file"
+    cp -f "$WORK/hosttools/sign-file" "$WORK/kdir/scripts/sign-file"
+  fi
+fi
+
 echo "== 1/3 thunderbolt core =="
 mkdir -p "$OUT"
 nice -n 19 make -j"$(nproc)" -C "$WORK/kdir" M="$WORK/tb-src/thunderbolt" 2>&1 | tail -2
@@ -88,7 +148,7 @@ if [ ! -d "$CACHE/odinlink/.git" ]; then
   git clone "$ODL_REPO" "$CACHE/odinlink"
 fi
 ( cd "$CACHE/odinlink"
-  git fetch -q origin
+  git cat-file -e "$ODL_PIN^{commit}" 2>/dev/null || git fetch -q origin
   git checkout -q "$ODL_PIN"; git reset --hard -q "$ODL_PIN"; git clean -qfdx
   for p in "$REPO"/patches/odinlink/[0-9]*.patch; do
       git apply --check "$p" || { echo "!! $p does not apply at $ODL_PIN"; exit 1; }
@@ -102,8 +162,8 @@ echo "== 2/3 odl_tb5 driver =="
     KBUILD_EXTRA_SYMBOLS="$WORK/tb-src/thunderbolt/Module.symvers" 2>&1 \
     | grep -E "LD|error" | tail -3 )
 KO=$CACHE/odinlink/driver/odl_tb5.ko
-modinfo -F parm "$KO" | grep -q '^rx_asm_max' || { echo "!! local series not in binary"; exit 1; }
-readelf -sW "$KO" | grep -qE 'UND[[:space:]]+tb_register_protocol_handler_xd' || {
+modinfo -F parm "$KO" | grep '^rx_asm_max' >/dev/null || { echo "!! local series not in binary"; exit 1; }
+readelf -sW "$KO" | grep -E 'UND[[:space:]]+tb_register_protocol_handler_xd' >/dev/null || {
   echo "!! 0004 (xd demux) not in binary"; exit 1; }
 grep -q connect_retries "$CACHE/odinlink/driver/odl_tb5_proto.c" || {
   echo "!! 0005 (bounded retries) not in tree"; exit 1; }

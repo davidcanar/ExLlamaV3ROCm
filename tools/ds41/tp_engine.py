@@ -281,6 +281,76 @@ def env_truthy(name: str, default: bool = False) -> bool:
     return str(raw).strip().lower() not in ("0", "false", "no", "off")
 
 
+def _parse_cpu_list(spec: str) -> set[int]:
+    out: set[int] = set()
+    for part in spec.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            out.update(range(int(a), int(b) + 1))
+        else:
+            out.add(int(part))
+    return out
+
+
+def apply_irq_cpu_affinity(log: Callable[..., Any] = print) -> None:
+    """Keep Python/HIP/odl_ar3 threads off CPUs (and SMT siblings) serving USB4/Thunderbolt
+    DMA ring MSI-X IRQs, avoiding softirq preemption stalls on the OdinLink mesh.
+    Controlled by EXL3_TP_IRQ_AFFINITY (default 1; 0 disables)."""
+    if not env_truthy("EXL3_TP_IRQ_AFFINITY", True):
+        return
+    if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
+        return
+    if not os.path.exists("/proc/interrupts"):
+        return
+    try:
+        current = set(os.sched_getaffinity(0))
+        if len(current) <= 8:
+            return
+        irq_cpus: set[int] = set()
+        with open("/proc/interrupts", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                low = line.lower()
+                if "thunderbolt" not in low:
+                    continue
+                parts = line.split()
+                if not parts or not parts[0].endswith(":"):
+                    continue
+                irq_s = parts[0][:-1]
+                if not irq_s.isdigit():
+                    continue
+                # DMA ring data vectors are 2-edge/3-edge on USB4 NHI; also include any
+                # thunderbolt IRQ that has already accumulated >= 10,000 interrupts.
+                counts = [int(x) for x in parts[1:] if x.isdigit()]
+                is_ring = ("2-edge" in low) or ("3-edge" in low) or (sum(counts) >= 10000)
+                if not is_ring:
+                    continue
+                for fname in ("effective_affinity_list", "smp_affinity_list"):
+                    p = f"/proc/irq/{irq_s}/{fname}"
+                    if os.path.exists(p):
+                        with open(p, "r", encoding="utf-8") as af:
+                            irq_cpus.update(_parse_cpu_list(af.read()))
+                        break
+        if not irq_cpus:
+            return
+        excluded: set[int] = set(irq_cpus)
+        for cpu in list(irq_cpus):
+            sib = f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+            if os.path.exists(sib):
+                with open(sib, "r", encoding="utf-8") as sf:
+                    excluded.update(_parse_cpu_list(sf.read()))
+        allowed = current - excluded
+        if len(allowed) < 8:
+            return
+        os.sched_setaffinity(0, allowed)
+        log(f"tp: IRQ affinity excluded {len(excluded & current)} USB4 IRQ CPUs "
+            f"{sorted(excluded & current)}; {len(allowed)} CPUs active", flush=True)
+    except Exception as e:                                             # noqa: BLE001
+        log(f"tp: IRQ affinity skipped ({e})", flush=True)
+
+
 def resolve_overlay_paths(raw: str | None) -> list[str]:
     """Parse EXL3_TP_OVERLAY (colon-separated .safetensors files or directories).
 
@@ -835,6 +905,7 @@ class TPModelBackend:
         self.dspark_tp = bool(dspark_tp)          # TP-split drafter inside every rank's TP worker
         self.architecture = architecture
         self.model_family = "ergo" if architecture == "ErgoForCausalLM" else "ds41"
+        self.decoder_replay_layer_idx = getattr(model, "decoder_replay_layer_idx", None)
         self._bound_slot = 0
         self._bound_ring: int | None = None
         self.draft_model = draft_model            # rank 0 only when dspark_tp=False
@@ -1454,9 +1525,11 @@ class TPModelBackend:
             pass
 
     _accepts_next_ids = True
+    _accepts_decoder_keep_from = True
 
     def prefill(self, ids: list[int], state, spec: bool = False, start: int = 0, embeddings=None,
-                alloc: "SessionAlloc | None" = None, next_ids: list[int] | None = None):
+                alloc: "SessionAlloc | None" = None, next_ids: list[int] | None = None,
+                decoder_keep_from: int | None = None, prefill_overlap: bool | None = None):
         """Cached prefill of all but the last prompt token (the decode loop feeds that one),
         in `span`-row chunks, from position `start` (a restored prefix-cache checkpoint; the
         state must be at that position, 0 for a fresh state).
@@ -1502,6 +1575,11 @@ class TPModelBackend:
         prime_from = 0
         if spec and self.draft_window_rows > 0 and (self.dspark_tp or self.draft_model is not None):
             prime_from = max(0, n - int(self.draft_window_rows))
+        replay_layer = self.decoder_replay_layer_idx
+        if decoder_keep_from is not None:
+            keep_from = int(decoder_keep_from) if (replay_layer is not None and int(decoder_keep_from) > 0) else 0
+        else:
+            keep_from = _compute_decoder_keep_from(self, int(start), n, spec)
         ring_slot = int(alloc.sid) if alloc is not None else (
             self._bound_ring if self._bound_ring is not None else int(getattr(state, "slot", 0))
         )
@@ -1527,6 +1605,11 @@ class TPModelBackend:
                 self._check_alloc(alloc, a, b - a, state)
             if embeddings is not None:
                 params["indexed_embeddings"] = list(embeddings)
+            if keep_from > 0:
+                params["decoder_keep_from"] = keep_from
+                params["decoder_replay_layer"] = int(replay_layer)
+            if prefill_overlap is not None:
+                params["prefill_overlap"] = bool(prefill_overlap)
             if prime_chunk:
                 params["export_state_layers"] = self.export_layers
             nxt = ids[b : min(b + self.span, n)] if b < n else next_ids
@@ -1536,9 +1619,10 @@ class TPModelBackend:
             last_params = params
             if prime_chunk:
                 taps = params.get("export_states")
+                tap_pos = max(int(a), keep_from) if keep_from > 0 else int(a)
                 if self.dspark_tp:
                     from exllamav3.model.model_tp_dspark import mp_dspark_tp_update_kv
-                    _upd_args = (int(a), int(state.slot), None, int(ring_slot))
+                    _upd_args = (int(tap_pos), int(state.slot), None, int(ring_slot))
                     if not _accepts_pos_args(mp_dspark_tp_update_kv, 5):
                         _upd_args = _upd_args[:3]
                     self.model.tp_worker_dispatch_wait_multi(
@@ -1557,7 +1641,7 @@ class TPModelBackend:
                         if not taps:
                             raise RuntimeError(
                                 f"target tap export missing after spec prefill chunk [{a}:{b})")
-                        self.draft_prefill_kv(taps, position=a)   # prime the drafter per chunk
+                        self.draft_prefill_kv(taps, position=tap_pos)   # prime the drafter per chunk
                     except Exception as exc:
                         raise RankLocalError(f"drafter priming after prefill chunk [{a}:{b}) "
                                              f"failed on rank 0: {type(exc).__name__}: {exc}") from exc
@@ -1896,8 +1980,37 @@ class TPModelBackend:
             raise RankLocalError(f"batch decode logits slice failed on rank 0: {type(exc).__name__}: {exc}") from exc
 
 
+def _decoder_replay_rows(override: int | None = None) -> int:
+    """Bounded decoder replay window for DeepSeek-V4.1 (EXL3_DSV4_DECODER_REPLAY, default 144;
+    0 disables and runs all 40 layers on every prompt token)."""
+    v = int(override) if override is not None else env_int("EXL3_DSV4_DECODER_REPLAY", 144)
+    if v <= 0:
+        return 0
+    return max(v, 128)
+
+
+def _compute_decoder_keep_from(backend, start: int, target_end: int, spec: bool,
+                               replay_override: int | None = None) -> int:
+    """Return the absolute token position from which decoder layers (20..39) must run, or 0
+    when bounded decoder replay is disabled / inapplicable."""
+    if getattr(backend, "decoder_replay_layer_idx", None) is None:
+        return 0
+    replay = _decoder_replay_rows(replay_override)
+    if replay <= 0:
+        return 0
+    dw = int(getattr(backend, "draft_window_rows", 0))
+    if spec:
+        if dw <= 0:
+            return 0
+        replay = max(replay, dw)
+    if int(target_end) - int(start) < replay + 128:
+        return 0
+    return int(target_end) - replay
+
+
 def _prefill(backend, ids: list[int], state, spec: bool, start: int, embeddings=None,
-             alloc: "SessionAlloc | None" = None, next_ids: list[int] | None = None):
+             alloc: "SessionAlloc | None" = None, next_ids: list[int] | None = None,
+             decoder_keep_from: int | None = None, prefill_overlap: bool | None = None):
     """backend.prefill from `start` (the CPU stand-ins without prefix-cache support never get one).
     Image requests add `embeddings`; multi-session requests add `alloc`; the scripted test
     backends without the parameters are called exactly as before (image tests use backends
@@ -1909,6 +2022,10 @@ def _prefill(backend, ids: list[int], state, spec: bool, start: int, embeddings=
         kw["alloc"] = alloc
     if next_ids is not None and getattr(backend, "_accepts_next_ids", False):
         kw["next_ids"] = next_ids
+    if decoder_keep_from is not None and getattr(backend, "_accepts_decoder_keep_from", False):
+        kw["decoder_keep_from"] = int(decoder_keep_from)
+    if prefill_overlap is not None and getattr(backend, "_accepts_decoder_keep_from", False):
+        kw["prefill_overlap"] = bool(prefill_overlap)
     if start:
         return backend.prefill(ids, state, spec=spec, start=start, **kw)
     return backend.prefill(ids, state, spec=spec, **kw)
@@ -2693,16 +2810,21 @@ class Rank1Worker:
         if not dropped:
             self._drop(msg.get("drop"))
         save_pos = int(msg.get("save_pos", len(ids) - 1))
+        dec_keep_from = int(msg.get("decoder_keep_from") or 0)
+        pf_ovl = msg.get("prefill_overlap")
         if msg.get("save") is not None and not (start < save_pos <= len(ids) - 1):
             raise ProtocolError(f"rank 1: begin save_pos {save_pos} outside ({start}, {len(ids) - 1}]")
         if msg.get("save") is not None and start < save_pos < len(ids) - 1:
-            _prefill(self.backend, ids[: save_pos + 1], self.state, spec, start, embeds, alloc)
+            _prefill(self.backend, ids[: save_pos + 1], self.state, spec, start, embeds, alloc,
+                     decoder_keep_from=dec_keep_from, prefill_overlap=pf_ovl)
             self.position = save_pos
             self._save(int(msg["save"]))
-            _prefill(self.backend, ids, self.state, spec, save_pos, embeds, alloc)
+            _prefill(self.backend, ids, self.state, spec, save_pos, embeds, alloc,
+                     decoder_keep_from=dec_keep_from, prefill_overlap=pf_ovl)
             self.position = len(ids) - 1
         else:
-            _prefill(self.backend, ids, self.state, spec, start, embeds, alloc)
+            _prefill(self.backend, ids, self.state, spec, start, embeds, alloc,
+                     decoder_keep_from=dec_keep_from, prefill_overlap=pf_ovl)
             self.position = len(ids) - 1
             if msg.get("save") is not None:
                 self._save(int(msg["save"]))
@@ -2751,11 +2873,14 @@ class Rank1Worker:
         if msg.get("draft_win") and getattr(self.backend, "dspark_tp", False):
             self.backend.set_draft_window(None, start, slot=_state_slot(state), n_rows=int(msg.get("draft_win_rows") or 0))
         save_pos = int(msg.get("save_pos", len(ids) - 1))
+        dec_keep_from = int(msg.get("decoder_keep_from") or 0)
         if msg.get("save") is not None and not (start < save_pos <= len(ids) - 1):
             raise ProtocolError(f"rank 1: begin save_pos {save_pos} outside ({start}, {len(ids) - 1}]")
         job = {"req": rid, "state": state, "ids": ids, "n": len(ids) - 1, "position": start,
                "spec": b["spec"], "sid": b["sid"], "alloc": b["alloc"], "embeds": b["embeds"],
                "save": msg.get("save"), "save_pos": save_pos, "saved": False,
+               "decoder_keep_from": dec_keep_from,
+               "prefill_overlap": msg.get("prefill_overlap"),
                "prefilled": False, "fed": 0, "round_k": None,
                "round_k_max": None, "prompt_len": len(ids) - start}
         self.jobs[rid] = job
@@ -2796,7 +2921,8 @@ class Rank1Worker:
             if nb - b >= 256:
                 nxt_ids = job["ids"][b:nb]
         _prefill(self.backend, job["ids"][: b + 1], job["state"], chunk_spec, a, job["embeds"],
-                 job["alloc"], next_ids=nxt_ids)
+                 job["alloc"], next_ids=nxt_ids, decoder_keep_from=job.get("decoder_keep_from", 0),
+                 prefill_overlap=job.get("prefill_overlap"))
         job["position"] = b
         if job["save"] is not None and not job.get("saved") and b == job["save_pos"]:
             self._save6(job, int(job["save"]))
@@ -3385,7 +3511,9 @@ class _Job:
     resolved once nothing of it is left on the wire)."""
 
     def __init__(self, *, ids, max_tokens, sampler, eos_id, stops, cancel, spec, spec_k,
-                 use_cache, images, session, ephemeral, loop, queue, finished):
+                 use_cache, images, session, ephemeral, loop, queue, finished,
+                 decoder_replay: int | None = None, first_logprobs_k: int = 0,
+                 prefill_overlap: bool | None = None):
         self.ids = ids
         self.max_tokens = int(max_tokens)
         self.sampler = sampler
@@ -3398,6 +3526,9 @@ class _Job:
         self.images = images
         self.session = session
         self.ephemeral = bool(ephemeral)
+        self.decoder_replay = decoder_replay
+        self.first_logprobs_k = max(0, int(first_logprobs_k))
+        self.prefill_overlap = prefill_overlap
         self.loop = loop
         self.queue = queue
         self.finished = finished              # asyncio.Future on the caller's loop
@@ -4458,7 +4589,8 @@ class TPEngine:
 
     def _prefill_steps(self, job: "_Job", ids: list[int], state, spec: bool, start: int,
                        embeddings, alloc, *, save_key: int | None = None,
-                       save_pos: int | None = None, draft_from: int | None = None):
+                       save_pos: int | None = None, draft_from: int | None = None,
+                       decoder_keep_from: int = 0, prefill_overlap: bool | None = None):
         """Proto 6: the prompt prefill as chunk frames, one chunk per step. A chunk is the full
         span while the request runs alone, EXL3_TP_INTERLEAVE_CHUNK rows while others are in
         flight (the step bounds how long they wait). When `save_pos < len(ids) - 1` (pre-tail
@@ -4493,7 +4625,9 @@ class TPEngine:
                     nxt_ids = ids[b:nb]
             self.channel.send({"op": "chunk", "req": job.rid, "a": a, "b": b})
             last = self._settled(
-                lambda _ni=nxt_ids: _prefill(self.backend, ids[: b + 1], state, chunk_spec, a, embeddings, alloc, next_ids=_ni),
+                lambda _ni=nxt_ids: _prefill(self.backend, ids[: b + 1], state, chunk_spec, a, embeddings, alloc,
+                                             next_ids=_ni, decoder_keep_from=decoder_keep_from,
+                                             prefill_overlap=prefill_overlap),
                 f"prefill chunk [{a}, {b})", job.rid) or {}
             if chunk_spec:
                 taps = last.get("export_states")
@@ -4532,12 +4666,21 @@ class TPEngine:
         ck, start, pending, evicted = self._prefix_begin(ids, False, use_cache, begin)
         if images:
             self._check_image_cover(ids, start, shipped)
+        save_pos = int(begin.get("save_pos", len(ids) - 1))
+        target_end = save_pos if (pending is not None and start < save_pos < len(ids) - 1) else len(ids) - 1
+        dec_keep_from = _compute_decoder_keep_from(self.backend, start, target_end, False,
+                                                   replay_override=job.decoder_replay)
+        if dec_keep_from > 0:
+            begin["decoder_keep_from"] = dec_keep_from
+        if job.prefill_overlap is not None:
+            begin["prefill_overlap"] = bool(job.prefill_overlap)
         self.channel.send(begin)
         end = {"op": "end", "req": rid}
         state = None
         committed = end_pos = None
         partial_prefill = False
         prefill_pos = len(ids) - 1
+        first_top_logprobs = None
         n_new = 0
         eos = False
         reason = "max_new_tokens"
@@ -4549,29 +4692,35 @@ class TPEngine:
             state, _ = self._settled(lambda: self._prefix_state(ck, start, evicted),
                                      "state setup", rid, frame_implies_calls=not self._interleave)
             job.state = state
-            save_pos = int(begin.get("save_pos", len(ids) - 1))
             if self._interleave:
                 _, prefill_pos, pre_saved = yield from self._prefill_steps(
                     job, ids, state, False, start, embeddings, alloc,
-                    save_key=pending, save_pos=save_pos)
+                    save_key=pending, save_pos=save_pos, decoder_keep_from=dec_keep_from,
+                    prefill_overlap=job.prefill_overlap)
                 if pre_saved:
                     pending = None
             elif pending is not None and start < save_pos < len(ids) - 1:
                 self._settled(
-                    lambda: _prefill(self.backend, ids[: save_pos + 1], state, False, start, embeddings, alloc),
+                    lambda: _prefill(self.backend, ids[: save_pos + 1], state, False, start, embeddings, alloc,
+                                     decoder_keep_from=dec_keep_from, prefill_overlap=job.prefill_overlap),
                     "prefill (pre-tail)", rid)
                 self._prefix_save(pending, state, ids, pos=save_pos)
                 pending = None
                 self._settled(
-                    lambda: _prefill(self.backend, ids, state, False, save_pos, embeddings, alloc),
+                    lambda: _prefill(self.backend, ids, state, False, save_pos, embeddings, alloc,
+                                     decoder_keep_from=dec_keep_from, prefill_overlap=job.prefill_overlap),
                     "prefill (tail)", rid)
             else:
-                self._settled(lambda: _prefill(self.backend, ids, state, False, start, embeddings, alloc),
+                self._settled(lambda: _prefill(self.backend, ids, state, False, start, embeddings, alloc,
+                                               decoder_keep_from=dec_keep_from, prefill_overlap=job.prefill_overlap),
                               "prefill", rid)
             if prefill_pos < len(ids) - 1:
                 reason = "cancelled"
                 partial_prefill = True
-                committed = self._partial_prefill_commit(ids, start, prefill_pos, use_cache)
+                if dec_keep_from > 0 and prefill_pos < dec_keep_from + 128:
+                    committed = None
+                else:
+                    committed = self._partial_prefill_commit(ids, start, prefill_pos, use_cache)
                 end_pos = prefill_pos if committed is not None else None
             else:
                 if pending is not None:
@@ -4612,6 +4761,12 @@ class TPEngine:
                     pos += 1
                     if t_first is None:
                         t_first = time.perf_counter()
+                    if first_top_logprobs is None and job.first_logprobs_k > 0:
+                        import torch
+                        lp = torch.log_softmax(row.float(), dim=-1)
+                        k_lp = min(job.first_logprobs_k, int(lp.numel()))
+                        vals, inds = torch.topk(lp, k_lp)
+                        first_top_logprobs = [[int(i), float(v)] for i, v in zip(inds.tolist(), vals.tolist())]
                     token = int(sampler.sample(row))
                     _ep3 = time.perf_counter()
                     if batched_row is None and os.environ.get("EXL3_TP_PROFILE", "0") != "0":
@@ -4665,6 +4820,8 @@ class TPEngine:
         if images:
             stats.update(images=len(images), image_tokens=sum(1 for t in ids if t >= FIRST_MM_EMBEDDING_INDEX),
                          images_encoded=len(shipped))
+        if first_top_logprobs is not None:
+            stats["first_top_logprobs"] = first_top_logprobs
         return stats
 
     def _finish_request(self, state, end: dict, start: int, spec: bool, committed: list[int] | None,
@@ -4834,12 +4991,21 @@ class TPEngine:
         if getattr(self.backend, "dspark_tp", False) and ck is not None and ck.draft is not None:
             begin["draft_win"] = True
             begin["draft_win_rows"] = int(ck.draft[0].shape[0])
+        save_pos = int(begin.get("save_pos", len(ids) - 1))
+        target_end = save_pos if (pending is not None and start < save_pos < len(ids) - 1) else len(ids) - 1
+        dec_keep_from = _compute_decoder_keep_from(self.backend, start, target_end, True,
+                                                   replay_override=job.decoder_replay)
+        if dec_keep_from > 0:
+            begin["decoder_keep_from"] = dec_keep_from
+        if job.prefill_overlap is not None:
+            begin["prefill_overlap"] = bool(job.prefill_overlap)
         self.channel.send(begin)
         end = {"op": "end", "req": rid}
         state = None
         committed = end_pos = draft_from = None
         partial_prefill = False
         prefill_pos = len(ids) - 1
+        first_top_logprobs = None
         n_new = 0
         eos = False
         reason = "max_new_tokens"
@@ -4857,16 +5023,17 @@ class TPEngine:
                     lambda: self._prefix_state(ck, start, evicted, spec=True), "state setup", rid,
                     frame_implies_calls=not self._interleave)
                 job.state = state
-                save_pos = int(begin.get("save_pos", len(ids) - 1))
                 if self._interleave:
                     pparams, prefill_pos, pre_saved = yield from self._prefill_steps(
                         job, ids, state, True, start, embeddings, alloc,
-                        save_key=pending, save_pos=save_pos, draft_from=draft_from)
+                        save_key=pending, save_pos=save_pos, draft_from=draft_from,
+                        decoder_keep_from=dec_keep_from, prefill_overlap=job.prefill_overlap)
                     if pre_saved:
                         pending = None
                 elif pending is not None and start < save_pos < len(ids) - 1:
                     pp_pre = self._settled(
-                        lambda: _prefill(self.backend, ids[: save_pos + 1], state, True, start, embeddings, alloc),
+                        lambda: _prefill(self.backend, ids[: save_pos + 1], state, True, start, embeddings, alloc,
+                                         decoder_keep_from=dec_keep_from, prefill_overlap=job.prefill_overlap),
                         "prefill (pre-tail)", rid)
                     taps_pre = (pp_pre or {}).get("export_states")
                     if taps_pre:
@@ -4874,7 +5041,8 @@ class TPEngine:
                     self._prefix_save(pending, state, ids, draft_from, pos=save_pos)
                     pending = None
                     pparams = self._settled(
-                        lambda: _prefill(self.backend, ids, state, True, save_pos, embeddings, alloc),
+                        lambda: _prefill(self.backend, ids, state, True, save_pos, embeddings, alloc,
+                                         decoder_keep_from=dec_keep_from, prefill_overlap=job.prefill_overlap),
                         "prefill (tail)", rid)
                     taps_tail = (pparams or {}).get("export_states")
                     if taps_tail:
@@ -4883,7 +5051,8 @@ class TPEngine:
                         pparams.pop("export_states", None)
                 else:
                     pparams = self._settled(
-                        lambda: _prefill(self.backend, ids, state, True, start, embeddings, alloc),
+                        lambda: _prefill(self.backend, ids, state, True, start, embeddings, alloc,
+                                         decoder_keep_from=dec_keep_from, prefill_overlap=job.prefill_overlap),
                         "prefill", rid)
                 if prefill_pos < len(ids) - 1:
                     reason = "cancelled"
@@ -4891,7 +5060,10 @@ class TPEngine:
                     dw = int(getattr(self.backend, "draft_window_rows", 0))
                     if dw > 0 and prefill_pos <= max(0, len(ids) - 1 - dw):
                         draft_from = None
-                    committed = self._partial_prefill_commit(ids, start, prefill_pos, use_cache)
+                    if dec_keep_from > 0 and prefill_pos < dec_keep_from + 128:
+                        committed = None
+                    else:
+                        committed = self._partial_prefill_commit(ids, start, prefill_pos, use_cache)
                     end_pos = prefill_pos if committed is not None else None
                 else:
                     taps = (pparams or {}).get("export_states")
@@ -4964,6 +5136,11 @@ class TPEngine:
                             try:
                                 if logits is None:
                                     raise RuntimeError("spec verify returned no logits on the output rank")
+                                if first_top_logprobs is None and job.first_logprobs_k > 0:
+                                    lp = torch.log_softmax(logits[0].float(), dim=-1)
+                                    k_lp = min(job.first_logprobs_k, int(lp.numel()))
+                                    vals, inds = torch.topk(lp, k_lp)
+                                    first_top_logprobs = [[int(i), float(v)] for i, v in zip(inds.tolist(), vals.tolist())]
                                 if sampler is not None and sampler.stochastic:
                                     a, bonus = _accept_sampled(logits, drafts, k, sampler)
                                 else:
@@ -5056,6 +5233,8 @@ class TPEngine:
         if images:
             stats.update(images=len(images), image_tokens=sum(1 for t in ids if t >= FIRST_MM_EMBEDDING_INDEX),
                          images_encoded=len(shipped))
+        if first_top_logprobs is not None:
+            stats["first_top_logprobs"] = first_top_logprobs
         return stats
 
     # -- the scheduler: the one model thread ---------------------------------------------------
@@ -5688,6 +5867,8 @@ class TPEngine:
                        prompt_ids: list[int] | None = None, ignore_eos: bool = False, cache_prompt: bool = True,
                        images: list | None = None, speculative: bool | None = None,
                        spec_k: int | None = None, session: int | None = None, ephemeral: bool = False,
+                       decoder_replay: int | None = None, first_logprobs_k: int = 0,
+                       prefill_overlap: bool | None = None,
                        **_: Any) -> AsyncIterator[str]:
         if session is not None and self.mgr is None:
             raise ValueError('"session" needs a multi-session server (start both ranks with '
@@ -5759,7 +5940,8 @@ class TPEngine:
                    stops=[s for s in (stop or []) if s], cancel=cancel if cancel is not None else _Flag(),
                    spec=spec, spec_k=spec_k, use_cache=bool(cache_prompt), images=images,
                    session=session, ephemeral=ephemeral, loop=loop, queue=q,
-                   finished=loop.create_future())
+                   finished=loop.create_future(), decoder_replay=decoder_replay,
+                   first_logprobs_k=first_logprobs_k, prefill_overlap=prefill_overlap)
         self._submit(job)
         done: dict[str, Any] | None = None
         try:

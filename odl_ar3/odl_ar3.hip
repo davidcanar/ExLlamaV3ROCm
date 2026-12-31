@@ -981,19 +981,22 @@ __global__ void odl3_big_door_kernel(uint64_t *door, uint64_t *nslot, uint64_t n
     __hip_atomic_store(door, op, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
+/* 1-wave wait kernel: spins on peer flags using 1 lane (1/40th of 1 CU) instead of 120 blocks
+ * across all 40 CUs, leaving 99.7% of the GPU free for concurrent compute on another HIP stream. */
+__global__ void odl3_big_wait_kernel(uint64_t *flags, int npeers, uint64_t op,
+                                     int *err, int *abort_flag, uint64_t timeout_ticks) {
+    if (threadIdx.x == 0) {
+        for (int p = 0; p < npeers; p++)
+            if (!odl3_wait(flags + p * 8, op, err, abort_flag, timeout_ticks))
+                return;
+        __threadfence_system();
+    }
+}
+
 /* own shard: canonical-order sum of every rank's bf16 contribution -> bf16 bown + fp32 dst */
 __global__ void odl3_big_reduce_kernel(float *dst, const float *src, __hip_bfloat16 *bown, struct odl3_srcs rs,
-                                       int world, uint64_t off, uint64_t len, uint64_t *rs_flags, int npeers,
-                                       uint64_t op, int *err, int *abort_flag, uint64_t timeout_ticks) {
-    __shared__ int s_abort;
-    if (threadIdx.x == 0) {
-        int ok = 1;
-        for (int p = 0; p < npeers; p++)
-            if (!odl3_wait(rs_flags + p * 8, op, err, abort_flag, timeout_ticks)) { ok = 0; break; }
-        s_abort = !ok;
-    }
-    __syncthreads();
-    if (s_abort) return;
+                                       int world, uint64_t off, uint64_t len, int *abort_flag) {
+    if (__hip_atomic_load(abort_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) return;
     for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < len; i += (uint64_t)gridDim.x * blockDim.x) {
         float acc = 0.0f;
         for (int r = 0; r < world; r++)
@@ -1008,17 +1011,8 @@ __global__ void odl3_big_reduce_kernel(float *dst, const float *src, __hip_bfloa
 
 struct odl3_big_ag { const __hip_bfloat16 *p[ODL3_MAX_PEERS]; uint64_t off[ODL3_MAX_PEERS], len[ODL3_MAX_PEERS]; };
 
-__global__ void odl3_big_final_kernel(float *dst, struct odl3_big_ag ag, int npeers, uint64_t *ag_flags,
-                                      uint64_t op, int *err, int *abort_flag, uint64_t timeout_ticks) {
-    __shared__ int s_abort;
-    if (threadIdx.x == 0) {
-        int ok = 1;
-        for (int p = 0; p < npeers; p++)
-            if (!odl3_wait(ag_flags + p * 8, op, err, abort_flag, timeout_ticks)) { ok = 0; break; }
-        s_abort = !ok;
-    }
-    __syncthreads();
-    if (s_abort) return;
+__global__ void odl3_big_final_kernel(float *dst, struct odl3_big_ag ag, int npeers, int *abort_flag) {
+    if (__hip_atomic_load(abort_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) return;
     for (int p = 0; p < npeers; p++)
         for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < ag.len[p]; i += (uint64_t)gridDim.x * blockDim.x)
             dst[ag.off[p] + i] = __bfloat162float(ag.p[p][i]);
@@ -1315,13 +1309,16 @@ extern "C" int odl3_enqueue_big(void *stream, void *dst, const void *src, uint64
                        (__hip_bfloat16 *)bsend_dev_[op & 1], (const float *)src, n, abort_flag);
     hipLaunchKernelGGL(odl3_big_door_kernel, dim3(1), dim3(1), 0, hs,
                        &bsh_dev_->door_rs, &bsh_dev_->n[op & 1], n, op, abort_flag);
+    hipLaunchKernelGGL(odl3_big_wait_kernel, dim3(1), dim3(1), 0, hs,
+                       bsh_dev_->rs_flag, npeers_, op, err, abort_flag, wait_ticks_);
     hipLaunchKernelGGL(odl3_big_reduce_kernel, dim3(gr), dim3(1024), 0, hs, (float *)dst, (const float *)src,
-                       (__hip_bfloat16 *)bown_dev_[op & 1], rs, world_, off, len, bsh_dev_->rs_flag,
-                       npeers_, op, err, abort_flag, wait_ticks_);
+                       (__hip_bfloat16 *)bown_dev_[op & 1], rs, world_, off, len, abort_flag);
     hipLaunchKernelGGL(odl3_big_door_kernel, dim3(1), dim3(1), 0, hs,
                        &bsh_dev_->door_ag, (uint64_t *)NULL, (uint64_t)0, op, abort_flag);
+    hipLaunchKernelGGL(odl3_big_wait_kernel, dim3(1), dim3(1), 0, hs,
+                       bsh_dev_->ag_flag, npeers_, op, err, abort_flag, wait_ticks_);
     hipLaunchKernelGGL(odl3_big_final_kernel, dim3(gr), dim3(1024), 0, hs, (float *)dst, ag, npeers_,
-                       bsh_dev_->ag_flag, op, err, abort_flag, wait_ticks_);
+                       abort_flag);
     return (hipGetLastError() == hipSuccess) ? 0 : -1;
 }
 
