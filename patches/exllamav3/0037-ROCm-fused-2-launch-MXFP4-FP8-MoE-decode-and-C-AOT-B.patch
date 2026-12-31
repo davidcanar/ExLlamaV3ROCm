@@ -1,0 +1,1766 @@
+From 1545f6f3c3df6f08d5f15022dea1ca3962565afe Mon Sep 17 00:00:00 2001
+From: David Canar <david@canar.org>
+Date: Thu, 31 Dec 2026 10:57:35 -0700
+Subject: [PATCH 37/38] ROCm: fused 2-launch MXFP4+FP8 MoE decode and C++ AOT
+ BC_MXFP4MoE
+
+Fuse routed MXFP4 gate+up+SwiGLU with optional FP8 shared expert gate+up+SwiGLU (Launch 1, with zero-LDS nt==1 fastpath and halved VGPRs) and canonical unique-expert down+reduce+shared down (Launch 2) in mxfp4_rdna.cu (7 launches -> 2 launches/layer, zero c1/c2/gu scratch traffic). Fuse FP8 gate+up+SwiGLU in fp8_rdna.cu (3 -> 2 launches). Add GIL-free C++ AOT BC_MXFP4MoE (routing_ds3_nogroup + fused 2-launch decode) gated by EXL3_ROCM_MXFP4_FUSED_BC=1.
+---
+ exllamav3/exllamav3_ext/bindings.cpp          |    2 +
+ .../libtorch/blocksparse_mlp.cpp              |   80 ++
+ .../exllamav3_ext/libtorch/blocksparse_mlp.h  |   67 +-
+ .../libtorch/blocksparse_mlp_bc.h             |   34 +
+ exllamav3/exllamav3_ext/rocm/fp8_rdna.cu      |  206 +++-
+ exllamav3/exllamav3_ext/rocm/mxfp4_rdna.cu    | 1014 +++++++++++++++++
+ exllamav3/exllamav3_ext/rocm/mxfp4_rdna.cuh   |   28 +
+ exllamav3/modules/block_sparse_mlp.py         |  167 ++-
+ 8 files changed, 1576 insertions(+), 22 deletions(-)
+
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index 9fb2bfd5..7a35e642 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -344,6 +344,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+           py::call_guard<py::gil_scoped_release>());
+     m.def("rocm_mxfp4_gemv", &rocm_mxfp4_gemv, "rocm_mxfp4_gemv");
+     m.def("rocm_mxfp4_moe_decode", &rocm_mxfp4_moe_decode, "rocm_mxfp4_moe_decode");
++    m.def("rocm_mxfp4_fp8_moe_decode", &rocm_mxfp4_fp8_moe_decode, "rocm_mxfp4_fp8_moe_decode",
++          py::call_guard<py::gil_scoped_release>());
+     m.def("rocm_mxfp4_moe_prefill", &rocm_mxfp4_moe_prefill, "rocm_mxfp4_moe_prefill",
+           py::call_guard<py::gil_scoped_release>());
+     m.def("rocm_mxfp4_swiglu_fp16", &rocm_mxfp4_swiglu_fp16, "rocm_mxfp4_swiglu_fp16");
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
+index 47ed1232..8fdd9d6a 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
+@@ -13,6 +13,8 @@
+ #include "../add.cuh"
+ #if defined(USE_ROCM)
+     #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
++    #include "../rocm/mxfp4_rdna.cuh"
++    #include "../routing.cuh"
+ #endif
+ 
+ std::tuple<at::Tensor, at::Tensor> blocksparse_mlp_routing(
+@@ -784,3 +786,81 @@ void BC_BlockSparseMLP::run_single_expert_dq
+     hgemm_recon(interm_a, dq_temp_down, out);
+     had_r_128(out, out, c10::nullopt, downs[expert_idx]->svh, 1.0);
+ }
++
++#if defined(USE_ROCM)
++BC_MXFP4MoE::BC_MXFP4MoE(
++    at::Tensor _gate_tensor,
++    c10::optional<at::Tensor> _gate_tensor_t,
++    c10::optional<at::Tensor> _esb_h,
++    c10::optional<at::Tensor> _gate_i8,
++    c10::optional<at::Tensor> _gate_sb,
++    float _routed_scaling_factor,
++    int _router_act_fn,
++    at::Tensor _scores_buf,
++    at::Tensor _sel_buf,
++    at::Tensor _wgt_buf,
++    at::Tensor _g_w_ptrs, at::Tensor _g_s_ptrs,
++    at::Tensor _u_w_ptrs, at::Tensor _u_s_ptrs,
++    at::Tensor _d_w_ptrs, at::Tensor _d_s_ptrs,
++    at::Tensor _act_buf,
++    at::Tensor _out_buf,
++    int64_t _I, int64_t _H,
++    double _act_limit,
++    int64_t _min_expert, int64_t _max_expert,
++    int _max_bsz,
++    c10::optional<at::Tensor> _sh_gu_w,
++    c10::optional<at::Tensor> _sh_gu_s,
++    c10::optional<at::Tensor> _sh_d_w,
++    c10::optional<at::Tensor> _sh_d_s,
++    c10::optional<at::Tensor> _sh_act_buf,
++    int64_t _sh_I, int64_t _sh_bn, int64_t _sh_bk
++)
++: gate_tensor(std::move(_gate_tensor))
++, gate_tensor_t(std::move(_gate_tensor_t))
++, esb_h(std::move(_esb_h))
++, gate_i8(std::move(_gate_i8))
++, gate_sb(std::move(_gate_sb))
++, routed_scaling_factor(_routed_scaling_factor)
++, router_act_fn(_router_act_fn)
++, scores_buf(std::move(_scores_buf))
++, sel_buf(std::move(_sel_buf))
++, wgt_buf(std::move(_wgt_buf))
++, g_w_ptrs(std::move(_g_w_ptrs)), g_s_ptrs(std::move(_g_s_ptrs))
++, u_w_ptrs(std::move(_u_w_ptrs)), u_s_ptrs(std::move(_u_s_ptrs))
++, d_w_ptrs(std::move(_d_w_ptrs)), d_s_ptrs(std::move(_d_s_ptrs))
++, act_buf(std::move(_act_buf))
++, out_buf(std::move(_out_buf))
++, I(_I), H(_H)
++, act_limit(_act_limit)
++, min_expert(_min_expert), max_expert(_max_expert)
++, max_bsz(_max_bsz)
++, sh_gu_w(std::move(_sh_gu_w)), sh_gu_s(std::move(_sh_gu_s))
++, sh_d_w(std::move(_sh_d_w)), sh_d_s(std::move(_sh_d_s))
++, sh_act_buf(std::move(_sh_act_buf))
++, sh_I(_sh_I), sh_bn(_sh_bn), sh_bk(_sh_bk)
++{}
++
++at::Tensor BC_MXFP4MoE::run(const at::Tensor& y)
++{
++    const int64_t M = y.size(0);
++    TORCH_CHECK(M >= 1 && M <= max_bsz, "BC_MXFP4MoE::run: M out of range");
++    const c10::cuda::OptionalCUDAGuard device_guard(y.device());
++
++    at::Tensor scores_m = scores_buf.narrow(0, 0, M);
++    at::Tensor sel_m    = sel_buf.narrow(0, 0, M);
++    at::Tensor wgt_m    = wgt_buf.narrow(0, 0, M);
++    at::Tensor out_m    = out_buf.narrow(0, 0, M);
++
++    routing_ds3_nogroup(
++        y, gate_tensor, scores_m, esb_h, sel_m, wgt_m,
++        routed_scaling_factor, gate_tensor_t, router_act_fn, gate_i8, gate_sb
++    );
++    rocm_mxfp4_fp8_moe_decode(
++        y, sel_m, wgt_m,
++        g_w_ptrs, g_s_ptrs, u_w_ptrs, u_s_ptrs, d_w_ptrs, d_s_ptrs,
++        act_buf, out_m, I, H, act_limit, min_expert, max_expert,
++        sh_gu_w, sh_gu_s, sh_d_w, sh_d_s, sh_act_buf, sh_I, sh_bn, sh_bk
++    );
++    return out_m;
++}
++#endif
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
+index 0c737b0d..1a41164d 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
+@@ -220,4 +220,69 @@ struct BC_BlockSparseMLP
+         at::Tensor& interm_a,
+         at::Tensor& out
+     );
+-};
+\ No newline at end of file
++};
++
++#if defined(USE_ROCM)
++// C++ AOT decode fastpath for native ROCm MXFP4 routed MoE + optional FP8 shared expert:
++// executes routing_ds3_nogroup + fused 2-launch rocm_mxfp4_fp8_moe_decode in a single GIL-free call.
++struct BC_MXFP4MoE
++{
++    at::Tensor gate_tensor;
++    c10::optional<at::Tensor> gate_tensor_t;
++    c10::optional<at::Tensor> esb_h;
++    c10::optional<at::Tensor> gate_i8;
++    c10::optional<at::Tensor> gate_sb;
++    float routed_scaling_factor;
++    int router_act_fn;
++
++    at::Tensor scores_buf;          // [max_bsz, num_experts] half
++    at::Tensor sel_buf;             // [max_bsz, top_k] int64
++    at::Tensor wgt_buf;             // [max_bsz, top_k] half
++
++    at::Tensor g_w_ptrs, g_s_ptrs;
++    at::Tensor u_w_ptrs, u_s_ptrs;
++    at::Tensor d_w_ptrs, d_s_ptrs;
++    at::Tensor act_buf;             // [max_bsz * top_k, I] half
++    at::Tensor out_buf;             // [max_bsz, H] float32
++
++    int64_t I, H;
++    double act_limit;
++    int64_t min_expert, max_expert;
++    int max_bsz;
++
++    c10::optional<at::Tensor> sh_gu_w, sh_gu_s;
++    c10::optional<at::Tensor> sh_d_w, sh_d_s;
++    c10::optional<at::Tensor> sh_act_buf;
++    int64_t sh_I, sh_bn, sh_bk;
++
++    BC_MXFP4MoE(
++        at::Tensor _gate_tensor,
++        c10::optional<at::Tensor> _gate_tensor_t,
++        c10::optional<at::Tensor> _esb_h,
++        c10::optional<at::Tensor> _gate_i8,
++        c10::optional<at::Tensor> _gate_sb,
++        float _routed_scaling_factor,
++        int _router_act_fn,
++        at::Tensor _scores_buf,
++        at::Tensor _sel_buf,
++        at::Tensor _wgt_buf,
++        at::Tensor _g_w_ptrs, at::Tensor _g_s_ptrs,
++        at::Tensor _u_w_ptrs, at::Tensor _u_s_ptrs,
++        at::Tensor _d_w_ptrs, at::Tensor _d_s_ptrs,
++        at::Tensor _act_buf,
++        at::Tensor _out_buf,
++        int64_t _I, int64_t _H,
++        double _act_limit,
++        int64_t _min_expert, int64_t _max_expert,
++        int _max_bsz,
++        c10::optional<at::Tensor> _sh_gu_w,
++        c10::optional<at::Tensor> _sh_gu_s,
++        c10::optional<at::Tensor> _sh_d_w,
++        c10::optional<at::Tensor> _sh_d_s,
++        c10::optional<at::Tensor> _sh_act_buf,
++        int64_t _sh_I, int64_t _sh_bn, int64_t _sh_bk
++    );
++
++    at::Tensor run(const at::Tensor& y);
++};
++#endif
+\ No newline at end of file
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h
+index d868405d..0a32ee3e 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h
+@@ -117,3 +117,37 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
+ .def("run_bszN", &BC_BlockSparseMLP::run_bszN)
+ .def("run_single_expert", &BC_BlockSparseMLP::run_single_expert)
+ .def("run_single_expert_dq", &BC_BlockSparseMLP::run_single_expert_dq);
++
++#if defined(USE_ROCM)
++py::class_<BC_MXFP4MoE, std::shared_ptr<BC_MXFP4MoE>>(m, "BC_MXFP4MoE").def
++(
++    py::init<
++        at::Tensor,
++        c10::optional<at::Tensor>,
++        c10::optional<at::Tensor>,
++        c10::optional<at::Tensor>,
++        c10::optional<at::Tensor>,
++        float,
++        int,
++        at::Tensor,
++        at::Tensor,
++        at::Tensor,
++        at::Tensor, at::Tensor,
++        at::Tensor, at::Tensor,
++        at::Tensor, at::Tensor,
++        at::Tensor,
++        at::Tensor,
++        int64_t, int64_t,
++        double,
++        int64_t, int64_t,
++        int,
++        c10::optional<at::Tensor>,
++        c10::optional<at::Tensor>,
++        c10::optional<at::Tensor>,
++        c10::optional<at::Tensor>,
++        c10::optional<at::Tensor>,
++        int64_t, int64_t, int64_t
++    >()
++)
++.def("run", &BC_MXFP4MoE::run, py::call_guard<py::gil_scoped_release>());
++#endif
+diff --git a/exllamav3/exllamav3_ext/rocm/fp8_rdna.cu b/exllamav3/exllamav3_ext/rocm/fp8_rdna.cu
+index 9c350a39..92ed7b3c 100644
+--- a/exllamav3/exllamav3_ext/rocm/fp8_rdna.cu
++++ b/exllamav3/exllamav3_ext/rocm/fp8_rdna.cu
+@@ -661,6 +661,188 @@ static void dispatch_fp8_grouped_gemv_rows
+     }
+ }
+ 
++template <int T_PER_ROW, int ROWS, bool SCALE_UE8M0>
++__global__ __launch_bounds__(128)
++void rocm_fp8_gu_swiglu_kernel
++(
++    const half* __restrict__ X,         // [ROWS, K]
++    const uint8_t* __restrict__ W,      // [2 * I, K]
++    const void* __restrict__ S,         // [ceil(2*I/bn), ceil(K/bk)]
++    half* __restrict__ act,             // [ROWS, I]
++    int I,
++    int K,
++    int scale_stride,
++    int shift_n,
++    int shift_k,
++    float act_limit
++)
++{
++    static_assert(T_PER_ROW == 8 || T_PER_ROW == 32, "T_PER_ROW must be 8 or 32");
++    constexpr int SUB_ROWS = 32 / T_PER_ROW;
++    constexpr int WARPS = 4;
++    constexpr int ROWS_PER_BLOCK = WARPS * SUB_ROWS;
++    constexpr int STEP = T_PER_ROW * 16;
++    constexpr int U4_PER_STEP = STEP / 8;
++
++    __shared__ uint4 sx[(ROWS > 1) ? ROWS : 1][U4_PER_STEP];
++
++    const int tid = threadIdx.x;
++    const int warp_id = tid >> 5;
++    const int lane = tid & 31;
++    const int sub_row = (T_PER_ROW == 32) ? 0 : (lane >> 3);
++    const int sub_lane = (T_PER_ROW == 32) ? lane : (lane & 7);
++
++    const int row = blockIdx.x * ROWS_PER_BLOCK + warp_id * SUB_ROWS + sub_row;
++    const bool valid_row = (row < I);
++
++    float acc_g[ROWS], acc_u[ROWS];
++    #pragma unroll
++    for (int r = 0; r < ROWS; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
++
++    const int n_steps = (K + STEP - 1) / STEP;
++    const int start_step = (n_steps > 1) ? (int)((blockIdx.x * 3u) % (unsigned)n_steps) : 0;
++
++    const uint8_t* wg_row = valid_row ? (W + (size_t)row * K) : nullptr;
++    const uint8_t* wu_row = valid_row ? (W + (size_t)(I + row) * K) : nullptr;
++    const int sg_off = valid_row ? ((row >> shift_n) * scale_stride) : 0;
++    const int su_off = valid_row ? (((I + row) >> shift_n) * scale_stride) : 0;
++    const bool x_aligned16 = ((((uintptr_t)X) & 15u) == 0u);
++
++    for (int it = 0; it < n_steps; ++it)
++    {
++        int step = start_step + it;
++        if (step >= n_steps) step -= n_steps;
++        const int k0 = step * STEP;
++        const int k = k0 + sub_lane * 16;
++
++        if constexpr (ROWS > 1)
++        {
++            if (it > 0) __syncthreads();
++            for (int idx = tid; idx < ROWS * U4_PER_STEP; idx += 128)
++            {
++                const int r = idx / U4_PER_STEP;
++                const int c = idx % U4_PER_STEP;
++                const int ke = k0 + c * 8;
++                sx[r][c] = (ke < K) ? load_half8_u4(X + (size_t)r * K + ke) : make_uint4(0u, 0u, 0u, 0u);
++            }
++            __syncthreads();
++        }
++
++        if (valid_row && k < K)
++        {
++            const float sg = load_fp8_scale<SCALE_UE8M0>(S, sg_off + (k >> shift_k));
++            const float su = load_fp8_scale<SCALE_UE8M0>(S, su_off + (k >> shift_k));
++            const uint4 wgv = *reinterpret_cast<const uint4*>(wg_row + k);
++            const uint4 wuv = *reinterpret_cast<const uint4*>(wu_row + k);
++
++            uint32_t g0, g1, g2, g3, g4, g5, g6, g7;
++            fp8_unpack4_to_h2x2(wgv.x, g0, g1);
++            fp8_unpack4_to_h2x2(wgv.y, g2, g3);
++            fp8_unpack4_to_h2x2(wgv.z, g4, g5);
++            fp8_unpack4_to_h2x2(wgv.w, g6, g7);
++
++            uint32_t u0, u1, u2, u3, u4, u5, u6, u7;
++            fp8_unpack4_to_h2x2(wuv.x, u0, u1);
++            fp8_unpack4_to_h2x2(wuv.y, u2, u3);
++            fp8_unpack4_to_h2x2(wuv.z, u4, u5);
++            fp8_unpack4_to_h2x2(wuv.w, u6, u7);
++
++            #pragma unroll
++            for (int r = 0; r < ROWS; ++r)
++            {
++                uint4 xv0, xv1;
++                if constexpr (ROWS == 1)
++                {
++                    if (x_aligned16)
++                    {
++                        xv0 = *reinterpret_cast<const uint4*>(X + k);
++                        xv1 = *reinterpret_cast<const uint4*>(X + k + 8);
++                    }
++                    else
++                    {
++                        xv0 = load_half8_u4(X + k);
++                        xv1 = load_half8_u4(X + k + 8);
++                    }
++                }
++                else
++                {
++                    xv0 = sx[r][sub_lane * 2 + 0];
++                    xv1 = sx[r][sub_lane * 2 + 1];
++                }
++
++                float dg = 0.0f;
++                dg = fp8_dot2_u32(g0, xv0.x, dg); dg = fp8_dot2_u32(g1, xv0.y, dg);
++                dg = fp8_dot2_u32(g2, xv0.z, dg); dg = fp8_dot2_u32(g3, xv0.w, dg);
++                dg = fp8_dot2_u32(g4, xv1.x, dg); dg = fp8_dot2_u32(g5, xv1.y, dg);
++                dg = fp8_dot2_u32(g6, xv1.z, dg); dg = fp8_dot2_u32(g7, xv1.w, dg);
++                acc_g[r] = fmaf(dg, sg, acc_g[r]);
++
++                float du = 0.0f;
++                du = fp8_dot2_u32(u0, xv0.x, du); du = fp8_dot2_u32(u1, xv0.y, du);
++                du = fp8_dot2_u32(u2, xv0.z, du); du = fp8_dot2_u32(u3, xv0.w, du);
++                du = fp8_dot2_u32(u4, xv1.x, du); du = fp8_dot2_u32(u5, xv1.y, du);
++                du = fp8_dot2_u32(u6, xv1.z, du); du = fp8_dot2_u32(u7, xv1.w, du);
++                acc_u[r] = fmaf(du, su, acc_u[r]);
++            }
++        }
++    }
++
++    #pragma unroll
++    for (int r = 0; r < ROWS; ++r)
++    {
++        if constexpr (T_PER_ROW == 32)
++        {
++            acc_g[r] += __shfl_xor(acc_g[r], 16); acc_g[r] += __shfl_xor(acc_g[r], 8);
++            acc_u[r] += __shfl_xor(acc_u[r], 16); acc_u[r] += __shfl_xor(acc_u[r], 8);
++        }
++        acc_g[r] += __shfl_xor(acc_g[r], 4); acc_g[r] += __shfl_xor(acc_g[r], 2); acc_g[r] += __shfl_xor(acc_g[r], 1);
++        acc_u[r] += __shfl_xor(acc_u[r], 4); acc_u[r] += __shfl_xor(acc_u[r], 2); acc_u[r] += __shfl_xor(acc_u[r], 1);
++    }
++
++    if (valid_row && sub_lane == 0)
++    {
++        #pragma unroll
++        for (int r = 0; r < ROWS; ++r)
++        {
++            float g = acc_g[r], u = acc_u[r];
++            if (act_limit > 0.0f)
++            {
++                g = fminf(g, act_limit);
++                u = fminf(fmaxf(u, -act_limit), act_limit);
++            }
++            act[(size_t)r * I + row] = __float2half_rn((g / (1.0f + __expf(-g))) * u);
++        }
++    }
++}
++
++template <int T_PER_ROW, bool SCALE_UE8M0>
++static void dispatch_fp8_gu_swiglu_rows
++(
++    const half* X, const uint8_t* W, const void* S, half* act,
++    int M, int I, int K, int scale_stride, int shift_n, int shift_k,
++    float act_limit, cudaStream_t stream
++)
++{
++    constexpr int ROWS_PER_BLOCK = 4 * (32 / T_PER_ROW);
++    dim3 grid((I + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK);
++    dim3 block(128);
++    int m0 = 0;
++    while (m0 < M)
++    {
++        int rem = M - m0;
++        const half* xs = X + (size_t)m0 * K;
++        half* as = act + (size_t)m0 * I;
++        if (rem >= 8)      { rocm_fp8_gu_swiglu_kernel<T_PER_ROW, 8, SCALE_UE8M0><<<grid, block, 0, stream>>>(xs, W, S, as, I, K, scale_stride, shift_n, shift_k, act_limit); m0 += 8; }
++        else if (rem == 7) { rocm_fp8_gu_swiglu_kernel<T_PER_ROW, 4, SCALE_UE8M0><<<grid, block, 0, stream>>>(xs, W, S, as, I, K, scale_stride, shift_n, shift_k, act_limit); m0 += 4; }
++        else if (rem == 6) { rocm_fp8_gu_swiglu_kernel<T_PER_ROW, 6, SCALE_UE8M0><<<grid, block, 0, stream>>>(xs, W, S, as, I, K, scale_stride, shift_n, shift_k, act_limit); m0 += 6; }
++        else if (rem == 5) { rocm_fp8_gu_swiglu_kernel<T_PER_ROW, 5, SCALE_UE8M0><<<grid, block, 0, stream>>>(xs, W, S, as, I, K, scale_stride, shift_n, shift_k, act_limit); m0 += 5; }
++        else if (rem == 4) { rocm_fp8_gu_swiglu_kernel<T_PER_ROW, 4, SCALE_UE8M0><<<grid, block, 0, stream>>>(xs, W, S, as, I, K, scale_stride, shift_n, shift_k, act_limit); m0 += 4; }
++        else if (rem == 3) { rocm_fp8_gu_swiglu_kernel<T_PER_ROW, 3, SCALE_UE8M0><<<grid, block, 0, stream>>>(xs, W, S, as, I, K, scale_stride, shift_n, shift_k, act_limit); m0 += 3; }
++        else if (rem == 2) { rocm_fp8_gu_swiglu_kernel<T_PER_ROW, 2, SCALE_UE8M0><<<grid, block, 0, stream>>>(xs, W, S, as, I, K, scale_stride, shift_n, shift_k, act_limit); m0 += 2; }
++        else               { rocm_fp8_gu_swiglu_kernel<T_PER_ROW, 1, SCALE_UE8M0><<<grid, block, 0, stream>>>(xs, W, S, as, I, K, scale_stride, shift_n, shift_k, act_limit); m0 += 1; }
++    }
++}
++
+ } // namespace
+ 
+ void rocm_fp8_gemv
+@@ -973,8 +1155,28 @@ void rocm_fp8_gated_mlp
+     }();
+     if (M <= fp8_gemv_max_m && (H % 16 == 0) && (I % 16 == 0) && block_k >= 16)
+     {
+-        rocm_fp8_gemv(x2, gu_w, gu_scale, gu_v, no_bias, block_n, block_k, false);
+-        rocm_mxfp4_swiglu_fp16(gu_v, act_v, act_limit);
++        const at::cuda::OptionalCUDAGuard device_guard(x.device());
++        cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++        const int shift_n = ilog2_exact_pow2((int)block_n);
++        const int shift_k = ilog2_exact_pow2((int)block_k);
++        const int scale_stride = (int)gu_scale.size(1);
++        const bool ue8m0 = (gu_scale.scalar_type() == at::kByte);
++        const bool use_t32 = (H >= 512);
++        const half* xp = reinterpret_cast<const half*>(x2.data_ptr());
++        const uint8_t* wp = reinterpret_cast<const uint8_t*>(gu_w.data_ptr());
++        const void* sp = gu_scale.data_ptr();
++        half* ap = reinterpret_cast<half*>(act_v.data_ptr());
++        if (ue8m0)
++        {
++            if (use_t32) dispatch_fp8_gu_swiglu_rows<32, true>(xp, wp, sp, ap, M, I, H, scale_stride, shift_n, shift_k, (float)act_limit, stream);
++            else         dispatch_fp8_gu_swiglu_rows<8,  true>(xp, wp, sp, ap, M, I, H, scale_stride, shift_n, shift_k, (float)act_limit, stream);
++        }
++        else
++        {
++            if (use_t32) dispatch_fp8_gu_swiglu_rows<32, false>(xp, wp, sp, ap, M, I, H, scale_stride, shift_n, shift_k, (float)act_limit, stream);
++            else         dispatch_fp8_gu_swiglu_rows<8,  false>(xp, wp, sp, ap, M, I, H, scale_stride, shift_n, shift_k, (float)act_limit, stream);
++        }
++        cuda_check(cudaPeekAtLastError());
+         rocm_fp8_gemv(act_v, down_w, down_scale, out_v, no_bias, block_n, block_k, accumulate);
+         return;
+     }
+diff --git a/exllamav3/exllamav3_ext/rocm/mxfp4_rdna.cu b/exllamav3/exllamav3_ext/rocm/mxfp4_rdna.cu
+index 592d9e4c..924f133c 100644
+--- a/exllamav3/exllamav3_ext/rocm/mxfp4_rdna.cu
++++ b/exllamav3/exllamav3_ext/rocm/mxfp4_rdna.cu
+@@ -28,6 +28,47 @@ __device__ __forceinline__ float mx_ue8m0_to_f32(uint8_t sb)
+     return __uint_as_float(sb ? ((uint32_t)sb << 23) : 0x00400000u);
+ }
+ 
++// Fast RDNA v_perm_b32 bit-exact OCP float8_e4m3fn -> IEEE float16x2 (matches fp8_rdna.cu)
++__device__ __forceinline__ uint32_t mx_fp8x2_to_fp16x2(uint32_t b01)
++{
++    uint32_t p    = __builtin_amdgcn_perm(0u, b01, 0x0C010C00u);
++    uint32_t sign = (p & 0x00800080u) << 8;
++    uint32_t em   = p & 0x007F007Fu;
++    uint32_t norm = (em << 7) + 0x20002000u;
++    uint32_t sub  = __builtin_amdgcn_perm(0x23222120u, 0x1E1C1800u, ((em & 0x00070007u) << 8) | 0x000C000Cu);
++    uint32_t lo   = ((em & 0x00000078u) ? norm : sub) & 0x0000FFFFu;
++    uint32_t hi   = ((em & 0x00780000u) ? norm : sub) & 0xFFFF0000u;
++    if (__builtin_expect(((em & 0xFFu) == 0x7Fu) || ((em >> 16) == 0x7Fu), 0))
++    {
++        if ((em & 0xFFu) == 0x7Fu) lo = 0x7E00u;
++        if ((em >> 16) == 0x7Fu)   hi = 0x7E000000u;
++    }
++    return sign | lo | hi;
++}
++
++__device__ __forceinline__ void mx_fp8_unpack4_to_h2x2(uint32_t w4, uint32_t& pk01, uint32_t& pk23)
++{
++    pk01 = mx_fp8x2_to_fp16x2(w4);
++    pk23 = mx_fp8x2_to_fp16x2(w4 >> 16);
++}
++
++__device__ __forceinline__ half mx_clamped_swiglu_h(float g, float u, float limit)
++{
++    if (limit > 0.0f)
++    {
++        g = fminf(g, limit);
++        u = fminf(fmaxf(u, -limit), limit);
++    }
++    return __float2half_rn((g / (1.0f + __expf(-g))) * u);
++}
++
++__host__ static inline int mx_ilog2_pow2(int v)
++{
++    int s = 0;
++    while ((1 << s) < v) ++s;
++    return s;
++}
++
+ // Fast RDNA v_perm_b32 e2m1 -> fp16x2 decoder:
+ // Every e2m1 magnitude {0, 0.5, 1, 1.5, 2, 3, 4, 6} has fp16 low byte 0x00 and high byte
+ // {0x00, 0x38, 0x3C, 0x3E, 0x40, 0x42, 0x44, 0x46}. Selector 0x0C emits constant 0x00.
+@@ -650,6 +691,760 @@ void rocm_mxfp4_reduce_topk_vec4_kernel
+     out[idx] = sum;
+ }
+ 
++// ============================================================================
++// 3b. Fused 2-Launch Decode MoE + Optional FP8 Shared Expert (M = 1..8, P <= 64):
++//     Launch 1: rocm_mxfp4_fp8_gu_swiglu_kernel<MT, HAS_SHARED>
++//       - blockIdx.y == 0 (when HAS_SHARED): FP8 shared gate+up+SwiGLU -> sh_act[M, I_sh]
++//       - blockIdx.y == (HAS_SHARED ? 1..P : 0..P-1): MXFP4 routed gate+up+SwiGLU -> act[P, I]
++//       - Eliminates c1_scratch, gu_scratch, and both SwiGLU kernel launches!
++//     Launch 2: rocm_mxfp4_fp8_down_reduce_kernel<MT_OUT, HAS_SHARED>
++//       - Single grid (ceil(H/16), 1) = 320 blocks: deduplicates unique routed experts in canonical
++//         first-appearance order, accumulates weighted MXFP4 down + optional FP8 shared down in
++//         pure VGPRs (zero spill!), writes out[M, H] ONCE. Eliminates c2_scratch, reduce_topk,
++//         and separate shared down_proj launch!
++// ============================================================================
++
++template <int MT, bool HAS_SHARED>
++__global__ __launch_bounds__(128)
++void rocm_mxfp4_fp8_gu_swiglu_kernel
++(
++    const half* __restrict__ A,                 // [M, H]
++    const uintptr_t* __restrict__ gw_ptrs,      // [E_loc] -> [I, H/2]
++    const uintptr_t* __restrict__ gs_ptrs,      // [E_loc] -> [I, H/32]
++    const uintptr_t* __restrict__ uw_ptrs,      // [E_loc] -> [I, H/2]
++    const uintptr_t* __restrict__ us_ptrs,      // [E_loc] -> [I, H/32]
++    half* __restrict__ act,                     // [P, I]
++    const void* __restrict__ sel_ptr,           // [P] int64 or int32
++    int M,
++    int P,
++    int I,
++    int H,
++    int top_k,
++    int E_local,
++    int min_expert,
++    int max_expert,
++    float act_limit,
++    bool sel_is_i64,
++    const uint8_t* __restrict__ sh_gu_w,        // [2 * I_sh, H]
++    const uint8_t* __restrict__ sh_gu_s,        // [ceil(2*I_sh/bn), ceil(H/bk)] UE8M0
++    half* __restrict__ sh_act,                  // [M, I_sh]
++    int sh_I,
++    int sh_scale_stride_h,
++    int sh_shift_n,
++    int sh_shift_k
++)
++{
++    constexpr int WAVES = 4;
++    constexpr int SUB_ROWS = 4;
++    constexpr int TILE = WAVES * SUB_ROWS;      // 16 output channels per block
++    constexpr int CV = 256;                     // MXFP4: 8 lanes * 32 values
++    constexpr int STEP_FP8 = 128;               // FP8:   8 lanes * 16 values
++
++    __shared__ uint4 xs[(MT > 1) ? MT : 1][CV / 8];
++    __shared__ int toks[MOE_MAX_P];
++    __shared__ int ntok, dup;
++
++    const int ty = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int wave = tid >> 5;
++    const int lane = tid & 31;
++    const int sub_row = lane >> 3;
++    const int sub_lane = lane & 7;
++    const int n0 = ty * TILE + wave * SUB_ROWS + sub_row;
++
++    // Shared FP8 expert runs on blockIdx.y == 0 so it launches first and hides behind routed waves
++    if constexpr (HAS_SHARED)
++    {
++        if (blockIdx.y == 0)
++        {
++            const bool valid_n = (n0 < sh_I);
++            const uint8_t* wg_row = valid_n ? (sh_gu_w + (size_t)n0 * H) : nullptr;
++            const uint8_t* wu_row = valid_n ? (sh_gu_w + (size_t)(sh_I + n0) * H) : nullptr;
++            const int sg_off = valid_n ? ((n0 >> sh_shift_n) * sh_scale_stride_h) : 0;
++            const int su_off = valid_n ? (((sh_I + n0) >> sh_shift_n) * sh_scale_stride_h) : 0;
++            const int n_steps = (H + STEP_FP8 - 1) / STEP_FP8;
++            const int start_step = (n_steps > 1) ? (int)((ty * 3u) % (unsigned)n_steps) : 0;
++
++            if constexpr (MT == 1)
++            {
++                if (!valid_n) return;
++                float acc_g = 0.0f, acc_u = 0.0f;
++                for (int it = 0; it < n_steps; ++it)
++                {
++                    int st = start_step + it;
++                    if (st >= n_steps) st -= n_steps;
++                    const int k = st * STEP_FP8 + sub_lane * 16;
++                    if (k < H)
++                    {
++                        const uint4 xv0 = mx_load_half8_u4(A + k);
++                        const uint4 xv1 = mx_load_half8_u4(A + k + 8);
++                        const uint4 wgv = *reinterpret_cast<const uint4*>(wg_row + k);
++                        const uint4 wuv = *reinterpret_cast<const uint4*>(wu_row + k);
++                        const float sg = mx_ue8m0_to_f32(sh_gu_s[sg_off + (k >> sh_shift_k)]);
++                        const float su = mx_ue8m0_to_f32(sh_gu_s[su_off + (k >> sh_shift_k)]);
++
++                        uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
++                        mx_fp8_unpack4_to_h2x2(wgv.x, p0, p1);
++                        mx_fp8_unpack4_to_h2x2(wgv.y, p2, p3);
++                        mx_fp8_unpack4_to_h2x2(wgv.z, p4, p5);
++                        mx_fp8_unpack4_to_h2x2(wgv.w, p6, p7);
++                        float dg = 0.0f;
++                        dg = mx_dot2_u32(p0, xv0.x, dg); dg = mx_dot2_u32(p1, xv0.y, dg);
++                        dg = mx_dot2_u32(p2, xv0.z, dg); dg = mx_dot2_u32(p3, xv0.w, dg);
++                        dg = mx_dot2_u32(p4, xv1.x, dg); dg = mx_dot2_u32(p5, xv1.y, dg);
++                        dg = mx_dot2_u32(p6, xv1.z, dg); dg = mx_dot2_u32(p7, xv1.w, dg);
++                        acc_g = fmaf(dg, sg, acc_g);
++
++                        mx_fp8_unpack4_to_h2x2(wuv.x, p0, p1);
++                        mx_fp8_unpack4_to_h2x2(wuv.y, p2, p3);
++                        mx_fp8_unpack4_to_h2x2(wuv.z, p4, p5);
++                        mx_fp8_unpack4_to_h2x2(wuv.w, p6, p7);
++                        float du = 0.0f;
++                        du = mx_dot2_u32(p0, xv0.x, du); du = mx_dot2_u32(p1, xv0.y, du);
++                        du = mx_dot2_u32(p2, xv0.z, du); du = mx_dot2_u32(p3, xv0.w, du);
++                        du = mx_dot2_u32(p4, xv1.x, du); du = mx_dot2_u32(p5, xv1.y, du);
++                        du = mx_dot2_u32(p6, xv1.z, du); du = mx_dot2_u32(p7, xv1.w, du);
++                        acc_u = fmaf(du, su, acc_u);
++                    }
++                }
++                acc_g += __shfl_xor(acc_g, 4); acc_g += __shfl_xor(acc_g, 2); acc_g += __shfl_xor(acc_g, 1);
++                acc_u += __shfl_xor(acc_u, 4); acc_u += __shfl_xor(acc_u, 2); acc_u += __shfl_xor(acc_u, 1);
++                if (sub_lane == 0)
++                    sh_act[n0] = mx_clamped_swiglu_h(acc_g, acc_u, act_limit);
++                return;
++            }
++            else
++            {
++                constexpr int U4_FP8 = STEP_FP8 / 8;    // 16 uint4s per row
++                for (int m0 = 0; m0 < M; m0 += MT)
++                {
++                    const int tn = (M - m0 < MT) ? (M - m0) : MT;
++                    float acc_g[MT], acc_u[MT];
++                    #pragma unroll
++                    for (int t = 0; t < MT; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
++
++                    for (int it = 0; it < n_steps; ++it)
++                    {
++                        int st = start_step + it;
++                        if (st >= n_steps) st -= n_steps;
++                        const int k0 = st * STEP_FP8;
++                        if (it > 0 || m0 > 0) __syncthreads();
++                        for (int idx = tid; idx < tn * U4_FP8; idx += 128)
++                        {
++                            const int t = idx / U4_FP8;
++                            const int q = idx % U4_FP8;
++                            const int ke = k0 + q * 8;
++                            xs[t][q] = (ke < H)
++                                ? mx_load_half8_u4(A + (size_t)(m0 + t) * H + ke)
++                                : make_uint4(0u, 0u, 0u, 0u);
++                        }
++                        __syncthreads();
++
++                        const int k = k0 + sub_lane * 16;
++                        if (valid_n && k < H)
++                        {
++                            const uint4 wgv = *reinterpret_cast<const uint4*>(wg_row + k);
++                            const uint4 wuv = *reinterpret_cast<const uint4*>(wu_row + k);
++                            const float sg = mx_ue8m0_to_f32(sh_gu_s[sg_off + (k >> sh_shift_k)]);
++                            const float su = mx_ue8m0_to_f32(sh_gu_s[su_off + (k >> sh_shift_k)]);
++
++                            uint32_t g0, g1, g2, g3, g4, g5, g6, g7;
++                            mx_fp8_unpack4_to_h2x2(wgv.x, g0, g1);
++                            mx_fp8_unpack4_to_h2x2(wgv.y, g2, g3);
++                            mx_fp8_unpack4_to_h2x2(wgv.z, g4, g5);
++                            mx_fp8_unpack4_to_h2x2(wgv.w, g6, g7);
++                            uint32_t u0, u1, u2, u3, u4, u5, u6, u7;
++                            mx_fp8_unpack4_to_h2x2(wuv.x, u0, u1);
++                            mx_fp8_unpack4_to_h2x2(wuv.y, u2, u3);
++                            mx_fp8_unpack4_to_h2x2(wuv.z, u4, u5);
++                            mx_fp8_unpack4_to_h2x2(wuv.w, u6, u7);
++
++                            #pragma unroll
++                            for (int t = 0; t < MT; ++t)
++                            {
++                                if (t < tn)
++                                {
++                                    const uint4 xv0 = xs[t][sub_lane * 2 + 0];
++                                    const uint4 xv1 = xs[t][sub_lane * 2 + 1];
++                                    float dg = 0.0f;
++                                    dg = mx_dot2_u32(g0, xv0.x, dg); dg = mx_dot2_u32(g1, xv0.y, dg);
++                                    dg = mx_dot2_u32(g2, xv0.z, dg); dg = mx_dot2_u32(g3, xv0.w, dg);
++                                    dg = mx_dot2_u32(g4, xv1.x, dg); dg = mx_dot2_u32(g5, xv1.y, dg);
++                                    dg = mx_dot2_u32(g6, xv1.z, dg); dg = mx_dot2_u32(g7, xv1.w, dg);
++                                    acc_g[t] = fmaf(dg, sg, acc_g[t]);
++
++                                    float du = 0.0f;
++                                    du = mx_dot2_u32(u0, xv0.x, du); du = mx_dot2_u32(u1, xv0.y, du);
++                                    du = mx_dot2_u32(u2, xv0.z, du); du = mx_dot2_u32(u3, xv0.w, du);
++                                    du = mx_dot2_u32(u4, xv1.x, du); du = mx_dot2_u32(u5, xv1.y, du);
++                                    du = mx_dot2_u32(u6, xv1.z, du); du = mx_dot2_u32(u7, xv1.w, du);
++                                    acc_u[t] = fmaf(du, su, acc_u[t]);
++                                }
++                            }
++                        }
++                    }
++
++                    #pragma unroll
++                    for (int t = 0; t < MT; ++t)
++                    {
++                        float vg = acc_g[t], vu = acc_u[t];
++                        vg += __shfl_xor(vg, 4); vg += __shfl_xor(vg, 2); vg += __shfl_xor(vg, 1);
++                        vu += __shfl_xor(vu, 4); vu += __shfl_xor(vu, 2); vu += __shfl_xor(vu, 1);
++                        if (t < tn && sub_lane == 0 && valid_n)
++                            sh_act[(size_t)(m0 + t) * sh_I + n0] = mx_clamped_swiglu_h(vg, vu, act_limit);
++                    }
++                }
++                return;
++            }
++        }
++    }
++
++    // Routed MXFP4 experts: gate + up + inline clamped SwiGLU
++    const int p = HAS_SHARED ? (blockIdx.y - 1) : blockIdx.y;
++    const int e_glob = read_expert_id(sel_ptr, sel_is_i64, p);
++    const bool valid_n = (n0 < I);
++    int nt = 1;
++
++    if constexpr (MT == 1)
++    {
++        const bool valid_expert = (min_expert >= 0)
++            ? (e_glob >= min_expert && e_glob < max_expert)
++            : (e_glob >= 0 && e_glob < E_local);
++        if (!valid_expert || !valid_n) return;
++
++        const int e_loc = (min_expert >= 0) ? (e_glob - min_expert) : e_glob;
++        const int stride_bn = H >> 1;
++        const int stride_sn = H >> 5;
++        const int n_chunks = (H + CV - 1) / CV;
++        const int start_c = (n_chunks > 1) ? (int)((ty * 3u + (unsigned)p * 7u) % (unsigned)n_chunks) : 0;
++
++        const uint8_t* Bg = reinterpret_cast<const uint8_t*>(gw_ptrs[e_loc]) + (size_t)n0 * stride_bn;
++        const uint8_t* Sg = reinterpret_cast<const uint8_t*>(gs_ptrs[e_loc]) + (size_t)n0 * stride_sn;
++        const uint8_t* Bu = reinterpret_cast<const uint8_t*>(uw_ptrs[e_loc]) + (size_t)n0 * stride_bn;
++        const uint8_t* Su = reinterpret_cast<const uint8_t*>(us_ptrs[e_loc]) + (size_t)n0 * stride_sn;
++
++        float acc_g = 0.0f, acc_u = 0.0f;
++        for (int cit = 0; cit < n_chunks; ++cit)
++        {
++            int c = start_c + cit;
++            if (c >= n_chunks) c -= n_chunks;
++            const int k = c * CV + sub_lane * 32;
++            if (k < H)
++            {
++                const uint4 wg = *reinterpret_cast<const uint4*>(Bg + (k >> 1));
++                const uint4 wu = *reinterpret_cast<const uint4*>(Bu + (k >> 1));
++                const float sc_g = mx_ue8m0_to_f32(Sg[k >> 5]);
++                const float sc_u = mx_ue8m0_to_f32(Su[k >> 5]);
++                float sg = 0.0f, su = 0.0f;
++                #pragma unroll
++                for (int q = 0; q < 4; ++q)
++                {
++                    const uint4 xa = mx5_stage8_fp16(mx_load_half8_u4(A + k + q * 8));
++                    uint32_t pw[4];
++                    mx5_decode8((q == 0) ? wg.x : (q == 1) ? wg.y : (q == 2) ? wg.z : wg.w, pw);
++                    sg = mx_dot2_u32(pw[0], xa.x, sg); sg = mx_dot2_u32(pw[1], xa.y, sg);
++                    sg = mx_dot2_u32(pw[2], xa.z, sg); sg = mx_dot2_u32(pw[3], xa.w, sg);
++                    mx5_decode8((q == 0) ? wu.x : (q == 1) ? wu.y : (q == 2) ? wu.z : wu.w, pw);
++                    su = mx_dot2_u32(pw[0], xa.x, su); su = mx_dot2_u32(pw[1], xa.y, su);
++                    su = mx_dot2_u32(pw[2], xa.z, su); su = mx_dot2_u32(pw[3], xa.w, su);
++                }
++                acc_g = fmaf(sg, sc_g, acc_g);
++                acc_u = fmaf(su, sc_u, acc_u);
++            }
++        }
++        acc_g += __shfl_xor(acc_g, 4); acc_g += __shfl_xor(acc_g, 2); acc_g += __shfl_xor(acc_g, 1);
++        acc_u += __shfl_xor(acc_u, 4); acc_u += __shfl_xor(acc_u, 2); acc_u += __shfl_xor(acc_u, 1);
++        if (sub_lane == 0)
++            act[(size_t)p * I + n0] = mx_clamped_swiglu_h(acc_g, acc_u, act_limit);
++        return;
++    }
++
++    // MT > 1: in-kernel duplicate expert coalescing across M tokens
++    if (tid == 0) { ntok = 0; dup = 0; }
++    __syncthreads();
++    for (int idx = tid; idx < P; idx += 128)
++    {
++        if (read_expert_id(sel_ptr, sel_is_i64, idx) == e_glob)
++        {
++            if (idx < p)
++                dup = 1;
++            else
++            {
++                int slot = atomicAdd(&ntok, 1);
++                toks[slot] = idx;
++            }
++        }
++    }
++    __syncthreads();
++    if (dup) return;
++
++    nt = ntok;
++    const bool valid_expert = (min_expert >= 0)
++        ? (e_glob >= min_expert && e_glob < max_expert)
++        : (e_glob >= 0 && e_glob < E_local);
++    if (!valid_expert) return;
++
++    const int e_loc = (min_expert >= 0) ? (e_glob - min_expert) : e_glob;
++    const int stride_bn = H >> 1;
++    const int stride_sn = H >> 5;
++    const int n_chunks = (H + CV - 1) / CV;
++    const int start_c = (n_chunks > 1) ? (int)((ty * 3u + (unsigned)p * 7u) % (unsigned)n_chunks) : 0;
++
++    const uint8_t* Bg = valid_n ? (reinterpret_cast<const uint8_t*>(gw_ptrs[e_loc]) + (size_t)n0 * stride_bn) : nullptr;
++    const uint8_t* Sg = valid_n ? (reinterpret_cast<const uint8_t*>(gs_ptrs[e_loc]) + (size_t)n0 * stride_sn) : nullptr;
++    const uint8_t* Bu = valid_n ? (reinterpret_cast<const uint8_t*>(uw_ptrs[e_loc]) + (size_t)n0 * stride_bn) : nullptr;
++    const uint8_t* Su = valid_n ? (reinterpret_cast<const uint8_t*>(us_ptrs[e_loc]) + (size_t)n0 * stride_sn) : nullptr;
++
++    // Fast zero-LDS/zero-barrier path for unique experts (the common case at M=2..8 with E=384)
++    if (nt == 1)
++    {
++        if (!valid_n) return;
++        const int tok0 = toks[0];
++        const half* A_row = A + (size_t)(tok0 / top_k) * H;
++        float acc_g = 0.0f, acc_u = 0.0f;
++        for (int cit = 0; cit < n_chunks; ++cit)
++        {
++            int c = start_c + cit;
++            if (c >= n_chunks) c -= n_chunks;
++            const int k = c * CV + sub_lane * 32;
++            if (k < H)
++            {
++                const uint4 wg = *reinterpret_cast<const uint4*>(Bg + (k >> 1));
++                const uint4 wu = *reinterpret_cast<const uint4*>(Bu + (k >> 1));
++                const float sc_g = mx_ue8m0_to_f32(Sg[k >> 5]);
++                const float sc_u = mx_ue8m0_to_f32(Su[k >> 5]);
++                float sg = 0.0f, su = 0.0f;
++                #pragma unroll
++                for (int q = 0; q < 4; ++q)
++                {
++                    const uint4 xa = mx5_stage8_fp16(mx_load_half8_u4(A_row + k + q * 8));
++                    uint32_t pw[4];
++                    mx5_decode8((q == 0) ? wg.x : (q == 1) ? wg.y : (q == 2) ? wg.z : wg.w, pw);
++                    sg = mx_dot2_u32(pw[0], xa.x, sg); sg = mx_dot2_u32(pw[1], xa.y, sg);
++                    sg = mx_dot2_u32(pw[2], xa.z, sg); sg = mx_dot2_u32(pw[3], xa.w, sg);
++                    mx5_decode8((q == 0) ? wu.x : (q == 1) ? wu.y : (q == 2) ? wu.z : wu.w, pw);
++                    su = mx_dot2_u32(pw[0], xa.x, su); su = mx_dot2_u32(pw[1], xa.y, su);
++                    su = mx_dot2_u32(pw[2], xa.z, su); su = mx_dot2_u32(pw[3], xa.w, su);
++                }
++                acc_g = fmaf(sg, sc_g, acc_g);
++                acc_u = fmaf(su, sc_u, acc_u);
++            }
++        }
++        acc_g += __shfl_xor(acc_g, 4); acc_g += __shfl_xor(acc_g, 2); acc_g += __shfl_xor(acc_g, 1);
++        acc_u += __shfl_xor(acc_u, 4); acc_u += __shfl_xor(acc_u, 2); acc_u += __shfl_xor(acc_u, 1);
++        if (sub_lane == 0)
++            act[(size_t)tok0 * I + n0] = mx_clamped_swiglu_h(acc_g, acc_u, act_limit);
++        return;
++    }
++
++    for (int t0 = 0; t0 < nt; t0 += MT)
++    {
++        const int tn = (nt - t0 < MT) ? (nt - t0) : MT;
++        float acc_g[MT], acc_u[MT];
++        #pragma unroll
++        for (int t = 0; t < MT; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
++
++        for (int cit = 0; cit < n_chunks; ++cit)
++        {
++            int c = start_c + cit;
++            if (c >= n_chunks) c -= n_chunks;
++            const int k_chunk = c * CV;
++            __syncthreads();
++            for (int i = tid; i < tn * (CV / 8); i += 128)
++            {
++                const int t = i / (CV / 8);
++                const int q = i % (CV / 8);
++                const int src_row = toks[t0 + t] / top_k;
++                const int k_elem = k_chunk + q * 8;
++                xs[t][q] = (k_elem < H)
++                    ? mx5_stage8_fp16(mx_load_half8_u4(A + (size_t)src_row * H + k_elem))
++                    : make_uint4(0u, 0u, 0u, 0u);
++            }
++            __syncthreads();
++
++            const int k = k_chunk + sub_lane * 32;
++            if (valid_n && k < H)
++            {
++                // Process gate then up sequentially to halve live VGPRs (1x s_tmp[MT] + 1x pw[4])
++                const uint4 wg = *reinterpret_cast<const uint4*>(Bg + (k >> 1));
++                const float sc_g = mx_ue8m0_to_f32(Sg[k >> 5]);
++                float s_tmp[MT];
++                #pragma unroll
++                for (int t = 0; t < MT; ++t) s_tmp[t] = 0.0f;
++                #pragma unroll
++                for (int q = 0; q < 4; ++q)
++                {
++                    uint32_t pw[4];
++                    mx5_decode8((q == 0) ? wg.x : (q == 1) ? wg.y : (q == 2) ? wg.z : wg.w, pw);
++                    #pragma unroll
++                    for (int t = 0; t < MT; ++t)
++                    {
++                        if (t < tn)
++                        {
++                            const uint4 xa = xs[t][sub_lane * 4 + q];
++                            float v = s_tmp[t];
++                            v = mx_dot2_u32(pw[0], xa.x, v); v = mx_dot2_u32(pw[1], xa.y, v);
++                            v = mx_dot2_u32(pw[2], xa.z, v); v = mx_dot2_u32(pw[3], xa.w, v);
++                            s_tmp[t] = v;
++                        }
++                    }
++                }
++                #pragma unroll
++                for (int t = 0; t < MT; ++t)
++                    acc_g[t] = fmaf(s_tmp[t], sc_g, acc_g[t]);
++
++                const uint4 wu = *reinterpret_cast<const uint4*>(Bu + (k >> 1));
++                const float sc_u = mx_ue8m0_to_f32(Su[k >> 5]);
++                #pragma unroll
++                for (int t = 0; t < MT; ++t) s_tmp[t] = 0.0f;
++                #pragma unroll
++                for (int q = 0; q < 4; ++q)
++                {
++                    uint32_t pw[4];
++                    mx5_decode8((q == 0) ? wu.x : (q == 1) ? wu.y : (q == 2) ? wu.z : wu.w, pw);
++                    #pragma unroll
++                    for (int t = 0; t < MT; ++t)
++                    {
++                        if (t < tn)
++                        {
++                            const uint4 xa = xs[t][sub_lane * 4 + q];
++                            float v = s_tmp[t];
++                            v = mx_dot2_u32(pw[0], xa.x, v); v = mx_dot2_u32(pw[1], xa.y, v);
++                            v = mx_dot2_u32(pw[2], xa.z, v); v = mx_dot2_u32(pw[3], xa.w, v);
++                            s_tmp[t] = v;
++                        }
++                    }
++                }
++                #pragma unroll
++                for (int t = 0; t < MT; ++t)
++                    acc_u[t] = fmaf(s_tmp[t], sc_u, acc_u[t]);
++            }
++        }
++
++        #pragma unroll
++        for (int t = 0; t < MT; ++t)
++        {
++            float vg = acc_g[t], vu = acc_u[t];
++            vg += __shfl_xor(vg, 4); vg += __shfl_xor(vg, 2); vg += __shfl_xor(vg, 1);
++            vu += __shfl_xor(vu, 4); vu += __shfl_xor(vu, 2); vu += __shfl_xor(vu, 1);
++            if (t < tn && sub_lane == 0 && valid_n)
++                act[(size_t)toks[t0 + t] * I + n0] = mx_clamped_swiglu_h(vg, vu, act_limit);
++        }
++    }
++}
++
++template <int MT_OUT, bool HAS_SHARED>
++__global__ __launch_bounds__(128)
++void rocm_mxfp4_fp8_down_reduce_kernel
++(
++    const half* __restrict__ act,               // [P, I]
++    const uintptr_t* __restrict__ dw_ptrs,      // [E_loc] -> [H, I/2]
++    const uintptr_t* __restrict__ ds_ptrs,      // [E_loc] -> [H, I/32]
++    const void* __restrict__ sel_ptr,           // [P]
++    const void* __restrict__ wgt_ptr,           // [P]
++    float* __restrict__ out,                    // [M, H]
++    int M,
++    int P,
++    int I,
++    int H,
++    int top_k,
++    int E_local,
++    int min_expert,
++    int max_expert,
++    bool sel_is_i64,
++    bool wgt_is_f32,
++    const half* __restrict__ sh_act,            // [M, I_sh]
++    const uint8_t* __restrict__ sh_d_w,         // [H, I_sh]
++    const uint8_t* __restrict__ sh_d_s,         // [ceil(H/bn), ceil(I_sh/bk)] UE8M0
++    int sh_I,
++    int sh_scale_stride_i,
++    int sh_shift_n,
++    int sh_shift_k
++)
++{
++    constexpr int WAVES = 4;
++    constexpr int SUB_ROWS = 4;
++    constexpr int TILE = WAVES * SUB_ROWS;      // 16 output rows per block -> 320 blocks for H=5120
++    constexpr int CV = 256;
++    constexpr int STEP_FP8 = 128;
++
++    const int ty = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int wave = tid >> 5;
++    const int lane = tid & 31;
++    const int sub_row = lane >> 3;
++    const int sub_lane = lane & 7;
++    const int n0 = ty * TILE + wave * SUB_ROWS + sub_row;
++    const bool valid_n = (n0 < H);
++
++    const int stride_bn = I >> 1;
++    const int stride_sn = I >> 5;
++    const int n_chunks = (I + CV - 1) / CV;
++
++    if constexpr (MT_OUT == 1)
++    {
++        // Zero-barrier, zero-LDS single-token fastpath
++        if (!valid_n) return;
++        float sum = 0.0f;
++
++        for (int p = 0; p < top_k; ++p)
++        {
++            const int e_glob = read_expert_id(sel_ptr, sel_is_i64, p);
++            const bool valid_e = (min_expert >= 0)
++                ? (e_glob >= min_expert && e_glob < max_expert)
++                : (e_glob >= 0 && e_glob < E_local);
++            if (!valid_e) continue;
++
++            const int e_loc = (min_expert >= 0) ? (e_glob - min_expert) : e_glob;
++            const uint8_t* Bd = reinterpret_cast<const uint8_t*>(dw_ptrs[e_loc]) + (size_t)n0 * stride_bn;
++            const uint8_t* Sd = reinterpret_cast<const uint8_t*>(ds_ptrs[e_loc]) + (size_t)n0 * stride_sn;
++            const half* A_row = act + (size_t)p * I;
++            const float w_scale = read_weight_f32(wgt_ptr, wgt_is_f32, p);
++            const int start_c = (n_chunks > 1) ? (int)((ty * 3u + (unsigned)p * 7u) % (unsigned)n_chunks) : 0;
++
++            float acc_e = 0.0f;
++            for (int cit = 0; cit < n_chunks; ++cit)
++            {
++                int c = start_c + cit;
++                if (c >= n_chunks) c -= n_chunks;
++                const int k = c * CV + sub_lane * 32;
++                if (k < I)
++                {
++                    const uint4 w = *reinterpret_cast<const uint4*>(Bd + (k >> 1));
++                    const float sc = mx_ue8m0_to_f32(Sd[k >> 5]);
++                    float s = 0.0f;
++                    #pragma unroll
++                    for (int q = 0; q < 4; ++q)
++                    {
++                        uint32_t pw[4];
++                        mx5_decode8((q == 0) ? w.x : (q == 1) ? w.y : (q == 2) ? w.z : w.w, pw);
++                        const uint4 xa = mx5_stage8_fp16(mx_load_half8_u4(A_row + k + q * 8));
++                        s = mx_dot2_u32(pw[0], xa.x, s); s = mx_dot2_u32(pw[1], xa.y, s);
++                        s = mx_dot2_u32(pw[2], xa.z, s); s = mx_dot2_u32(pw[3], xa.w, s);
++                    }
++                    acc_e = fmaf(s, sc, acc_e);
++                }
++            }
++            sum = fmaf(acc_e, w_scale, sum);
++        }
++
++        if constexpr (HAS_SHARED)
++        {
++            const uint8_t* wd_row = sh_d_w + (size_t)n0 * sh_I;
++            const int sd_off = (n0 >> sh_shift_n) * sh_scale_stride_i;
++            const int n_steps = (sh_I + STEP_FP8 - 1) / STEP_FP8;
++            const int start_step = (n_steps > 1) ? (int)((ty * 3u) % (unsigned)n_steps) : 0;
++            for (int it = 0; it < n_steps; ++it)
++            {
++                int st = start_step + it;
++                if (st >= n_steps) st -= n_steps;
++                const int k = st * STEP_FP8 + sub_lane * 16;
++                if (k < sh_I)
++                {
++                    const uint4 xv0 = mx_load_half8_u4(sh_act + k);
++                    const uint4 xv1 = mx_load_half8_u4(sh_act + k + 8);
++                    const uint4 wv = *reinterpret_cast<const uint4*>(wd_row + k);
++                    const float sc = mx_ue8m0_to_f32(sh_d_s[sd_off + (k >> sh_shift_k)]);
++                    uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
++                    mx_fp8_unpack4_to_h2x2(wv.x, p0, p1);
++                    mx_fp8_unpack4_to_h2x2(wv.y, p2, p3);
++                    mx_fp8_unpack4_to_h2x2(wv.z, p4, p5);
++                    mx_fp8_unpack4_to_h2x2(wv.w, p6, p7);
++                    float d = 0.0f;
++                    d = mx_dot2_u32(p0, xv0.x, d); d = mx_dot2_u32(p1, xv0.y, d);
++                    d = mx_dot2_u32(p2, xv0.z, d); d = mx_dot2_u32(p3, xv0.w, d);
++                    d = mx_dot2_u32(p4, xv1.x, d); d = mx_dot2_u32(p5, xv1.y, d);
++                    d = mx_dot2_u32(p6, xv1.z, d); d = mx_dot2_u32(p7, xv1.w, d);
++                    sum = fmaf(d, sc, sum);
++                }
++            }
++        }
++
++        sum += __shfl_xor(sum, 4);
++        sum += __shfl_xor(sum, 2);
++        sum += __shfl_xor(sum, 1);
++        if (sub_lane == 0)
++            out[n0] = sum;
++        return;
++    }
++
++    // MT_OUT > 1 (M = 2..8): canonical unique-expert deduplication in LDS, zero barriers in expert loop!
++    __shared__ int u_exp[64];
++    __shared__ int u_head[64];
++    __shared__ int u_next[64];
++    __shared__ int u_tok_m[64];
++    __shared__ float u_wgt[64];
++    __shared__ int u_num;
++
++    if (tid == 0)
++    {
++        int nu = 0;
++        for (int p = 0; p < P; ++p)
++        {
++            u_next[p] = -1;
++            u_tok_m[p] = p / top_k;
++            u_wgt[p] = read_weight_f32(wgt_ptr, wgt_is_f32, p);
++            const int e_glob = read_expert_id(sel_ptr, sel_is_i64, p);
++            const bool valid_e = (min_expert >= 0)
++                ? (e_glob >= min_expert && e_glob < max_expert)
++                : (e_glob >= 0 && e_glob < E_local);
++            if (!valid_e) continue;
++            const int e_loc = (min_expert >= 0) ? (e_glob - min_expert) : e_glob;
++            int found = -1;
++            for (int u = 0; u < nu; ++u)
++            {
++                if (u_exp[u] == e_loc) { found = u; break; }
++            }
++            if (found < 0)
++            {
++                u_exp[nu] = e_loc;
++                u_head[nu] = p;
++                ++nu;
++            }
++            else
++            {
++                // Append to end of chain to keep strictly increasing slot order (100% canonical)
++                int tail = u_head[found];
++                while (u_next[tail] >= 0) tail = u_next[tail];
++                u_next[tail] = p;
++            }
++        }
++        u_num = nu;
++    }
++    __syncthreads();
++
++    if (!valid_n) return;
++
++    float sum[MT_OUT];
++    #pragma unroll
++    for (int m = 0; m < MT_OUT; ++m) sum[m] = 0.0f;
++
++    const int nu = u_num;
++    for (int u = 0; u < nu; ++u)
++    {
++        const int e_loc = u_exp[u];
++        const int p0 = u_head[u];
++        const uint8_t* Bd = reinterpret_cast<const uint8_t*>(dw_ptrs[e_loc]) + (size_t)n0 * stride_bn;
++        const uint8_t* Sd = reinterpret_cast<const uint8_t*>(ds_ptrs[e_loc]) + (size_t)n0 * stride_sn;
++        const int start_c = (n_chunks > 1) ? (int)((ty * 3u + (unsigned)u * 7u) % (unsigned)n_chunks) : 0;
++
++        if (u_next[p0] < 0)
++        {
++            const half* A_row = act + (size_t)p0 * I;
++            float acc_e = 0.0f;
++            for (int cit = 0; cit < n_chunks; ++cit)
++            {
++                int c = start_c + cit;
++                if (c >= n_chunks) c -= n_chunks;
++                const int k = c * CV + sub_lane * 32;
++                if (k < I)
++                {
++                    const uint4 w = *reinterpret_cast<const uint4*>(Bd + (k >> 1));
++                    const float sc = mx_ue8m0_to_f32(Sd[k >> 5]);
++                    float s = 0.0f;
++                    #pragma unroll
++                    for (int q = 0; q < 4; ++q)
++                    {
++                        uint32_t pw[4];
++                        mx5_decode8((q == 0) ? w.x : (q == 1) ? w.y : (q == 2) ? w.z : w.w, pw);
++                        const uint4 xa = mx5_stage8_fp16(mx_load_half8_u4(A_row + k + q * 8));
++                        s = mx_dot2_u32(pw[0], xa.x, s); s = mx_dot2_u32(pw[1], xa.y, s);
++                        s = mx_dot2_u32(pw[2], xa.z, s); s = mx_dot2_u32(pw[3], xa.w, s);
++                    }
++                    acc_e = fmaf(s, sc, acc_e);
++                }
++            }
++            const int pm = u_tok_m[p0];
++            const float delta = acc_e * u_wgt[p0];
++            #pragma unroll
++            for (int m = 0; m < MT_OUT; ++m)
++                if (pm == m) sum[m] += delta;
++        }
++        else
++        {
++            for (int cit = 0; cit < n_chunks; ++cit)
++            {
++                int c = start_c + cit;
++                if (c >= n_chunks) c -= n_chunks;
++                const int k = c * CV + sub_lane * 32;
++                if (k < I)
++                {
++                    const uint4 w = *reinterpret_cast<const uint4*>(Bd + (k >> 1));
++                    const float sc = mx_ue8m0_to_f32(Sd[k >> 5]);
++                    #pragma unroll
++                    for (int q = 0; q < 4; ++q)
++                    {
++                        uint32_t pw[4];
++                        mx5_decode8((q == 0) ? w.x : (q == 1) ? w.y : (q == 2) ? w.z : w.w, pw);
++                        for (int p = p0; p >= 0; p = u_next[p])
++                        {
++                            const uint4 xa = mx5_stage8_fp16(mx_load_half8_u4(act + (size_t)p * I + k + q * 8));
++                            float s = 0.0f;
++                            s = mx_dot2_u32(pw[0], xa.x, s); s = mx_dot2_u32(pw[1], xa.y, s);
++                            s = mx_dot2_u32(pw[2], xa.z, s); s = mx_dot2_u32(pw[3], xa.w, s);
++                            const int pm = u_tok_m[p];
++                            const float delta = (s * sc) * u_wgt[p];
++                            #pragma unroll
++                            for (int m = 0; m < MT_OUT; ++m)
++                                if (pm == m) sum[m] += delta;
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    if constexpr (HAS_SHARED)
++    {
++        const uint8_t* wd_row = sh_d_w + (size_t)n0 * sh_I;
++        const int sd_off = (n0 >> sh_shift_n) * sh_scale_stride_i;
++        const int n_steps = (sh_I + STEP_FP8 - 1) / STEP_FP8;
++        const int start_step = (n_steps > 1) ? (int)((ty * 3u) % (unsigned)n_steps) : 0;
++        for (int it = 0; it < n_steps; ++it)
++        {
++            int st = start_step + it;
++            if (st >= n_steps) st -= n_steps;
++            const int k = st * STEP_FP8 + sub_lane * 16;
++            if (k < sh_I)
++            {
++                const uint4 wv = *reinterpret_cast<const uint4*>(wd_row + k);
++                const float sc = mx_ue8m0_to_f32(sh_d_s[sd_off + (k >> sh_shift_k)]);
++                uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
++                mx_fp8_unpack4_to_h2x2(wv.x, p0, p1);
++                mx_fp8_unpack4_to_h2x2(wv.y, p2, p3);
++                mx_fp8_unpack4_to_h2x2(wv.z, p4, p5);
++                mx_fp8_unpack4_to_h2x2(wv.w, p6, p7);
++                #pragma unroll
++                for (int m = 0; m < MT_OUT; ++m)
++                {
++                    if (m < M)
++                    {
++                        const uint4 xv0 = mx_load_half8_u4(sh_act + (size_t)m * sh_I + k);
++                        const uint4 xv1 = mx_load_half8_u4(sh_act + (size_t)m * sh_I + k + 8);
++                        float d = 0.0f;
++                        d = mx_dot2_u32(p0, xv0.x, d); d = mx_dot2_u32(p1, xv0.y, d);
++                        d = mx_dot2_u32(p2, xv0.z, d); d = mx_dot2_u32(p3, xv0.w, d);
++                        d = mx_dot2_u32(p4, xv1.x, d); d = mx_dot2_u32(p5, xv1.y, d);
++                        d = mx_dot2_u32(p6, xv1.z, d); d = mx_dot2_u32(p7, xv1.w, d);
++                        sum[m] = fmaf(d, sc, sum[m]);
++                    }
++                }
++            }
++        }
++    }
++
++    #pragma unroll
++    for (int m = 0; m < MT_OUT; ++m)
++    {
++        float v = sum[m];
++        v += __shfl_xor(v, 4);
++        v += __shfl_xor(v, 2);
++        v += __shfl_xor(v, 1);
++        if (m < M && sub_lane == 0)
++            out[(size_t)m * H + n0] = v;
++    }
++}
++
+ // ============================================================================
+ // 4. Coalesced 32x32 LDS-transposing MXFP4 -> FP16 [K, N] / [K, 2*I] dequantizers
+ // ============================================================================
+@@ -1828,6 +2623,59 @@ void rocm_mxfp4_moe_decode
+     float* c2_ptr = reinterpret_cast<float*>(c2_scratch.data_ptr());
+     float* out_ptr = reinterpret_cast<float*>(out.data_ptr());
+ 
++    // Fast 2-launch fused decode path (eliminates c1, c2, swiglu, and reduce_topk launches)
++    if (M <= 8 && P <= 64)
++    {
++        dim3 grid1((I + 15) / 16, P);
++        dim3 block_moe(128);
++        if (M <= 1)
++        {
++            rocm_mxfp4_fp8_gu_swiglu_kernel<1, false><<<grid1, block_moe, 0, stream>>>(
++                reinterpret_cast<const half*>(y.data_ptr()), gw, gs, uw, us, act_ptr,
++                selected.data_ptr(), M, P, I, H, top_k, E_local, min_e, max_e, (float)act_limit, sel_i64,
++                nullptr, nullptr, nullptr, 0, 0, 0, 0);
++            dim3 grid2((H + 15) / 16, 1);
++            rocm_mxfp4_fp8_down_reduce_kernel<1, false><<<grid2, block_moe, 0, stream>>>(
++                act_ptr, dw, ds, selected.data_ptr(), weights.data_ptr(), out_ptr,
++                M, P, I, H, top_k, E_local, min_e, max_e, sel_i64, wgt_f32,
++                nullptr, nullptr, nullptr, 0, 0, 0, 0);
++        }
++        else
++        {
++            if (M <= 4)
++            {
++                rocm_mxfp4_fp8_gu_swiglu_kernel<4, false><<<grid1, block_moe, 0, stream>>>(
++                    reinterpret_cast<const half*>(y.data_ptr()), gw, gs, uw, us, act_ptr,
++                    selected.data_ptr(), M, P, I, H, top_k, E_local, min_e, max_e, (float)act_limit, sel_i64,
++                    nullptr, nullptr, nullptr, 0, 0, 0, 0);
++            }
++            else
++            {
++                rocm_mxfp4_fp8_gu_swiglu_kernel<8, false><<<grid1, block_moe, 0, stream>>>(
++                    reinterpret_cast<const half*>(y.data_ptr()), gw, gs, uw, us, act_ptr,
++                    selected.data_ptr(), M, P, I, H, top_k, E_local, min_e, max_e, (float)act_limit, sel_i64,
++                    nullptr, nullptr, nullptr, 0, 0, 0, 0);
++            }
++            dim3 grid2((H + 15) / 16, 1);
++            if (M <= 4)
++            {
++                rocm_mxfp4_fp8_down_reduce_kernel<4, false><<<grid2, block_moe, 0, stream>>>(
++                    act_ptr, dw, ds, selected.data_ptr(), weights.data_ptr(), out_ptr,
++                    M, P, I, H, top_k, E_local, min_e, max_e, sel_i64, wgt_f32,
++                    nullptr, nullptr, nullptr, 0, 0, 0, 0);
++            }
++            else
++            {
++                rocm_mxfp4_fp8_down_reduce_kernel<8, false><<<grid2, block_moe, 0, stream>>>(
++                    act_ptr, dw, ds, selected.data_ptr(), weights.data_ptr(), out_ptr,
++                    M, P, I, H, top_k, E_local, min_e, max_e, sel_i64, wgt_f32,
++                    nullptr, nullptr, nullptr, 0, 0, 0, 0);
++            }
++        }
++        cuda_check(cudaPeekAtLastError());
++        return;
++    }
++
+     dim3 grid1((2 * I + 31) / 32, P);
+     dim3 block_moe(128);
+     if (M <= 1)
+@@ -1883,6 +2731,172 @@ void rocm_mxfp4_moe_decode
+     cuda_check(cudaPeekAtLastError());
+ }
+ 
++void rocm_mxfp4_fp8_moe_decode
++(
++    const at::Tensor& y,
++    const at::Tensor& selected,
++    const at::Tensor& weights,
++    const at::Tensor& g_w_ptrs,
++    const at::Tensor& g_s_ptrs,
++    const at::Tensor& u_w_ptrs,
++    const at::Tensor& u_s_ptrs,
++    const at::Tensor& d_w_ptrs,
++    const at::Tensor& d_s_ptrs,
++    at::Tensor& act_scratch,
++    at::Tensor& out,
++    int64_t I_in,
++    int64_t H_in,
++    double act_limit,
++    int64_t min_expert_in,
++    int64_t max_expert_in,
++    const c10::optional<at::Tensor>& sh_gu_w,
++    const c10::optional<at::Tensor>& sh_gu_s,
++    const c10::optional<at::Tensor>& sh_d_w,
++    const c10::optional<at::Tensor>& sh_d_s,
++    const c10::optional<at::Tensor>& sh_act_scratch,
++    int64_t sh_I_in,
++    int64_t sh_block_n,
++    int64_t sh_block_k
++)
++{
++    TORCH_CHECK(y.is_cuda() && selected.is_cuda() && weights.is_cuda() && out.is_cuda(),
++                "rocm_mxfp4_fp8_moe_decode: tensors must be CUDA");
++    TORCH_CHECK(y.is_contiguous() && selected.is_contiguous() && weights.is_contiguous() &&
++                act_scratch.is_contiguous() && out.is_contiguous(),
++                "rocm_mxfp4_fp8_moe_decode: tensors must be contiguous");
++    const int I = (int)I_in;
++    const int H = (int)H_in;
++    const int M = (int)y.size(0);
++    const int top_k = (int)selected.size(1);
++    const int P = M * top_k;
++    const int E_local = (int)u_w_ptrs.numel();
++    TORCH_CHECK(M >= 1 && M <= 8 && P > 0 && P <= 64,
++                "rocm_mxfp4_fp8_moe_decode: M must be 1..8 and P <= 64");
++    TORCH_CHECK(H % 32 == 0 && I % 32 == 0,
++                "rocm_mxfp4_fp8_moe_decode: H and I must be multiples of 32");
++
++    const bool has_shared = sh_gu_w.has_value() && sh_gu_w.value().defined() && sh_I_in > 0;
++    const uint8_t* sh_gu_w_p = nullptr;
++    const uint8_t* sh_gu_s_p = nullptr;
++    const uint8_t* sh_d_w_p  = nullptr;
++    const uint8_t* sh_d_s_p  = nullptr;
++    half* sh_act_p = nullptr;
++    int sh_I = 0, sh_ss_h = 0, sh_ss_i = 0, sh_sn = 5, sh_sk = 5;
++    if (has_shared)
++    {
++        sh_I = (int)sh_I_in;
++        TORCH_CHECK(sh_I % 16 == 0 && sh_block_k >= 16, "rocm_mxfp4_fp8_moe_decode: invalid shared dims");
++        TORCH_CHECK(sh_gu_s.value().scalar_type() == at::kByte && sh_d_s.value().scalar_type() == at::kByte,
++                    "rocm_mxfp4_fp8_moe_decode: shared scales must be uint8 UE8M0");
++        sh_gu_w_p = reinterpret_cast<const uint8_t*>(sh_gu_w.value().data_ptr());
++        sh_gu_s_p = reinterpret_cast<const uint8_t*>(sh_gu_s.value().data_ptr());
++        sh_d_w_p  = reinterpret_cast<const uint8_t*>(sh_d_w.value().data_ptr());
++        sh_d_s_p  = reinterpret_cast<const uint8_t*>(sh_d_s.value().data_ptr());
++        sh_act_p  = reinterpret_cast<half*>(sh_act_scratch.value().data_ptr());
++        sh_ss_h   = (int)sh_gu_s.value().size(1);
++        sh_ss_i   = (int)sh_d_s.value().size(1);
++        sh_sn     = mx_ilog2_pow2((int)sh_block_n);
++        sh_sk     = mx_ilog2_pow2((int)sh_block_k);
++    }
++
++    const at::cuda::OptionalCUDAGuard device_guard(y.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    const bool sel_i64 = (selected.scalar_type() == at::kLong);
++    const bool wgt_f32 = (weights.scalar_type() == at::kFloat);
++    const int min_e = (int)min_expert_in;
++    const int max_e = (int)max_expert_in;
++
++    const uintptr_t* gw = reinterpret_cast<const uintptr_t*>(g_w_ptrs.data_ptr());
++    const uintptr_t* gs = reinterpret_cast<const uintptr_t*>(g_s_ptrs.data_ptr());
++    const uintptr_t* uw = reinterpret_cast<const uintptr_t*>(u_w_ptrs.data_ptr());
++    const uintptr_t* us = reinterpret_cast<const uintptr_t*>(u_s_ptrs.data_ptr());
++    const uintptr_t* dw = reinterpret_cast<const uintptr_t*>(d_w_ptrs.data_ptr());
++    const uintptr_t* ds = reinterpret_cast<const uintptr_t*>(d_s_ptrs.data_ptr());
++    const half* y_ptr = reinterpret_cast<const half*>(y.data_ptr());
++    half* act_ptr = reinterpret_cast<half*>(act_scratch.data_ptr());
++    float* out_ptr = reinterpret_cast<float*>(out.data_ptr());
++
++    const int I_max = (has_shared && sh_I > I) ? sh_I : I;
++    dim3 grid1((I_max + 15) / 16, P + (has_shared ? 1 : 0));
++    dim3 grid2((H + 15) / 16, 1);
++    dim3 block_moe(128);
++
++    if (has_shared)
++    {
++        if (M <= 1)
++        {
++            rocm_mxfp4_fp8_gu_swiglu_kernel<1, true><<<grid1, block_moe, 0, stream>>>(
++                y_ptr, gw, gs, uw, us, act_ptr, selected.data_ptr(),
++                M, P, I, H, top_k, E_local, min_e, max_e, (float)act_limit, sel_i64,
++                sh_gu_w_p, sh_gu_s_p, sh_act_p, sh_I, sh_ss_h, sh_sn, sh_sk);
++            rocm_mxfp4_fp8_down_reduce_kernel<1, true><<<grid2, block_moe, 0, stream>>>(
++                act_ptr, dw, ds, selected.data_ptr(), weights.data_ptr(), out_ptr,
++                M, P, I, H, top_k, E_local, min_e, max_e, sel_i64, wgt_f32,
++                sh_act_p, sh_d_w_p, sh_d_s_p, sh_I, sh_ss_i, sh_sn, sh_sk);
++        }
++        else if (M <= 4)
++        {
++            rocm_mxfp4_fp8_gu_swiglu_kernel<4, true><<<grid1, block_moe, 0, stream>>>(
++                y_ptr, gw, gs, uw, us, act_ptr, selected.data_ptr(),
++                M, P, I, H, top_k, E_local, min_e, max_e, (float)act_limit, sel_i64,
++                sh_gu_w_p, sh_gu_s_p, sh_act_p, sh_I, sh_ss_h, sh_sn, sh_sk);
++            rocm_mxfp4_fp8_down_reduce_kernel<4, true><<<grid2, block_moe, 0, stream>>>(
++                act_ptr, dw, ds, selected.data_ptr(), weights.data_ptr(), out_ptr,
++                M, P, I, H, top_k, E_local, min_e, max_e, sel_i64, wgt_f32,
++                sh_act_p, sh_d_w_p, sh_d_s_p, sh_I, sh_ss_i, sh_sn, sh_sk);
++        }
++        else
++        {
++            rocm_mxfp4_fp8_gu_swiglu_kernel<8, true><<<grid1, block_moe, 0, stream>>>(
++                y_ptr, gw, gs, uw, us, act_ptr, selected.data_ptr(),
++                M, P, I, H, top_k, E_local, min_e, max_e, (float)act_limit, sel_i64,
++                sh_gu_w_p, sh_gu_s_p, sh_act_p, sh_I, sh_ss_h, sh_sn, sh_sk);
++            rocm_mxfp4_fp8_down_reduce_kernel<8, true><<<grid2, block_moe, 0, stream>>>(
++                act_ptr, dw, ds, selected.data_ptr(), weights.data_ptr(), out_ptr,
++                M, P, I, H, top_k, E_local, min_e, max_e, sel_i64, wgt_f32,
++                sh_act_p, sh_d_w_p, sh_d_s_p, sh_I, sh_ss_i, sh_sn, sh_sk);
++        }
++    }
++    else
++    {
++        if (M <= 1)
++        {
++            rocm_mxfp4_fp8_gu_swiglu_kernel<1, false><<<grid1, block_moe, 0, stream>>>(
++                y_ptr, gw, gs, uw, us, act_ptr, selected.data_ptr(),
++                M, P, I, H, top_k, E_local, min_e, max_e, (float)act_limit, sel_i64,
++                nullptr, nullptr, nullptr, 0, 0, 0, 0);
++            rocm_mxfp4_fp8_down_reduce_kernel<1, false><<<grid2, block_moe, 0, stream>>>(
++                act_ptr, dw, ds, selected.data_ptr(), weights.data_ptr(), out_ptr,
++                M, P, I, H, top_k, E_local, min_e, max_e, sel_i64, wgt_f32,
++                nullptr, nullptr, nullptr, 0, 0, 0, 0);
++        }
++        else if (M <= 4)
++        {
++            rocm_mxfp4_fp8_gu_swiglu_kernel<4, false><<<grid1, block_moe, 0, stream>>>(
++                y_ptr, gw, gs, uw, us, act_ptr, selected.data_ptr(),
++                M, P, I, H, top_k, E_local, min_e, max_e, (float)act_limit, sel_i64,
++                nullptr, nullptr, nullptr, 0, 0, 0, 0);
++            rocm_mxfp4_fp8_down_reduce_kernel<4, false><<<grid2, block_moe, 0, stream>>>(
++                act_ptr, dw, ds, selected.data_ptr(), weights.data_ptr(), out_ptr,
++                M, P, I, H, top_k, E_local, min_e, max_e, sel_i64, wgt_f32,
++                nullptr, nullptr, nullptr, 0, 0, 0, 0);
++        }
++        else
++        {
++            rocm_mxfp4_fp8_gu_swiglu_kernel<8, false><<<grid1, block_moe, 0, stream>>>(
++                y_ptr, gw, gs, uw, us, act_ptr, selected.data_ptr(),
++                M, P, I, H, top_k, E_local, min_e, max_e, (float)act_limit, sel_i64,
++                nullptr, nullptr, nullptr, 0, 0, 0, 0);
++            rocm_mxfp4_fp8_down_reduce_kernel<8, false><<<grid2, block_moe, 0, stream>>>(
++                act_ptr, dw, ds, selected.data_ptr(), weights.data_ptr(), out_ptr,
++                M, P, I, H, top_k, E_local, min_e, max_e, sel_i64, wgt_f32,
++                nullptr, nullptr, nullptr, 0, 0, 0, 0);
++        }
++    }
++    cuda_check(cudaPeekAtLastError());
++}
++
+ void rocm_mxfp4_moe_prefill
+ (
+     const at::Tensor& y,
+diff --git a/exllamav3/exllamav3_ext/rocm/mxfp4_rdna.cuh b/exllamav3/exllamav3_ext/rocm/mxfp4_rdna.cuh
+index 6d62fe84..82c9c28c 100644
+--- a/exllamav3/exllamav3_ext/rocm/mxfp4_rdna.cuh
++++ b/exllamav3/exllamav3_ext/rocm/mxfp4_rdna.cuh
+@@ -48,6 +48,34 @@ void rocm_mxfp4_moe_decode
+     int64_t max_expert
+ );
+ 
++void rocm_mxfp4_fp8_moe_decode
++(
++    const at::Tensor& y,            // [M, H] float16 contiguous
++    const at::Tensor& selected,     // [M, top_k] int64 or int32 contiguous
++    const at::Tensor& weights,      // [M, top_k] float16 or float32 contiguous
++    const at::Tensor& g_w_ptrs,     // [E_local] int64 device ptrs -> [I, H / 2]
++    const at::Tensor& g_s_ptrs,     // [E_local] int64 device ptrs -> [I, H / 32]
++    const at::Tensor& u_w_ptrs,     // [E_local] int64 device ptrs -> [I, H / 2]
++    const at::Tensor& u_s_ptrs,     // [E_local] int64 device ptrs -> [I, H / 32]
++    const at::Tensor& d_w_ptrs,     // [E_local] int64 device ptrs -> [H, I / 2]
++    const at::Tensor& d_s_ptrs,     // [E_local] int64 device ptrs -> [H, I / 32]
++    at::Tensor& act_scratch,        // [ >= P, I ] float16 contiguous
++    at::Tensor& out,                // [ >= M, H ] float32 contiguous (first M rows written)
++    int64_t I,
++    int64_t H,
++    double act_limit,
++    int64_t min_expert,
++    int64_t max_expert,
++    const c10::optional<at::Tensor>& sh_gu_w,     // [2 * I_sh, H] uint8/e4m3fn
++    const c10::optional<at::Tensor>& sh_gu_s,     // [ceil(2*I_sh/bn), ceil(H/bk)] uint8 UE8M0
++    const c10::optional<at::Tensor>& sh_d_w,      // [H, I_sh] uint8/e4m3fn
++    const c10::optional<at::Tensor>& sh_d_s,      // [ceil(H/bn), ceil(I_sh/bk)] uint8 UE8M0
++    const c10::optional<at::Tensor>& sh_act_scratch, // [ >= M, I_sh ] float16 contiguous
++    int64_t sh_I,
++    int64_t sh_block_n,
++    int64_t sh_block_k
++);
++
+ void rocm_mxfp4_moe_prefill
+ (
+     const at::Tensor& y,            // [M, H] float16 contiguous
+diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
+index 4645345b..05ea0b03 100644
+--- a/exllamav3/modules/block_sparse_mlp.py
++++ b/exllamav3/modules/block_sparse_mlp.py
+@@ -22,8 +22,11 @@ from ..util.tensor import g_tensor_cache, buffered_interleaved_arange
+ from .block_sparse_mlp_routing import (
+     RoutingCFG, ROUTING_ACT_SIGMOID, ROUTING_ACT_SQRTSP,
+     routing_std, routing_std_bias, routing_ds3, routing_dots, routing_sqrtsp, routing_sqrtsp_hash,
++    _gate_t, _esb_h,
+ )
+ 
++_rocm_mxfp4_fused_bc = os.environ.get("EXL3_ROCM_MXFP4_FUSED_BC", "1") != "0" and getattr(torch.version, "hip", None) is not None
++
+ # Row capacity of the fused MoE kernel's per-group temp buffers (experts with more assigned
+ # rows take the reconstruct paths); EXL3_MOE_FUSED_ROWS overrides for tuning sweeps (per-backend
+ # defaults in util/backend.py)
+@@ -511,6 +514,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         self.batch_recon = None
+         self.is_mxfp4 = False
+         self.mxfp4_cfg = None
++        self.mxfp4_bc = None
++        self._mxfp4_bc_tried = False
+         self._cpu_init_state()
+ 
+     @override
+@@ -1100,6 +1105,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         self.batch_recon = None
+         self.is_mxfp4 = False
+         self.mxfp4_cfg = None
++        self.mxfp4_bc = None
++        self._mxfp4_bc_tried = False
+         if self.multi_gate is not None:
+             self.multi_gate.unload()
+             self.multi_gate = None
+@@ -1156,6 +1163,94 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         )
+         mxfp4_decode_eligible = mxfp4_rocm_ok and bsz <= self.mxfp4_cfg["max_bsz"]
+ 
++        # C++ AOT MXFP4+FP8 fused decode fastpath (bsz 1..8, sqrtsp router, no vision rows):
++        # runs routing_ds3_nogroup + 2-launch fused routed MXFP4 & shared FP8 MoE in one GIL-free C++ call
++        if (
++            _rocm_mxfp4_fused_bc and
++            mxfp4_decode_eligible and
++            bsz <= 8 and
++            bsz * self.num_experts_per_tok <= 64 and
++            y.dtype == torch.half and
++            self.routing_gate is not None and
++            self.router_type == "sqrtsp" and
++            self.router_pre_norm is None and
++            self.routed_pre_norm is None and
++            self.routed_post_norm is None and
++            self.latent_in is None and
++            self.latent_out is None and
++            self.shared_experts_post_norm is None and
++            self.shared_gate is None and
++            not self.cpu_offload and
++            self.cpu_split_first is None and
++            not params.get("activate_all_experts") and
++            (self.e_score_bias_vl is None or "indexed_embeddings" not in params) and
++            hasattr(ext, "BC_MXFP4MoE")
++        ):
++            if not self._mxfp4_bc_tried:
++                self._mxfp4_bc_tried = True
++                mc = self.mxfp4_cfg
++                rcfg = self.routing_cfg
++                sh_ok = False
++                sh_gu_w = sh_gu_s = sh_d_w = sh_d_s = sh_act = None
++                sh_I = sh_bn = sh_bk = 0
++                se = self.shared_experts
++                if se is not None:
++                    if (
++                        isinstance(se, GatedMLP) and se.num_slices == 1 and not se.tp_reduce and
++                        se.fp8_gu[0] is not None and se.interm_div == 1.0 and
++                        se.activation_fn == "silu" and
++                        se.downs[0].quant_type == "fp8" and se.downs[0].inner.bias is None and
++                        se.downs[0].inner.block_n == se.fp8_gu[0].block_n and
++                        se.downs[0].inner.block_k == se.fp8_gu[0].block_k and
++                        se.fp8_gu[0].scale.dtype == torch.uint8 and
++                        se.downs[0].inner.scale.dtype == torch.uint8 and
++                        se.fp8_gu[0].in_features == mc["H"] and
++                        se.downs[0].inner.out_features == mc["H"] and
++                        (se.fp8_gu[0].out_features // 2) % 16 == 0 and
++                        se.fp8_gu[0].block_k >= 16 and
++                        se.act_limit == self.act_limit
++                    ):
++                        sh_ok = True
++                        sh_gu_w = se.fp8_gu[0].weight
++                        sh_gu_s = se.fp8_gu[0].scale
++                        sh_d_w = se.downs[0].inner.weight
++                        sh_d_s = se.downs[0].inner.scale
++                        sh_I = se.fp8_gu[0].out_features // 2
++                        sh_bn = se.fp8_gu[0].block_n
++                        sh_bk = se.fp8_gu[0].block_k
++                        sh_act = g_tensor_cache.get(y.device, (8, sh_I), torch.half, "mxfp4_bc_sh_act")
++                if se is None or sh_ok:
++                    _gate_t(rcfg)
++                    esb = _esb_h(rcfg)
++                    dev = y.device
++                    scores_b = g_tensor_cache.get(dev, (8, self.num_experts), torch.half, "mxfp4_bc_scores")
++                    sel_b = g_tensor_cache.get(dev, (8, self.num_experts_per_tok), torch.long, "mxfp4_bc_sel")
++                    wgt_b = g_tensor_cache.get(dev, (8, self.num_experts_per_tok), torch.half, "mxfp4_bc_wgt")
++                    self.mxfp4_bc = ext.BC_MXFP4MoE(
++                        rcfg.gate_tensor, rcfg.gate_tensor_t, esb, rcfg.gate_i8, rcfg.gate_sb,
++                        float(rcfg.routed_scaling_factor or 1.0), int(ROUTING_ACT_SQRTSP),
++                        scores_b, sel_b, wgt_b,
++                        mc["g_w_ptrs"], mc["g_s_ptrs"],
++                        mc["u_w_ptrs"], mc["u_s_ptrs"],
++                        mc["d_w_ptrs"], mc["d_s_ptrs"],
++                        mc["act"], mc["out"],
++                        mc["I"], mc["H"], float(self.act_limit),
++                        mc["min_expert"], mc["max_expert"], min(8, mc["max_bsz"]),
++                        sh_gu_w, sh_gu_s, sh_d_w, sh_d_s, sh_act, sh_I, sh_bn, sh_bk,
++                    )
++            if self.mxfp4_bc is not None:
++                yh_in = y if y.is_contiguous() else y.contiguous()
++                final_hidden_states = self.mxfp4_bc.run(yh_in).view(eshape)
++                if self.tp_reduce and not skip_tp_collect:
++                    self.tp_collect(
++                        params["backend"],
++                        final_hidden_states,
++                        (self.intermediate_size > 0 and self.num_local_experts > 0) or bool(self.shared_experts)
++                    )
++                if out_dtype is not None:
++                    final_hidden_states = final_hidden_states.to(out_dtype)
++                return final_hidden_states
++
+         # Routing
+         if self.router_pre_norm:
+             z = self.router_pre_norm.forward(y, params, out_dtype = torch.half)
+@@ -1232,26 +1327,60 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         elif mxfp4_decode_eligible:
+             mc = self.mxfp4_cfg
+             yh_in = y if (y.dtype == torch.half and y.is_contiguous()) else y.half().contiguous()
+-            ext.rocm_mxfp4_moe_decode(
+-                yh_in,
+-                selected_experts,
+-                routing_weights,
+-                mc["g_w_ptrs"],
+-                mc["g_s_ptrs"],
+-                mc["u_w_ptrs"],
+-                mc["u_s_ptrs"],
+-                mc["d_w_ptrs"],
+-                mc["d_s_ptrs"],
+-                mc["c1"],
+-                mc["act"],
+-                mc["c2"],
+-                mc["out"],
+-                mc["I"],
+-                mc["H"],
+-                self.act_limit,
+-                mc["min_expert"],
+-                mc["max_expert"],
++            se = self.shared_experts
++            fused_sh = (
++                _rocm_mxfp4_fused_bc and
++                bsz <= 8 and bsz * selected_experts.shape[1] <= 64 and
++                hasattr(ext, "rocm_mxfp4_fp8_moe_decode") and
++                se is not None and isinstance(se, GatedMLP) and se.num_slices == 1 and not se.tp_reduce and
++                self.routed_post_norm is None and self.shared_experts_post_norm is None and
++                self.shared_gate is None and self.latent_out is None and self.cpu_split_first is None and
++                se.fp8_gu[0] is not None and se.interm_div == 1.0 and se.activation_fn == "silu" and
++                se.downs[0].quant_type == "fp8" and se.downs[0].inner.bias is None and
++                se.downs[0].inner.block_n == se.fp8_gu[0].block_n and
++                se.downs[0].inner.block_k == se.fp8_gu[0].block_k and
++                se.fp8_gu[0].scale.dtype == torch.uint8 and se.downs[0].inner.scale.dtype == torch.uint8 and
++                se.fp8_gu[0].in_features == mc["H"] and se.downs[0].inner.out_features == mc["H"] and
++                (se.fp8_gu[0].out_features // 2) % 16 == 0 and se.fp8_gu[0].block_k >= 16 and
++                se.act_limit == self.act_limit and
++                (x is y or x.data_ptr() == y.data_ptr())
+             )
++            if fused_sh:
++                sh_I = se.fp8_gu[0].out_features // 2
++                sh_act = g_tensor_cache.get(y.device, (8, sh_I), torch.half, "mxfp4_bc_sh_act")
++                ext.rocm_mxfp4_fp8_moe_decode(
++                    yh_in, selected_experts, routing_weights,
++                    mc["g_w_ptrs"], mc["g_s_ptrs"],
++                    mc["u_w_ptrs"], mc["u_s_ptrs"],
++                    mc["d_w_ptrs"], mc["d_s_ptrs"],
++                    mc["act"], mc["out"],
++                    mc["I"], mc["H"], self.act_limit, mc["min_expert"], mc["max_expert"],
++                    se.fp8_gu[0].weight, se.fp8_gu[0].scale,
++                    se.downs[0].inner.weight, se.downs[0].inner.scale,
++                    sh_act, sh_I, se.fp8_gu[0].block_n, se.fp8_gu[0].block_k,
++                )
++                bc_sh_exp = True
++            else:
++                ext.rocm_mxfp4_moe_decode(
++                    yh_in,
++                    selected_experts,
++                    routing_weights,
++                    mc["g_w_ptrs"],
++                    mc["g_s_ptrs"],
++                    mc["u_w_ptrs"],
++                    mc["u_s_ptrs"],
++                    mc["d_w_ptrs"],
++                    mc["d_s_ptrs"],
++                    mc["c1"],
++                    mc["act"],
++                    mc["c2"],
++                    mc["out"],
++                    mc["I"],
++                    mc["H"],
++                    self.act_limit,
++                    mc["min_expert"],
++                    mc["max_expert"],
++                )
+             final_hidden_states = mc["out"][:bsz].view(eshape)
+ 
+         # Native RDNA MXFP4 fused C++/HIP prefill fastpath (bsz > max_bsz: parallel bucketing +
+-- 
+2.56.0
+

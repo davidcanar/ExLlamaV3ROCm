@@ -1,0 +1,1635 @@
+From f026ef563bf7869c308b183d4b6b8606c38addf3 Mon Sep 17 00:00:00 2001
+From: David Canar <david@canar.org>
+Date: Thu, 31 Dec 2026 10:57:35 -0700
+Subject: [PATCH 38/38] ROCm: native HIP DSA decode attention/indexer, 3/3/2
+ head split, and vision replay fix
+
+Add RDNA 3.5 WMMA split-K decode attention (rocm_dsa_attn_decode, H in {16, 24, 32}, 6.2-9.8x faster than Triton at H=24), extend rocm_dsa_attn_prefill to H=24, and add head-parallel WMMA fewq decode indexer (rocm_dsa_indexer_decode, 4.5-5.8x faster than Triton). Wire directly into BC_DSV4Attention (skipping Triton AOT compile and narrowing dsa_topk scan to [0, ec)) and dsa_triton.py. Enable balanced 3/3/2 (24/24/16) attention head split on TP=3 via pow2_units=False when ROCm DSA WMMA is active (EXL3_DSV4_POW2_GROUPS overrides, keeping rank 2 at 16 heads and adding a pow2 guard to dsa_mqa.py). Fix bounded decoder replay in model_tp_fn.py to slice input_ids, invalidate cached _vl_rows masks, and skip nc_chunk vision chunks.
+---
+ exllamav3/exllamav3_ext/bindings.cpp          |   4 +
+ .../exllamav3_ext/libtorch/dsv4_attn.cpp      |  64 +-
+ exllamav3/exllamav3_ext/rocm/dsa_wmma_rdna.cu | 891 +++++++++++++++++-
+ .../exllamav3_ext/rocm/dsa_wmma_rdna.cuh      |  42 +-
+ exllamav3/model/model_tp_fn.py                |  16 +-
+ exllamav3/modules/attention_fn/bc_dsa.py      | 144 +--
+ exllamav3/modules/attention_fn/dsa_mqa.py     |   2 +-
+ exllamav3/modules/attention_fn/dsa_triton.py  |  65 +-
+ exllamav3/modules/dsv4.py                     |  25 +-
+ 9 files changed, 1128 insertions(+), 125 deletions(-)
+
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index 7a35e642..348489b3 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -353,8 +353,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.def("rocm_mxfp4_dequant_gu_kn", &rocm_mxfp4_dequant_gu_kn, "rocm_mxfp4_dequant_gu_kn");
+     m.def("rocm_dsa_attn_prefill", &rocm_dsa_attn_prefill, "rocm_dsa_attn_prefill",
+           py::call_guard<py::gil_scoped_release>());
++    m.def("rocm_dsa_attn_decode", &rocm_dsa_attn_decode, "rocm_dsa_attn_decode",
++          py::call_guard<py::gil_scoped_release>());
+     m.def("rocm_dsa_indexer_prefill", &rocm_dsa_indexer_prefill, "rocm_dsa_indexer_prefill",
+           py::call_guard<py::gil_scoped_release>());
++    m.def("rocm_dsa_indexer_decode", &rocm_dsa_indexer_decode, "rocm_dsa_indexer_decode",
++          py::call_guard<py::gil_scoped_release>());
+ #endif
+ 
+     #include "libtorch/linear_bc.h"
+diff --git a/exllamav3/exllamav3_ext/libtorch/dsv4_attn.cpp b/exllamav3/exllamav3_ext/libtorch/dsv4_attn.cpp
+index 5f1da02a..6f5ad270 100644
+--- a/exllamav3/exllamav3_ext/libtorch/dsv4_attn.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/dsv4_attn.cpp
+@@ -15,6 +15,9 @@
+ #include "../graph.cuh"
+ #if defined(USE_ROCM)
+ #include "../rocm/fp8_rdna.cuh"
++#include "../rocm/dsa_wmma_rdna.cuh"
++#include <cmath>
++#include <cstdlib>
+ #endif
+ 
+ void BC_DSV4Attention::set_fp8
+@@ -263,7 +266,27 @@ void BC_DSV4Attention::run_gr
+         }
+         hgemm_gr(s.x_st, idx_weights_w.value(), s.wts_st.value(), graph);  // full padded height
+ 
+-        // Few-query indexer kernel; T / q_pos0 / bound_max are patched per call
++        // Few-query indexer kernel; native ROCm HIP WMMA when eligible (zero Triton launch), else AOT Triton
++        bool used_hip_idx = false;
++#if defined(USE_ROCM)
++        static const bool allow_rocm_dsa_wmma = [](){
++            const char* e = std::getenv("EXL3_ROCM_DSA_WMMA");
++            return !(e && *e == '0');
++        }();
++        if (allow_rocm_dsa_wmma && use_fp8 && !graph && index_n_heads == 32 && index_head_dim == 128 && ec > 0)
++        {
++            const double idx_scale = std::pow((double)index_head_dim, -0.5) * std::pow((double)index_n_heads, -0.5);
++            at::Tensor qi3 = s.qidx_st.value().view({seq, index_n_heads, index_head_dim});
++            at::Tensor wts_rows = s.wts_st.value().narrow(0, 0, seq);
++            rocm_dsa_indexer_decode(
++                qi3, wts_rows, pool_idx.value(), pool_bt, s.scores_st.value(),
++                pos, m, ec, pool_epp, idx_scale);
++            // Only scan [0, ec) in top-k instead of full scores_max buffer!
++            dsa_topk_gr(s.scores_st.value().narrow(1, 0, ec), s.indices_st.value(), index_topk, nullptr);
++            used_hip_idx = true;
++        }
++#endif
++        if (!used_hip_idx)
+         {
+             at::Tensor& sc = s.scores_st.value();
+             int T = ec;
+@@ -289,16 +312,45 @@ void BC_DSV4Attention::run_gr
+                 graph->record_param(s.k_fewq->handle(), GP_dsa_bound_max, 7, 4);
+                 graph->record_param(s.k_fewq->handle(), GP_end, 0);
+             }
++            dsa_topk_gr(s.scores_st.value(), s.indices_st.value(), index_topk, graph);
+         }
+-        dsa_topk_gr(s.scores_st.value(), s.indices_st.value(), index_topk, graph);
+     }
+ 
+-    // Split + combine attention (AOT kernels)
++    // Split + combine attention: native ROCm HIP WMMA (H in {16, 24, 32}) when eligible, else AOT Triton
+     int hb = CEIL_DIVIDE(num_q_heads, block_h);
+     int n_prev = std::min(std::min(window - 1, pos - win_beg), pos);
+     int win_floor = pos - n_prev;
+     int k_len = topk_regime ? index_topk : 0;
+     int pool_len = ec;
++    bool used_hip_attn = false;
++#if defined(USE_ROCM)
++    {
++        static const bool allow_rocm_dsa_attn = [](){
++            const char* e = std::getenv("EXL3_ROCM_DSA_WMMA");
++            return !(e && *e == '0');
++        }();
++        if (allow_rocm_dsa_attn && use_fp8 && !graph && !pool_bits &&
++            D == 512 && rope_dim == 64 &&
++            (num_q_heads == 16 || num_q_heads == 24 || num_q_heads == 32) &&
++            (!topk_regime ? (pool_len <= 512) : (k_len <= 512)))
++        {
++            at::Tensor q3 = s.q_st.view({seq, num_q_heads, D});
++            c10::optional<at::Tensor> idx_opt = topk_regime ? c10::optional<at::Tensor>(s.indices_st.value()) : c10::nullopt;
++            c10::optional<at::Tensor> sinks_opt = sinks;
++            c10::optional<at::Tensor> derot_opt = inv_freq_neg;
++            rocm_dsa_attn_decode(
++                q3, ring, s.kv_st,
++                has_pool ? pool_c.value() : s.kv_st,
++                has_pool ? pool_r.value() : s.kv_st,
++                pool_bt, idx_opt, sinks_opt, derot_opt,
++                s.ws_ml, s.ws_acc, s.attn_out_st,
++                k_len, window, pool_len, pos, win_floor, win_beg,
++                pool_epp, m, sm_scale, num_q_heads / o_groups);
++            used_hip_attn = true;
++        }
++    }
++#endif
++    if (!used_hip_attn)
+     {
+         std::vector<void*> args =
+         {
+@@ -332,9 +384,7 @@ void BC_DSV4Attention::run_gr
+             graph->record_param(s.k_split->handle(), GP_dsa_ring_beg, 15, 4);
+             graph->record_param(s.k_split->handle(), GP_end, 0);
+         }
+-    }
+-    {
+-        std::vector<void*> args =
++        std::vector<void*> args_c =
+         {
+             (void*) s.ws_ml.data_ptr(),
+             (void*) s.ws_acc.data_ptr(),
+@@ -346,7 +396,7 @@ void BC_DSV4Attention::run_gr
+             (void*) (uintptr_t) (uint32_t) n_splits,
+             (void*) (pool_bits ? h32.value().data_ptr() : sinks.data_ptr()),                       // h32 (QC only)
+         };
+-        s.k_combine->launch(seq * hb, CEIL_DIVIDE(D, 128), 1, args, stream);
++        s.k_combine->launch(seq * hb, CEIL_DIVIDE(D, 128), 1, args_c, stream);
+         if (graph)
+         {
+             graph->record_param(s.k_combine->handle(), GP_dsa_qpos, 5, 4);
+diff --git a/exllamav3/exllamav3_ext/rocm/dsa_wmma_rdna.cu b/exllamav3/exllamav3_ext/rocm/dsa_wmma_rdna.cu
+index 8781333a..27ed7164 100644
+--- a/exllamav3/exllamav3_ext/rocm/dsa_wmma_rdna.cu
++++ b/exllamav3/exllamav3_ext/rocm/dsa_wmma_rdna.cu
+@@ -62,9 +62,9 @@ __device__ __forceinline__ float dsa_sum16(float v)
+     return v + dsa_dpp_f32<0x140>(v);
+ }
+ 
+-// RDNA 3.5 WMMA prefill attention for DeepSeek-V4.1 DSA (D_c=448, D_r=64, D=512, V==K):
+-//   - kHeads == 32 (rank 0): 8 waves = 256 threads, waves_per_eu(6), qf[8] resident in VGPRs
+-//   - kHeads == 16 (ranks 1 & 2): 8 waves = 256 threads, waves_per_eu(8), qf[4] resident in VGPRs
++// RDNA 3.5 WMMA attention for DeepSeek-V4.1 DSA (D_c=448, D_r=64, D=512, V==K):
++//   - kHeads == 32 or 24: 8 waves = 256 threads, waves_per_eu(6), qf[8] resident in VGPRs
++//   - kHeads == 16:       8 waves = 256 threads, waves_per_eu(8), qf[4] resident in VGPRs
+ //   - Single K==V load: 224 threads (waves 0..6) read pool_c[448], 32 threads (wave 7) read pool_r[64]
+ //   - Fused eq. 26 output de-rotation (wave 7) + group-major or token-major FP16 store
+ constexpr uint32_t kDsaDim       = 512;
+@@ -104,11 +104,12 @@ void rocm_dsa_attn_prefill_kernel
+     uint32_t hpg
+ )
+ {
+-    static_assert(kHeads == 32 || kHeads == 16, "kHeads must be 16 or 32");
+-    constexpr uint32_t kHeadBlocks = kHeads / 16;          // 2 for H=32, 1 for H=16
+-    constexpr uint32_t kQkParts    = (kHeads == 32) ? 4 : 8;
+-    constexpr uint32_t kQkSteps    = (kHeads == 32) ? 8 : 4;
+-    constexpr uint32_t kSoftPerHw  = (kHeads == 32) ? 2 : 1;
++    static_assert(kHeads == 32 || kHeads == 24 || kHeads == 16, "kHeads must be 16, 24, or 32");
++    constexpr uint32_t kHeadBlocks = (kHeads + 15) / 16;   // 2 for H=24/32, 1 for H=16
++    constexpr uint32_t kHeadsPad   = kHeadBlocks * 16;     // 32 for H=24/32, 16 for H=16
++    constexpr uint32_t kQkParts    = (kHeads > 16) ? 4 : 8;
++    constexpr uint32_t kQkSteps    = (kHeads > 16) ? 8 : 4;
++    constexpr uint32_t kSoftPerHw  = (kHeads > 16) ? 2 : 1;
+ 
+     const uint32_t token = blockIdx.x;
+     const uint32_t tid   = threadIdx.x;
+@@ -130,10 +131,10 @@ void rocm_dsa_attn_prefill_kernel
+     __shared__ int32_t comp_phys[kDsaMaxTopk];
+     __shared__ uint32_t s_ncomp;
+     __shared__ __attribute__((aligned(16))) _Float16 kv_row[kDsaRows * kDsaRowPitch];
+-    __shared__ __attribute__((aligned(16))) _Float16 probs[kHeads * kDsaProbPitch];
+-    __shared__ float part[kQkParts][kDsaRows][kHeads + 1];
+-    __shared__ float softmax_rescale[kHeads];
+-    __shared__ float softmax_den[kHeads];
++    __shared__ __attribute__((aligned(16))) _Float16 probs[kHeadsPad * kDsaProbPitch];
++    __shared__ float part[kQkParts][kDsaRows][kHeadsPad + 1];
++    __shared__ float softmax_rescale[kHeadsPad];
++    __shared__ float softmax_den[kHeadsPad];
+ 
+     if (tid == 0) s_ncomp = 0u;
+     __syncthreads();
+@@ -172,12 +173,14 @@ void rocm_dsa_attn_prefill_kernel
+     }
+ 
+     // Load Q fragments directly into registers (already FP16 & pre-rotated!)
+-    const uint32_t qk_heads = (kHeads == 32) ? (16u * (wave & 1u)) : 0u;
+-    const uint32_t qk_part  = (kHeads == 32) ? (wave >> 1) : wave;
++    const uint32_t qk_heads = (kHeads > 16) ? (16u * (wave & 1u)) : 0u;
++    const uint32_t qk_part  = (kHeads > 16) ? (wave >> 1) : wave;
+     const uint32_t qk_dim   = qk_part * (kDsaDim / kQkParts);
++    const uint32_t q_head   = qk_heads + l16;
+     dsa_h16_t qf[kQkSteps];
++    if (q_head < kHeads)
+     {
+-        const _Float16* q_src = q + ((size_t)token * kHeads + qk_heads + l16) * kDsaDim + qk_dim;
++        const _Float16* q_src = q + ((size_t)token * kHeads + q_head) * kDsaDim + qk_dim;
+         #pragma unroll
+         for (uint32_t i = 0; i < kQkSteps; ++i)
+         {
+@@ -187,15 +190,22 @@ void rocm_dsa_attn_prefill_kernel
+             qf[i] = __builtin_bit_cast(dsa_h16_t, wv);
+         }
+     }
++    else
++    {
++        #pragma unroll
++        for (uint32_t i = 0; i < kQkSteps; ++i)
++            qf[i] = dsa_h16_t{};
++    }
+ 
+     // Initialize online softmax state (one half-wave owns kSoftPerHw heads)
+     float soft_max[kSoftPerHw], soft_den[kSoftPerHw];
+     #pragma unroll
+     for (uint32_t jj = 0; jj < kSoftPerHw; ++jj)
+     {
+-        const uint32_t head = (kHeads == 32) ? (4u * wave + 2u * jj + h) : (2u * wave + h);
+-        soft_max[jj] = (sinks != nullptr) ? sinks[head] : -INFINITY;
+-        soft_den[jj] = (sinks != nullptr) ? 1.0f : 0.0f;
++        const uint32_t head = (kHeads > 16) ? (4u * wave + 2u * jj + h) : (2u * wave + h);
++        const bool vh = (head < kHeads);
++        soft_max[jj] = (vh && sinks != nullptr) ? sinks[head] : -INFINITY;
++        soft_den[jj] = (vh && sinks != nullptr) ? 1.0f : 0.0f;
+     }
+ 
+     dsa_f8_t acc[4 * kHeadBlocks];
+@@ -209,8 +219,6 @@ void rocm_dsa_attn_prefill_kernel
+     const uint32_t comp_tiles   = (n_comp   + kDsaRows - 1u) / kDsaRows;
+     const uint32_t tiles = window_tiles + comp_tiles;
+ 
+-    // 1-tile prefetch buffer: each thread loads 2 FP16 values (1 uint32_t) per row for 16 rows.
+-    // Waves 0..6 (tid < 224) read pool_c[0..447]; Wave 7 (tid >= 224) reads pool_r[0..63] — uniform per wave!
+     uint32_t raw[kDsaRows];
+     const auto fetch = [&](uint32_t tile)
+     {
+@@ -311,23 +319,31 @@ void rocm_dsa_attn_prefill_kernel
+         #pragma unroll
+         for (uint32_t jj = 0; jj < kSoftPerHw; ++jj)
+         {
+-            const uint32_t head = (kHeads == 32) ? (4u * wave + 2u * jj + h) : (2u * wave + h);
+-            float sc = -INFINITY;
+-            if (row_valid)
++            const uint32_t head = (kHeads > 16) ? (4u * wave + 2u * jj + h) : (2u * wave + h);
++            if (head < kHeads)
++            {
++                float sc = -INFINITY;
++                if (row_valid)
++                {
++                    float ssum = part[0][l16][head] + part[1][l16][head] + part[2][l16][head] + part[3][l16][head];
++                    if constexpr (kQkParts == 8)
++                        ssum += part[4][l16][head] + part[5][l16][head] + part[6][l16][head] + part[7][l16][head];
++                    sc = ssum * scale;
++                }
++                const float m_new = fmaxf(soft_max[jj], dsa_max16(sc));
++                const float e = (row_valid && m_new != -INFINITY) ? expf(sc - m_new) : 0.0f;
++                const float psum = dsa_sum16(e);
++                const float factor = (soft_max[jj] == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(soft_max[jj] - m_new);
++                soft_den[jj] = fmaf(soft_den[jj], factor, psum);
++                soft_max[jj] = m_new;
++                if (l16 == 0) softmax_rescale[head] = factor;
++                probs[head * kDsaProbPitch + l16] = static_cast<_Float16>(e);
++            }
++            else
+             {
+-                float ssum = part[0][l16][head] + part[1][l16][head] + part[2][l16][head] + part[3][l16][head];
+-                if constexpr (kQkParts == 8)
+-                    ssum += part[4][l16][head] + part[5][l16][head] + part[6][l16][head] + part[7][l16][head];
+-                sc = ssum * scale;
++                if (l16 == 0) softmax_rescale[head] = 0.0f;
++                probs[head * kDsaProbPitch + l16] = static_cast<_Float16>(0.0f);
+             }
+-            const float m_new = fmaxf(soft_max[jj], dsa_max16(sc));
+-            const float e = (row_valid && m_new != -INFINITY) ? expf(sc - m_new) : 0.0f;
+-            const float psum = dsa_sum16(e);
+-            const float factor = (soft_max[jj] == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(soft_max[jj] - m_new);
+-            soft_den[jj] = fmaf(soft_den[jj], factor, psum);
+-            soft_max[jj] = m_new;
+-            if (l16 == 0) softmax_rescale[head] = factor;
+-            probs[head * kDsaProbPitch + l16] = static_cast<_Float16>(e);
+         }
+         dsa_lds_barrier();
+ 
+@@ -363,8 +379,9 @@ void rocm_dsa_attn_prefill_kernel
+         #pragma unroll
+         for (uint32_t jj = 0; jj < kSoftPerHw; ++jj)
+         {
+-            const uint32_t head = (kHeads == 32) ? (4u * wave + 2u * jj + h) : (2u * wave + h);
+-            softmax_den[head] = soft_den[jj];
++            const uint32_t head = (kHeads > 16) ? (4u * wave + 2u * jj + h) : (2u * wave + h);
++            if (head < kHeads)
++                softmax_den[head] = soft_den[jj];
+         }
+     }
+     __syncthreads();
+@@ -389,6 +406,7 @@ void rocm_dsa_attn_prefill_kernel
+         #pragma unroll 1
+         for (uint32_t e = 0; e < 8; ++e)
+         {
++            if (16u * hb + 2u * e >= kHeads) break;
+             const uint32_t head = 16u * hb + 2u * e + h;
+             const float den = softmax_den[head];
+             const float inv_den = (den > 0.0f) ? (1.0f / den) : 0.0f;
+@@ -402,7 +420,6 @@ void rocm_dsa_attn_prefill_kernel
+             }
+             if (do_derot)
+             {
+-                // derot_inv_freq is already negated by caller -> standard GPT-J rotation formula
+                 const float r0 = v[0], i0 = v[1];
+                 v[0] = r0 * c_own - i0 * s_own;
+                 v[1] = i0 * c_own + r0 * s_own;
+@@ -421,7 +438,431 @@ void rocm_dsa_attn_prefill_kernel
+     }
+ }
+ 
+-// RDNA 3.5 WMMA Indexer Scorer (waves_per_eu(10)): 16 waves = 512 threads, 256 keys x 32 queries per block.
++// ============================================================================
++// RDNA 3.5 WMMA Split-K Decode Attention (R = 1..16, H in {16, 24, 32}):
++//   - Launch 1: grid (R, n_splits), 256 threads/block (8 waves), splits at 16-row
++//     tile granularity so every split runs Q resident in VGPRs + single K==V load
++//     and translates ONLY its own slice of pool indices (zero atomicMax!).
++//   - Launch 2: grid (R, H), 256 threads/block (1 thread = 2 dims), merges splits
++//     + sinks, skips empty splits without reading ws_acc, fused wave-7 de-rotation,
++//     group-major or token-major FP16 store.
++// ============================================================================
++
++template <int kHeads, int kWavesPerEu>
++__global__ __launch_bounds__(256)
++__attribute__((amdgpu_waves_per_eu(kWavesPerEu)))
++void rocm_dsa_attn_decode_split_kernel
++(
++    const _Float16* __restrict__ q,              // (R, kHeads, 512)
++    const _Float16* __restrict__ ring,           // (ring_rows, 512)
++    const _Float16* __restrict__ kv_chunk,       // (R, 512)
++    const _Float16* __restrict__ pool_c,         // (total_rows, 448)
++    const _Float16* __restrict__ pool_r,         // (total_rows, 64)
++    const int32_t*  __restrict__ block_table,    // (npr,)
++    const int32_t*  __restrict__ indices,        // (R, K_pad) or nullptr (dense pool)
++    float*          __restrict__ ws_ml,          // (R, n_splits, kHeads, 2)
++    float*          __restrict__ ws_acc,         // (R, n_splits, kHeads, 512)
++    uint32_t K_pad,
++    uint32_t k_len,
++    uint32_t win_len,
++    uint32_t pool_len,
++    uint32_t q_pos0,
++    uint32_t win_floor,
++    uint32_t ring_beg,
++    uint32_t page_size,
++    uint32_t compress_rate,
++    float    scale
++)
++{
++    static_assert(kHeads == 32 || kHeads == 24 || kHeads == 16, "kHeads must be 16, 24, or 32");
++    constexpr uint32_t kHeadBlocks = (kHeads + 15) / 16;
++    constexpr uint32_t kHeadsPad   = kHeadBlocks * 16;
++    constexpr uint32_t kQkParts    = (kHeads > 16) ? 4 : 8;
++    constexpr uint32_t kQkSteps    = (kHeads > 16) ? 8 : 4;
++    constexpr uint32_t kSoftPerHw  = (kHeads > 16) ? 2 : 1;
++
++    const uint32_t token    = blockIdx.x;
++    const uint32_t sp       = blockIdx.y;
++    const uint32_t n_splits = gridDim.y;
++    const uint32_t tid      = threadIdx.x;
++    const uint32_t wave     = tid >> 5;
++    const uint32_t lane     = tid & 31u;
++    const uint32_t h        = lane >> 4;
++    const uint32_t l16      = lane & 15u;
++
++    const uint32_t p = q_pos0 + token;
++    uint32_t n_window = 0;
++    uint32_t lo = p + 1;
++    if (win_len > 0)
++    {
++        const uint32_t w_lo = (p + 1 > win_len) ? (p + 1 - win_len) : 0u;
++        lo = (w_lo > win_floor) ? w_lo : win_floor;
++        if (p >= lo) n_window = p - lo + 1;
++    }
++
++    uint32_t n_comp = 0;
++    if (indices != nullptr)
++        n_comp = k_len;
++    else if (pool_len > 0u)
++    {
++        const uint32_t vis = (p + 1u) / compress_rate;
++        n_comp = (vis < pool_len) ? vis : pool_len;
++    }
++
++    const uint32_t window_tiles = (n_window + kDsaRows - 1u) / kDsaRows;
++    const uint32_t comp_tiles   = (n_comp   + kDsaRows - 1u) / kDsaRows;
++    const uint32_t total_tiles  = window_tiles + comp_tiles;
++    const uint32_t tps          = (total_tiles + n_splits - 1u) / n_splits;
++    const uint32_t t0           = sp * tps;
++    const uint32_t t1           = (t0 + tps < total_tiles) ? (t0 + tps) : total_tiles;
++
++    if (t0 >= t1)
++    {
++        if (tid < kHeads)
++        {
++            const size_t ml_off = ((size_t)(token * n_splits + sp) * kHeads + tid) * 2u;
++            ws_ml[ml_off + 0] = -INFINITY;
++            ws_ml[ml_off + 1] = 0.0f;
++        }
++        return;
++    }
++
++    __shared__ int32_t comp_phys[kDsaMaxTopk];
++    __shared__ __attribute__((aligned(16))) _Float16 kv_row[kDsaRows * kDsaRowPitch];
++    __shared__ __attribute__((aligned(16))) _Float16 probs[kHeadsPad * kDsaProbPitch];
++    __shared__ float part[kQkParts][kDsaRows][kHeadsPad + 1];
++    __shared__ float softmax_rescale[kHeadsPad];
++
++    // Translate ONLY the compressed pool indices belonging to this split's tile range
++    if (t1 > window_tiles)
++    {
++        const uint32_t c_tile0 = (t0 > window_tiles) ? (t0 - window_tiles) : 0u;
++        const uint32_t c_tile1 = t1 - window_tiles;
++        const uint32_t c_beg   = c_tile0 * kDsaRows;
++        const uint32_t c_end_r = c_tile1 * kDsaRows;
++        const uint32_t c_end   = (c_end_r < n_comp) ? c_end_r : n_comp;
++        if (indices != nullptr)
++        {
++            const int32_t* idx_row = indices + (size_t)token * K_pad;
++            for (uint32_t i = c_beg + tid; i < c_end; i += 256u)
++            {
++                const int32_t e = idx_row[i];
++                if (e >= 0)
++                {
++                    const uint32_t eu = (uint32_t)e;
++                    comp_phys[i] = block_table[eu / page_size] * (int32_t)page_size + (int32_t)(eu % page_size);
++                }
++                else
++                {
++                    comp_phys[i] = -1;
++                }
++            }
++        }
++        else
++        {
++            for (uint32_t i = c_beg + tid; i < c_end; i += 256u)
++                comp_phys[i] = block_table[i / page_size] * (int32_t)page_size + (int32_t)(i % page_size);
++        }
++    }
++
++    // Load Q fragments directly into registers
++    const uint32_t qk_heads = (kHeads > 16) ? (16u * (wave & 1u)) : 0u;
++    const uint32_t qk_part  = (kHeads > 16) ? (wave >> 1) : wave;
++    const uint32_t qk_dim   = qk_part * (kDsaDim / kQkParts);
++    const uint32_t q_head   = qk_heads + l16;
++    dsa_h16_t qf[kQkSteps];
++    if (q_head < kHeads)
++    {
++        const _Float16* q_src = q + ((size_t)token * kHeads + q_head) * kDsaDim + qk_dim;
++        #pragma unroll
++        for (uint32_t i = 0; i < kQkSteps; ++i)
++        {
++            const uint4 a = reinterpret_cast<const uint4*>(q_src + 16u * i)[0];
++            const uint4 b = reinterpret_cast<const uint4*>(q_src + 16u * i)[1];
++            const uint32_t wv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
++            qf[i] = __builtin_bit_cast(dsa_h16_t, wv);
++        }
++    }
++    else
++    {
++        #pragma unroll
++        for (uint32_t i = 0; i < kQkSteps; ++i)
++            qf[i] = dsa_h16_t{};
++    }
++
++    // Sinks are folded ONCE in combine_kernel
++    float soft_max[kSoftPerHw], soft_den[kSoftPerHw];
++    #pragma unroll
++    for (uint32_t jj = 0; jj < kSoftPerHw; ++jj)
++    {
++        soft_max[jj] = -INFINITY;
++        soft_den[jj] = 0.0f;
++    }
++
++    dsa_f8_t acc[4 * kHeadBlocks];
++    #pragma unroll
++    for (uint32_t j = 0; j < 4 * kHeadBlocks; ++j)
++        acc[j] = dsa_f8_t{};
++
++    __syncthreads();
++
++    uint32_t raw[kDsaRows];
++    const auto fetch = [&](uint32_t tile)
++    {
++        if (tile < window_tiles)
++        {
++            const uint32_t w0 = tile * kDsaRows;
++            #pragma unroll
++            for (uint32_t r = 0; r < kDsaRows; ++r)
++            {
++                const uint32_t rr = (w0 + r < n_window) ? (w0 + r) : (n_window - 1u);
++                const uint32_t pos = lo + rr;
++                const _Float16* src = (pos < q_pos0)
++                    ? (ring + (size_t)(pos - ring_beg) * kDsaDim + 2u * tid)
++                    : (kv_chunk + (size_t)(pos - q_pos0) * kDsaDim + 2u * tid);
++                raw[r] = *reinterpret_cast<const uint32_t*>(src);
++            }
++        }
++        else
++        {
++            const uint32_t c0 = (tile - window_tiles) * kDsaRows;
++            if (tid < 224u)
++            {
++                const uint32_t d_off = 2u * tid;
++                #pragma unroll
++                for (uint32_t r = 0; r < kDsaRows; ++r)
++                {
++                    const uint32_t ci = (c0 + r < n_comp) ? (c0 + r) : (n_comp - 1u);
++                    const int32_t phys = comp_phys[ci];
++                    raw[r] = (phys >= 0)
++                        ? *reinterpret_cast<const uint32_t*>(pool_c + (size_t)phys * kDsaDc + d_off)
++                        : 0u;
++                }
++            }
++            else
++            {
++                const uint32_t r_off = 2u * (tid - 224u);
++                #pragma unroll
++                for (uint32_t r = 0; r < kDsaRows; ++r)
++                {
++                    const uint32_t ci = (c0 + r < n_comp) ? (c0 + r) : (n_comp - 1u);
++                    const int32_t phys = comp_phys[ci];
++                    raw[r] = (phys >= 0)
++                        ? *reinterpret_cast<const uint32_t*>(pool_r + (size_t)phys * kDsaDr + r_off)
++                        : 0u;
++                }
++            }
++        }
++    };
++
++    dsa_h16_t col_even, col_odd;
++    const auto store_tile = [&]()
++    {
++        #pragma unroll
++        for (uint32_t r = 0; r < kDsaRows; ++r)
++        {
++            const uint32_t pair = raw[r];
++            const dsa_h2_t v = __builtin_bit_cast(dsa_h2_t, pair);
++            col_even[r] = v.x;
++            col_odd[r]  = v.y;
++            *reinterpret_cast<uint32_t*>(&kv_row[r * kDsaRowPitch + 2u * tid]) = pair;
++        }
++    };
++
++    for (int32_t tile = (int32_t)t0 - 1; tile < (int32_t)t1; ++tile)
++    {
++        if (tile >= (int32_t)t0)
++        {
++            store_tile();
++            dsa_lds_barrier();
++        }
++        if (tile + 1 < (int32_t)t1)
++            fetch((uint32_t)(tile + 1));
++        if (tile < (int32_t)t0)
++            continue;
++
++        const bool is_win = ((uint32_t)tile < window_tiles);
++        const uint32_t tbase = is_win ? ((uint32_t)tile * kDsaRows) : (((uint32_t)tile - window_tiles) * kDsaRows);
++        const uint32_t nr = is_win
++            ? ((n_window - tbase < kDsaRows) ? (n_window - tbase) : kDsaRows)
++            : ((n_comp   - tbase < kDsaRows) ? (n_comp   - tbase) : kDsaRows);
++
++        {
++            dsa_f8_t s = dsa_f8_t{};
++            #pragma unroll
++            for (uint32_t i = 0; i < kQkSteps; ++i)
++                s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
++                    dsa_lds_h16(&kv_row[l16 * kDsaRowPitch + qk_dim + 16u * i]),
++                    qf[i], s);
++            #pragma unroll
++            for (uint32_t e = 0; e < 8; ++e)
++                part[qk_part][2u * e + h][qk_heads + l16] = s[e];
++        }
++        dsa_lds_barrier();
++
++        const bool row_valid = (l16 < nr) && (is_win || comp_phys[tbase + l16] >= 0);
++        #pragma unroll
++        for (uint32_t jj = 0; jj < kSoftPerHw; ++jj)
++        {
++            const uint32_t head = (kHeads > 16) ? (4u * wave + 2u * jj + h) : (2u * wave + h);
++            if (head < kHeads)
++            {
++                float sc = -INFINITY;
++                if (row_valid)
++                {
++                    float ssum = part[0][l16][head] + part[1][l16][head] + part[2][l16][head] + part[3][l16][head];
++                    if constexpr (kQkParts == 8)
++                        ssum += part[4][l16][head] + part[5][l16][head] + part[6][l16][head] + part[7][l16][head];
++                    sc = ssum * scale;
++                }
++                const float m_new = fmaxf(soft_max[jj], dsa_max16(sc));
++                const float e = (row_valid && m_new != -INFINITY) ? expf(sc - m_new) : 0.0f;
++                const float psum = dsa_sum16(e);
++                const float factor = (soft_max[jj] == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(soft_max[jj] - m_new);
++                soft_den[jj] = fmaf(soft_den[jj], factor, psum);
++                soft_max[jj] = m_new;
++                if (l16 == 0) softmax_rescale[head] = factor;
++                probs[head * kDsaProbPitch + l16] = static_cast<_Float16>(e);
++            }
++            else
++            {
++                if (l16 == 0) softmax_rescale[head] = 0.0f;
++                probs[head * kDsaProbPitch + l16] = static_cast<_Float16>(0.0f);
++            }
++        }
++        dsa_lds_barrier();
++
++        {
++            const dsa_h16_t cols[4] = {
++                col_even, col_odd, dsa_swap_halves(col_even), dsa_swap_halves(col_odd)
++            };
++            #pragma unroll
++            for (uint32_t hb = 0; hb < kHeadBlocks; ++hb)
++            {
++                const dsa_h16_t pa = dsa_lds_h16(&probs[(16u * hb + l16) * kDsaProbPitch]);
++                float factor[8];
++                #pragma unroll
++                for (uint32_t e = 0; e < 8; ++e)
++                    factor[e] = softmax_rescale[16u * hb + 2u * e + h];
++                #pragma unroll
++                for (uint32_t c = 0; c < 4; ++c)
++                {
++                    #pragma unroll
++                    for (uint32_t e = 0; e < 8; ++e)
++                        acc[4u * hb + c][e] *= factor[e];
++                    acc[4u * hb + c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
++                        pa, cols[c], acc[4u * hb + c]);
++                }
++            }
++        }
++        dsa_lds_barrier();
++    }
++
++    // Store partial (m, l) and raw FP32 acc to workspace
++    if (l16 == 0)
++    {
++        #pragma unroll
++        for (uint32_t jj = 0; jj < kSoftPerHw; ++jj)
++        {
++            const uint32_t head = (kHeads > 16) ? (4u * wave + 2u * jj + h) : (2u * wave + h);
++            if (head < kHeads)
++            {
++                const size_t ml_off = ((size_t)(token * n_splits + sp) * kHeads + head) * 2u;
++                ws_ml[ml_off + 0] = soft_max[jj];
++                ws_ml[ml_off + 1] = soft_den[jj];
++            }
++        }
++    }
++
++    const uint32_t d_own   = 64u * wave + 32u * h        + 2u * l16;
++    const uint32_t d_other = 64u * wave + 32u * (1u - h) + 2u * l16;
++    #pragma unroll
++    for (uint32_t hb = 0; hb < kHeadBlocks; ++hb)
++    {
++        #pragma unroll 1
++        for (uint32_t e = 0; e < 8; ++e)
++        {
++            if (16u * hb + 2u * e >= kHeads) break;
++            const uint32_t head = 16u * hb + 2u * e + h;
++            float v[4];
++            #pragma unroll
++            for (uint32_t c = 0; c < 4; ++c)
++            {
++                v[c] = acc[4u * hb + c][0];
++                acc[4u * hb + c] = __builtin_shufflevector(
++                    acc[4u * hb + c], acc[4u * hb + c], 1, 2, 3, 4, 5, 6, 7, 0);
++            }
++            const size_t base = ((size_t)(token * n_splits + sp) * kHeads + head) * kDsaDim;
++            *reinterpret_cast<float2*>(ws_acc + base + d_own)   = make_float2(v[0], v[1]);
++            *reinterpret_cast<float2*>(ws_acc + base + d_other) = make_float2(v[2], v[3]);
++        }
++    }
++}
++
++template <int kHeads>
++__global__ __launch_bounds__(256)
++void rocm_dsa_attn_decode_combine_kernel
++(
++    const float* __restrict__ ws_ml,             // (R, n_splits, kHeads, 2)
++    const float* __restrict__ ws_acc,            // (R, n_splits, kHeads, 512)
++    const float* __restrict__ sinks,             // (kHeads,) or nullptr
++    const float* __restrict__ derot_inv_freq,    // (32,) negated or nullptr
++    _Float16*    __restrict__ out,
++    uint32_t R,
++    uint32_t n_splits,
++    uint32_t q_pos0,
++    uint32_t hpg
++)
++{
++    const uint32_t r    = blockIdx.x;
++    const uint32_t head = blockIdx.y;
++    const uint32_t tid  = threadIdx.x;           // 0..255 -> dims 2*tid, 2*tid+1
++
++    float m_run = (sinks != nullptr) ? sinks[head] : -INFINITY;
++    float l_run = (sinks != nullptr) ? 1.0f : 0.0f;
++    float acc0 = 0.0f, acc1 = 0.0f;
++
++    for (uint32_t sp = 0; sp < n_splits; ++sp)
++    {
++        const size_t row_id = (size_t)(r * n_splits + sp) * kHeads + head;
++        const float2 ml = *reinterpret_cast<const float2*>(ws_ml + row_id * 2u);
++        if (ml.x == -INFINITY || ml.y == 0.0f) continue;
++
++        const float2 a = *reinterpret_cast<const float2*>(ws_acc + row_id * kDsaDim + 2u * tid);
++        const float m_new = fmaxf(m_run, ml.x);
++        const float alpha = (m_run == -INFINITY) ? 0.0f : expf(m_run - m_new);
++        const float beta  = expf(ml.x - m_new);
++        l_run = fmaf(l_run, alpha, ml.y * beta);
++        acc0  = fmaf(acc0,  alpha, a.x * beta);
++        acc1  = fmaf(acc1,  alpha, a.y * beta);
++        m_run = m_new;
++    }
++
++    const float inv_den = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
++    float v0 = acc0 * inv_den;
++    float v1 = acc1 * inv_den;
++
++    // Uniform wave 7 (tid 224..255 -> dims 448..511): fused eq. 26 de-rotation
++    if (derot_inv_freq != nullptr && tid >= 224u)
++    {
++        const float th = derot_inv_freq[tid - 224u] * static_cast<float>(q_pos0 + r);
++        const float c = cosf(th);
++        const float s = sinf(th);
++        const float r0 = v0, i0 = v1;
++        v0 = r0 * c - i0 * s;
++        v1 = i0 * c + r0 * s;
++    }
++
++    size_t base;
++    if (hpg > 0u)
++        base = ((size_t)(head / hpg) * R * hpg + (size_t)r * hpg + (head % hpg)) * kDsaDim;
++    else
++        base = ((size_t)r * kHeads + head) * kDsaDim;
++    *reinterpret_cast<dsa_h2_t*>(out + base + 2u * tid) =
++        dsa_h2_t{static_cast<_Float16>(v0), static_cast<_Float16>(v1)};
++}
++
++// RDNA 3.5 WMMA Indexer Scorer (Prefill, waves_per_eu(10)): 16 waves = 512 threads, 256 keys x 32 queries per block.
+ // Directly consumes FP16 q_idx (R, 32, 128), weights (R, 32), paged/contiguous FP16 k_idx (T, 128).
+ constexpr uint32_t kIdxWmmaWaves  = 16;
+ constexpr uint32_t kIdxWmmaKeys   = 16 * kIdxWmmaWaves; // 256 keys per block
+@@ -484,8 +925,6 @@ void rocm_dsa_indexer_prefill_kernel
+         float    out_sh[16][kIdxWmmaKeys + 1];
+     } sh;
+ 
+-    // 512 threads load 32 tokens x 128 dims of 1 head: each thread loads 1 uint4 (8 fp16s) per 16-tok half!
+-    // 16 tokens * (128 / 8) = 256 uint4s -> 2 threads per 16-tok? Wait: 32 * 16 = 512 uint4s = 1 uint4 per thread!
+     const uint32_t q_row = tid >> 4;          // 0..31
+     const uint32_t q_dim = (tid & 15u) << 3;  // 0, 8, ..., 120
+ 
+@@ -499,7 +938,6 @@ void rocm_dsa_indexer_prefill_kernel
+ 
+     *reinterpret_cast<uint4*>(&sh.q_sh[0][q_row * kIdxQPitch + q_dim]) = load_q(0u);
+ 
+-    // Load this wave's 16 keys (each 128 fp16) ONCE into registers a[0..7]
+     IdxFrag a[kIdxSteps];
+     {
+         const uint32_t k_log = tile_c + warp * 16u + l16;
+@@ -567,7 +1005,6 @@ void rocm_dsa_indexer_prefill_kernel
+         __syncthreads();
+     }
+ 
+-    // Coalesced store via LDS transpose with causal masking
+     const uint32_t comp_off = warp * 16u + h_half;
+     #pragma unroll
+     for (uint32_t tt = 0; tt < 2; ++tt)
+@@ -595,6 +1032,125 @@ void rocm_dsa_indexer_prefill_kernel
+     }
+ }
+ 
++// ============================================================================
++// RDNA 3.5 WMMA Decode "fewq" Indexer Scorer (R = 1..16, H_i = 32, D_i = 128):
++//   - 8 waves = 256 threads, 128 keys/block (16 keys per wave), 1 query row/block
++//   - Heads (32) as WMMA M dim -> ZERO head loop, ZERO LDS transpose, ONE __shfl_xor(16)
++//   - Q[r, 32, 128] (8.5 KiB) cached once in LDS, streamed against 16 keys/wave
++// ============================================================================
++constexpr uint32_t kIdxDecWaves = 8;
++constexpr uint32_t kIdxDecKeys  = 16 * kIdxDecWaves;    // 128 keys per block
++
++__global__ __launch_bounds__(32 * kIdxDecWaves)
++__attribute__((amdgpu_waves_per_eu(10)))
++void rocm_dsa_indexer_decode_kernel
++(
++    const _Float16* __restrict__ q_idx,       // (R, 32, 128)
++    const _Float16* __restrict__ weights,     // (R, 32)
++    const _Float16* __restrict__ k_idx,       // (total_rows, 128)
++    const int32_t*  __restrict__ block_table, // (npr,) or nullptr
++    _Float16*       __restrict__ scores,      // (R, S_stride)
++    uint32_t R,
++    uint32_t T,
++    uint32_t S_stride,
++    uint32_t q_pos0,
++    uint32_t compress_rate,
++    uint32_t bound_max,
++    uint32_t epp,
++    float    scale
++)
++{
++    constexpr uint32_t kHeads = 32;
++    const uint32_t tile_c = blockIdx.x * kIdxDecKeys;
++    const uint32_t r      = blockIdx.y;
++    const uint32_t tid    = threadIdx.x;
++    const uint32_t warp   = tid >> 5;
++    const uint32_t lane   = tid & 31u;
++    const uint32_t l16    = lane & 15u;
++    const uint32_t h_half = lane >> 4;
++    if (tile_c >= T || r >= R) return;
++
++    const uint32_t vraw = (q_pos0 + r + 1u) / compress_rate;
++    const uint32_t vis  = (vraw < bound_max) ? vraw : bound_max;
++    if (tile_c >= vis)
++    {
++        if (tid < kIdxDecKeys && tile_c + tid < T)
++            scores[(size_t)r * S_stride + tile_c + tid] = static_cast<_Float16>(-INFINITY);
++        return;
++    }
++
++    __shared__ __attribute__((aligned(16))) _Float16 q_sh[kHeads][kIdxQPitch];
++    __shared__ float w_sh[kHeads];
++
++    // Cooperative load Q[r, 32, 128] = 512 uint4s across 256 threads (2 uint4s/thread)
++    const _Float16* q_base = q_idx + (size_t)r * (kHeads * kIdxDim);
++    #pragma unroll
++    for (uint32_t pass = 0; pass < 2; ++pass)
++    {
++        const uint32_t idx = pass * 256u + tid;
++        const uint32_t hd  = idx >> 4;         // 0..31
++        const uint32_t dm  = (idx & 15u) << 3; // 0, 8, ..., 120
++        *reinterpret_cast<uint4*>(&q_sh[hd][dm]) =
++            *reinterpret_cast<const uint4*>(q_base + hd * kIdxDim + dm);
++    }
++    if (tid < kHeads)
++        w_sh[tid] = static_cast<float>(weights[(size_t)r * kHeads + tid]) * scale;
++    __syncthreads();
++
++    const uint32_t k_log = tile_c + warp * 16u + l16;
++    const _Float16* kptr = nullptr;
++    if (k_log < vis)
++    {
++        const size_t phys = (epp > 0u && block_table != nullptr)
++            ? ((size_t)block_table[k_log / epp] * epp + (k_log % epp))
++            : (size_t)k_log;
++        kptr = k_idx + phys * kIdxDim;
++    }
++
++    // A = Q[0..15 / 16..31], B = K[16 keys] -> c[e] = dot(Q[2*e + h_half], K[l16])
++    dsa_f8_t c0 = {};
++    dsa_f8_t c1 = {};
++    const _Float16* qa0_row = q_sh[l16];
++    const _Float16* qa1_row = q_sh[16u + l16];
++    #pragma unroll
++    for (uint32_t s = 0; s < kIdxSteps; ++s)
++    {
++        IdxFrag kb;
++        if (kptr != nullptr)
++        {
++            kb.u[0] = reinterpret_cast<const uint4*>(kptr + s * 16u)[0];
++            kb.u[1] = reinterpret_cast<const uint4*>(kptr + s * 16u)[1];
++        }
++        else
++        {
++            kb.u[0] = make_uint4(0u, 0u, 0u, 0u);
++            kb.u[1] = make_uint4(0u, 0u, 0u, 0u);
++        }
++        IdxFrag qa0, qa1;
++        qa0.u[0] = reinterpret_cast<const uint4*>(qa0_row + s * 16u)[0];
++        qa0.u[1] = reinterpret_cast<const uint4*>(qa0_row + s * 16u)[1];
++        c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa0.f, kb.f, c0);
++        qa1.u[0] = reinterpret_cast<const uint4*>(qa1_row + s * 16u)[0];
++        qa1.u[1] = reinterpret_cast<const uint4*>(qa1_row + s * 16u)[1];
++        c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa1.f, kb.f, c1);
++    }
++
++    float acc = 0.0f;
++    #pragma unroll
++    for (uint32_t e = 0; e < 8; ++e)
++    {
++        acc = fmaf(fmaxf(c0[e], 0.0f), w_sh[2u * e + h_half], acc);
++        acc = fmaf(fmaxf(c1[e], 0.0f), w_sh[16u + 2u * e + h_half], acc);
++    }
++    acc += __shfl_xor(acc, 16);
++
++    if (h_half == 0 && k_log < T)
++    {
++        const float val = (k_log < vis) ? acc : -INFINITY;
++        scores[(size_t)r * S_stride + k_log] = static_cast<_Float16>(val);
++    }
++}
++
+ #if defined(__HIP_DEVICE_COMPILE__)
+ #pragma clang attribute pop
+ #endif
+@@ -630,7 +1186,7 @@ void rocm_dsa_attn_prefill
+     TORCH_CHECK(q.dim() == 3 && q.size(2) == 512, "rocm_dsa_attn_prefill: q must be (R, H, 512)");
+     const int64_t R = q.size(0);
+     const int64_t H = q.size(1);
+-    TORCH_CHECK(H == 16 || H == 32, "rocm_dsa_attn_prefill: H must be 16 or 32");
++    TORCH_CHECK(H == 16 || H == 24 || H == 32, "rocm_dsa_attn_prefill: H must be 16, 24, or 32");
+     TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.scalar_type() == at::kHalf,
+                 "rocm_dsa_attn_prefill: out must be contiguous CUDA fp16");
+     if (R == 0) return;
+@@ -659,6 +1215,7 @@ void rocm_dsa_attn_prefill
+     const at::cuda::OptionalCUDAGuard device_guard(q.device());
+     hipStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+ 
++    const uint32_t cr = (uint32_t)(compress_rate > 0 ? compress_rate : 1);
+     if (H == 32)
+     {
+         hipLaunchKernelGGL(
+@@ -674,8 +1231,24 @@ void rocm_dsa_attn_prefill
+             reinterpret_cast<_Float16*>(out.data_ptr()),
+             (uint32_t)R, K_pad, (uint32_t)k_len, (uint32_t)win_len, (uint32_t)pool_len,
+             (uint32_t)q_pos0, (uint32_t)win_floor, (uint32_t)ring_beg,
+-            (uint32_t)page_size, (uint32_t)(compress_rate > 0 ? compress_rate : 1),
+-            (float)scale, (uint32_t)hpg);
++            (uint32_t)page_size, cr, (float)scale, (uint32_t)hpg);
++    }
++    else if (H == 24)
++    {
++        hipLaunchKernelGGL(
++            (rocm_dsa_attn_prefill_kernel<24, 6>),
++            dim3((uint32_t)R), dim3(256), 0, stream,
++            reinterpret_cast<const _Float16*>(q.data_ptr()),
++            reinterpret_cast<const _Float16*>(ring.data_ptr()),
++            reinterpret_cast<const _Float16*>(kv_chunk.data_ptr()),
++            reinterpret_cast<const _Float16*>(pool_c.data_ptr()),
++            reinterpret_cast<const _Float16*>(pool_r.data_ptr()),
++            block_table.data_ptr<int32_t>(),
++            idx_ptr, sinks_ptr, derot_ptr,
++            reinterpret_cast<_Float16*>(out.data_ptr()),
++            (uint32_t)R, K_pad, (uint32_t)k_len, (uint32_t)win_len, (uint32_t)pool_len,
++            (uint32_t)q_pos0, (uint32_t)win_floor, (uint32_t)ring_beg,
++            (uint32_t)page_size, cr, (float)scale, (uint32_t)hpg);
+     }
+     else
+     {
+@@ -692,8 +1265,181 @@ void rocm_dsa_attn_prefill
+             reinterpret_cast<_Float16*>(out.data_ptr()),
+             (uint32_t)R, K_pad, (uint32_t)k_len, (uint32_t)win_len, (uint32_t)pool_len,
+             (uint32_t)q_pos0, (uint32_t)win_floor, (uint32_t)ring_beg,
+-            (uint32_t)page_size, (uint32_t)(compress_rate > 0 ? compress_rate : 1),
+-            (float)scale, (uint32_t)hpg);
++            (uint32_t)page_size, cr, (float)scale, (uint32_t)hpg);
++    }
++    C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
++
++void rocm_dsa_attn_decode
++(
++    const at::Tensor& q,
++    const at::Tensor& ring,
++    const at::Tensor& kv_chunk,
++    const at::Tensor& pool_c,
++    const at::Tensor& pool_r,
++    const at::Tensor& block_table,
++    const c10::optional<at::Tensor>& indices,
++    const c10::optional<at::Tensor>& sinks,
++    const c10::optional<at::Tensor>& derot_inv_freq,
++    at::Tensor& ws_ml,
++    at::Tensor& ws_acc,
++    at::Tensor& out,
++    int64_t k_len,
++    int64_t win_len,
++    int64_t pool_len,
++    int64_t q_pos0,
++    int64_t win_floor,
++    int64_t ring_beg,
++    int64_t page_size,
++    int64_t compress_rate,
++    double scale,
++    int64_t hpg
++)
++{
++    TORCH_CHECK(q.is_cuda() && q.is_contiguous() && q.scalar_type() == at::kHalf,
++                "rocm_dsa_attn_decode: q must be contiguous CUDA fp16");
++    TORCH_CHECK(q.dim() == 3 && q.size(2) == 512, "rocm_dsa_attn_decode: q must be (R, H, 512)");
++    const int64_t R = q.size(0);
++    const int64_t H = q.size(1);
++    TORCH_CHECK(H == 16 || H == 24 || H == 32, "rocm_dsa_attn_decode: H must be 16, 24, or 32");
++    TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.scalar_type() == at::kHalf,
++                "rocm_dsa_attn_decode: out must be contiguous CUDA fp16");
++    if (R == 0) return;
++
++    const int32_t* idx_ptr = nullptr;
++    uint32_t K_pad = 32u;
++    if (indices.has_value() && indices.value().defined())
++    {
++        const at::Tensor& it = indices.value();
++        TORCH_CHECK(it.is_cuda() && it.is_contiguous() && it.scalar_type() == at::kInt,
++                    "rocm_dsa_attn_decode: indices must be contiguous int32");
++        TORCH_CHECK(k_len <= (int64_t)kDsaMaxTopk, "rocm_dsa_attn_decode: k_len > 512");
++        idx_ptr = it.data_ptr<int32_t>();
++        K_pad = (uint32_t)it.size(1);
++    }
++    else
++    {
++        TORCH_CHECK(pool_len <= (int64_t)kDsaMaxTopk, "rocm_dsa_attn_decode: dense pool_len > 512");
++    }
++
++    const uint32_t cr = (uint32_t)(compress_rate > 0 ? compress_rate : 1);
++    const int64_t max_win_raw = (win_len > 0) ? (q_pos0 + R - win_floor) : 0;
++    const int64_t max_win = (max_win_raw <= 0) ? 0 : (max_win_raw < win_len ? max_win_raw : win_len);
++    const int64_t max_comp = (idx_ptr != nullptr)
++        ? k_len
++        : std::min<int64_t>((q_pos0 + R) / cr, pool_len);
++    const int64_t est_tiles = (max_win + 15) / 16 + (max_comp + 15) / 16;
++
++    const int64_t cap_ml  = ws_ml.defined()  ? (ws_ml.numel()  / (R * H * 2))   : 0;
++    const int64_t cap_acc = ws_acc.defined() ? (ws_acc.numel() / (R * H * 512)) : 0;
++    const int64_t max_ws_splits = std::min<int64_t>(cap_ml, cap_acc);
++
++    // Choose split count to saturate ~40 CUs with zero permanently empty splits
++    int64_t n_splits = 1;
++    if (est_tiles > 2 && max_ws_splits >= 2)
++    {
++        const int64_t target_splits = std::min<int64_t>(
++            std::min<int64_t>((40 + R - 1) / R, 16),
++            std::min<int64_t>(est_tiles, max_ws_splits));
++        if (target_splits >= 2)
++        {
++            const int64_t tps = (est_tiles + target_splits - 1) / target_splits;
++            n_splits = (est_tiles + tps - 1) / tps;
++        }
++    }
++
++    // Single-launch zero-scratch fastpath for tiny contexts / short windows
++    if (n_splits <= 1)
++    {
++        rocm_dsa_attn_prefill(
++            q, ring, kv_chunk, pool_c, pool_r, block_table,
++            indices, sinks, derot_inv_freq, out,
++            k_len, win_len, pool_len, q_pos0, win_floor, ring_beg,
++            page_size, compress_rate, scale, hpg);
++        return;
++    }
++
++    TORCH_CHECK(ws_ml.is_cuda() && ws_ml.is_contiguous() && ws_ml.scalar_type() == at::kFloat,
++                "rocm_dsa_attn_decode: ws_ml must be contiguous CUDA fp32");
++    TORCH_CHECK(ws_acc.is_cuda() && ws_acc.is_contiguous() && ws_acc.scalar_type() == at::kFloat,
++                "rocm_dsa_attn_decode: ws_acc must be contiguous CUDA fp32");
++
++    const float* sinks_ptr = (sinks.has_value() && sinks.value().defined())
++        ? sinks.value().data_ptr<float>() : nullptr;
++    const float* derot_ptr = (derot_inv_freq.has_value() && derot_inv_freq.value().defined())
++        ? derot_inv_freq.value().data_ptr<float>() : nullptr;
++
++    const at::cuda::OptionalCUDAGuard device_guard(q.device());
++    hipStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    dim3 grid_s((uint32_t)R, (uint32_t)n_splits);
++    dim3 grid_c((uint32_t)R, (uint32_t)H);
++
++    if (H == 32)
++    {
++        hipLaunchKernelGGL(
++            (rocm_dsa_attn_decode_split_kernel<32, 6>),
++            grid_s, dim3(256), 0, stream,
++            reinterpret_cast<const _Float16*>(q.data_ptr()),
++            reinterpret_cast<const _Float16*>(ring.data_ptr()),
++            reinterpret_cast<const _Float16*>(kv_chunk.data_ptr()),
++            reinterpret_cast<const _Float16*>(pool_c.data_ptr()),
++            reinterpret_cast<const _Float16*>(pool_r.data_ptr()),
++            block_table.data_ptr<int32_t>(), idx_ptr,
++            ws_ml.data_ptr<float>(), ws_acc.data_ptr<float>(),
++            K_pad, (uint32_t)k_len, (uint32_t)win_len, (uint32_t)pool_len,
++            (uint32_t)q_pos0, (uint32_t)win_floor, (uint32_t)ring_beg,
++            (uint32_t)page_size, cr, (float)scale);
++        hipLaunchKernelGGL(
++            (rocm_dsa_attn_decode_combine_kernel<32>),
++            grid_c, dim3(256), 0, stream,
++            ws_ml.data_ptr<float>(), ws_acc.data_ptr<float>(),
++            sinks_ptr, derot_ptr, reinterpret_cast<_Float16*>(out.data_ptr()),
++            (uint32_t)R, (uint32_t)n_splits, (uint32_t)q_pos0, (uint32_t)hpg);
++    }
++    else if (H == 24)
++    {
++        hipLaunchKernelGGL(
++            (rocm_dsa_attn_decode_split_kernel<24, 6>),
++            grid_s, dim3(256), 0, stream,
++            reinterpret_cast<const _Float16*>(q.data_ptr()),
++            reinterpret_cast<const _Float16*>(ring.data_ptr()),
++            reinterpret_cast<const _Float16*>(kv_chunk.data_ptr()),
++            reinterpret_cast<const _Float16*>(pool_c.data_ptr()),
++            reinterpret_cast<const _Float16*>(pool_r.data_ptr()),
++            block_table.data_ptr<int32_t>(), idx_ptr,
++            ws_ml.data_ptr<float>(), ws_acc.data_ptr<float>(),
++            K_pad, (uint32_t)k_len, (uint32_t)win_len, (uint32_t)pool_len,
++            (uint32_t)q_pos0, (uint32_t)win_floor, (uint32_t)ring_beg,
++            (uint32_t)page_size, cr, (float)scale);
++        hipLaunchKernelGGL(
++            (rocm_dsa_attn_decode_combine_kernel<24>),
++            grid_c, dim3(256), 0, stream,
++            ws_ml.data_ptr<float>(), ws_acc.data_ptr<float>(),
++            sinks_ptr, derot_ptr, reinterpret_cast<_Float16*>(out.data_ptr()),
++            (uint32_t)R, (uint32_t)n_splits, (uint32_t)q_pos0, (uint32_t)hpg);
++    }
++    else
++    {
++        hipLaunchKernelGGL(
++            (rocm_dsa_attn_decode_split_kernel<16, 8>),
++            grid_s, dim3(256), 0, stream,
++            reinterpret_cast<const _Float16*>(q.data_ptr()),
++            reinterpret_cast<const _Float16*>(ring.data_ptr()),
++            reinterpret_cast<const _Float16*>(kv_chunk.data_ptr()),
++            reinterpret_cast<const _Float16*>(pool_c.data_ptr()),
++            reinterpret_cast<const _Float16*>(pool_r.data_ptr()),
++            block_table.data_ptr<int32_t>(), idx_ptr,
++            ws_ml.data_ptr<float>(), ws_acc.data_ptr<float>(),
++            K_pad, (uint32_t)k_len, (uint32_t)win_len, (uint32_t)pool_len,
++            (uint32_t)q_pos0, (uint32_t)win_floor, (uint32_t)ring_beg,
++            (uint32_t)page_size, cr, (float)scale);
++        hipLaunchKernelGGL(
++            (rocm_dsa_attn_decode_combine_kernel<16>),
++            grid_c, dim3(256), 0, stream,
++            ws_ml.data_ptr<float>(), ws_acc.data_ptr<float>(),
++            sinks_ptr, derot_ptr, reinterpret_cast<_Float16*>(out.data_ptr()),
++            (uint32_t)R, (uint32_t)n_splits, (uint32_t)q_pos0, (uint32_t)hpg);
+     }
+     C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+@@ -746,3 +1492,52 @@ void rocm_dsa_indexer_prefill
+         (uint32_t)bound_max, (uint32_t)epp, (float)scale);
+     C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
++
++void rocm_dsa_indexer_decode
++(
++    const at::Tensor& q_idx,
++    const at::Tensor& weights,
++    const at::Tensor& k_idx,
++    const c10::optional<at::Tensor>& block_table,
++    at::Tensor& scores,
++    int64_t q_pos0,
++    int64_t compress_rate,
++    int64_t bound_max,
++    int64_t epp,
++    double scale
++)
++{
++    TORCH_CHECK(q_idx.is_cuda() && q_idx.is_contiguous() && q_idx.scalar_type() == at::kHalf,
++                "rocm_dsa_indexer_decode: q_idx must be contiguous CUDA fp16");
++    TORCH_CHECK(q_idx.dim() == 3 && q_idx.size(1) == 32 && q_idx.size(2) == 128,
++                "rocm_dsa_indexer_decode: q_idx must be (R, 32, 128)");
++    TORCH_CHECK(weights.is_cuda() && weights.is_contiguous() && weights.scalar_type() == at::kHalf,
++                "rocm_dsa_indexer_decode: weights must be contiguous CUDA fp16");
++    TORCH_CHECK(k_idx.is_cuda() && k_idx.is_contiguous() && k_idx.scalar_type() == at::kHalf,
++                "rocm_dsa_indexer_decode: k_idx must be contiguous CUDA fp16");
++    TORCH_CHECK(scores.is_cuda() && scores.is_contiguous() && scores.scalar_type() == at::kHalf,
++                "rocm_dsa_indexer_decode: scores must be contiguous CUDA fp16");
++    const uint32_t R = (uint32_t)q_idx.size(0);
++    const int32_t* bt_ptr = (block_table.has_value() && block_table.value().defined())
++        ? block_table.value().data_ptr<int32_t>() : nullptr;
++    const uint32_t T = (bt_ptr == nullptr) ? (uint32_t)k_idx.size(0) : (uint32_t)bound_max;
++    const uint32_t S_stride = (uint32_t)scores.size(1);
++    if (R == 0 || T == 0) return;
++
++    const at::cuda::OptionalCUDAGuard device_guard(q_idx.device());
++    hipStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    dim3 grid((T + kIdxDecKeys - 1u) / kIdxDecKeys, R);
++    hipLaunchKernelGGL(
++        rocm_dsa_indexer_decode_kernel,
++        grid, dim3(32 * kIdxDecWaves), 0, stream,
++        reinterpret_cast<const _Float16*>(q_idx.data_ptr()),
++        reinterpret_cast<const _Float16*>(weights.data_ptr()),
++        reinterpret_cast<const _Float16*>(k_idx.data_ptr()),
++        bt_ptr,
++        reinterpret_cast<_Float16*>(scores.data_ptr()),
++        R, T, S_stride, (uint32_t)q_pos0,
++        (uint32_t)(compress_rate > 0 ? compress_rate : 1),
++        (uint32_t)bound_max, (uint32_t)epp, (float)scale);
++    C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
+diff --git a/exllamav3/exllamav3_ext/rocm/dsa_wmma_rdna.cuh b/exllamav3/exllamav3_ext/rocm/dsa_wmma_rdna.cuh
+index dce98c5b..3ff99761 100644
+--- a/exllamav3/exllamav3_ext/rocm/dsa_wmma_rdna.cuh
++++ b/exllamav3/exllamav3_ext/rocm/dsa_wmma_rdna.cuh
+@@ -5,7 +5,7 @@
+ 
+ void rocm_dsa_attn_prefill
+ (
+-    const at::Tensor& q,               // (R, H, 512) fp16, H in {16, 32}
++    const at::Tensor& q,               // (R, H, 512) fp16, H in {16, 24, 32}
+     const at::Tensor& ring,            // (ring_rows, 512) fp16 (unused if win_len == 0 or win_floor >= q_pos0)
+     const at::Tensor& kv_chunk,        // (R, 512) fp16
+     const at::Tensor& pool_c,          // (total_pool_rows, 448) fp16
+@@ -27,6 +27,32 @@ void rocm_dsa_attn_prefill
+     int64_t hpg
+ );
+ 
++void rocm_dsa_attn_decode
++(
++    const at::Tensor& q,               // (R, H, 512) fp16, H in {16, 24, 32}
++    const at::Tensor& ring,            // (ring_rows, 512) fp16
++    const at::Tensor& kv_chunk,        // (R, 512) fp16
++    const at::Tensor& pool_c,          // (total_pool_rows, 448) fp16
++    const at::Tensor& pool_r,          // (total_pool_rows, 64) fp16
++    const at::Tensor& block_table,     // (1, npr) or (npr,) int32
++    const c10::optional<at::Tensor>& indices,  // (R, K_pad) int32 or None (dense pool)
++    const c10::optional<at::Tensor>& sinks,    // (H,) fp32 or None
++    const c10::optional<at::Tensor>& derot_inv_freq, // (32,) fp32 negated or None
++    at::Tensor& ws_ml,                 // scratch fp32: >= R * max_splits * H * 2
++    at::Tensor& ws_acc,                // scratch fp32: >= R * max_splits * H * 512
++    at::Tensor& out,                   // (groups, R, hpg*512) fp16 if hpg > 0 else (R, H, 512) fp16
++    int64_t k_len,
++    int64_t win_len,
++    int64_t pool_len,
++    int64_t q_pos0,
++    int64_t win_floor,
++    int64_t ring_beg,
++    int64_t page_size,
++    int64_t compress_rate,
++    double scale,
++    int64_t hpg
++);
++
+ void rocm_dsa_indexer_prefill
+ (
+     const at::Tensor& q_idx,           // (R, 32, 128) fp16
+@@ -40,3 +66,17 @@ void rocm_dsa_indexer_prefill
+     int64_t epp,
+     double scale
+ );
++
++void rocm_dsa_indexer_decode
++(
++    const at::Tensor& q_idx,           // (R, 32, 128) fp16
++    const at::Tensor& weights,         // (R, 32) fp16
++    const at::Tensor& k_idx,           // (total_rows, 128) fp16
++    const c10::optional<at::Tensor>& block_table, // (1, npr) or (npr,) int32 or None
++    at::Tensor& scores,                // (R, S_stride) fp16
++    int64_t q_pos0,
++    int64_t compress_rate,
++    int64_t bound_max,
++    int64_t epp,
++    double scale
++);
+diff --git a/exllamav3/model/model_tp_fn.py b/exllamav3/model/model_tp_fn.py
+index 1cb7e44b..0f0ee2e2 100644
+--- a/exllamav3/model/model_tp_fn.py
++++ b/exllamav3/model/model_tp_fn.py
+@@ -349,13 +349,14 @@ def mp_model_forward(
+     if stream_hash:
+         local_context["_hash_passes"] = local_context.get("_hash_passes", 0) + 1
+ 
+-    dec_keep_from = params.get("decoder_keep_from") if (prefill and not warmup and single_idx is None) else None
++    dec_keep_from = params.get("decoder_keep_from") if (prefill and not warmup and single_idx is None and not params.get("nc_chunk")) else None
+     dec_replay_layer = int(params.get("decoder_replay_layer", 20)) if dec_keep_from else None
+     _dec_rs_saved = None
+     _dec_hc_saved = None
++    _dec_ids_saved = None
+ 
+     def _dec_restore():
+-        nonlocal _dec_rs_saved, _dec_hc_saved
++        nonlocal _dec_rs_saved, _dec_hc_saved, _dec_ids_saved
+         if _dec_rs_saved is not None:
+             _r0, _orig_pos, _orig_wshift = _dec_rs_saved
+             _r0.position = _orig_pos
+@@ -364,6 +365,11 @@ def mp_model_forward(
+         if _dec_hc_saved is not None:
+             params["hc_pre"] = _dec_hc_saved
+             _dec_hc_saved = None
++        if _dec_ids_saved is not None:
++            params["input_ids"] = _dec_ids_saved
++            _dec_ids_saved = None
++            for _pk in [k for k in list(params.keys()) if isinstance(k, tuple) and len(k) == 2 and k[0] == "_vl_rows"]:
++                params.pop(_pk, None)
+         params.pop("decoder_ring_target_beg", None)
+         params.pop("decoder_win_floor", None)
+ 
+@@ -406,6 +412,12 @@ def mp_model_forward(
+                         x = x[:, _skip:].contiguous()
+                         if _dec_hc_saved is not None:
+                             params["hc_pre"] = _dec_hc_saved[:, _skip:].contiguous()
++                        _orig_ids = params.get("input_ids")
++                        if _orig_ids is not None and _orig_ids.ndim >= 2 and _orig_ids.shape[1] == _seq:
++                            _dec_ids_saved = _orig_ids
++                            params["input_ids"] = _orig_ids[:, _skip:].contiguous()
++                            for _pk in [k for k in list(params.keys()) if isinstance(k, tuple) and len(k) == 2 and k[0] == "_vl_rows"]:
++                                params.pop(_pk, None)
+                         _sh_slot = params.get("dsv4_shared", {}).get(_r0.slot)
+                         if _sh_slot is not None:
+                             _sh_slot.pop("topk", None)
+diff --git a/exllamav3/modules/attention_fn/bc_dsa.py b/exllamav3/modules/attention_fn/bc_dsa.py
+index 9ce3b697..81f67f7b 100644
+--- a/exllamav3/modules/attention_fn/bc_dsa.py
++++ b/exllamav3/modules/attention_fn/bc_dsa.py
+@@ -26,6 +26,7 @@ decline per-layer; build failures raise with EXL3_BC_DSA_DEBUG=1, else decline.
+ 
+ bc_dsa_enable = os.environ.get("EXL3_BC_DSA", "1") != "0"
+ _bc_debug = os.environ.get("EXL3_BC_DSA_DEBUG", "0") != "0"
++_rocm_dsa_wmma = os.environ.get("EXL3_ROCM_DSA_WMMA", "1") != "0" and getattr(torch.version, "hip", None) is not None
+ 
+ MAX_QLEN = 16
+ MAX_S = 16        # tokens per job per batched step; must match BC_DSV4BatchAttention::MAX_S
+@@ -250,6 +251,24 @@ class BCDsa:
+                 int(m.q_a.inner.block_n), int(m.q_a.inner.block_k),
+                 bool(woa_info["ue8m0"]),
+             )
++        self.use_rocm_hip_attn = (
++            _rocm_dsa_wmma
++            and self.is_fp8
++            and not self.pool_bits
++            and self.head_dim == 512
++            and self.rd == 64
++            and self.H in (16, 24, 32)
++            and (not (self.has_idx or self.has_shared_idx) or m.index_topk <= 512)
++            and hasattr(ext, "rocm_dsa_attn_decode")
++        )
++        self.use_rocm_hip_idx = (
++            _rocm_dsa_wmma
++            and self.is_fp8
++            and self.has_idx
++            and m.index_n_heads == 32
++            and m.index_head_dim == 128
++            and hasattr(ext, "rocm_dsa_indexer_decode")
++        )
+         self.scores_max = -(-cap // 128) * 128
+ 
+     def _pool_quant_args(self, kl, stage_shape, tag):
+@@ -304,72 +323,85 @@ class BCDsa:
+                 qidx_st = st((seq, Hi * Di), torch.half, "bcd_qidx")
+                 wts_st = st((seq_p, Hi), torch.half, "bcd_wts")
+                 scores_st = st((seq, self.scores_max), torch.half, "bcd_scores")
+-                scores_st.fill_(-float("inf"))   # stale region must stay -inf (topk scans full width)
+-                sig = {
+-                    "q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16", "scores": "*fp16:16",
+-                    "T": "i32", "R": "i32", "q_pos0": "i32", "bound_max": "i32",
+-                    "block_table": "*i32:16", "num_pages_per_row": "i32",
+-                } | {n: "constexpr" for n in (
+-                    "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
+-                    "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")}
+-                consts = dict(
+-                    H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
+-                    S_stride = self.scores_max, compress_rate = self.m_rate,
+-                    scale = Di ** -0.5 * Hi ** -0.5, BLOCK_N = 128,
+-                    SEQ = 1, MULTIROW = 0, EPP = self.epp, DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
+-                )
+-                k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2)
++                if not self.use_rocm_hip_idx:
++                    scores_st.fill_(-float("inf"))   # stale region must stay -inf (topk scans full width)
++                    sig = {
++                        "q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16", "scores": "*fp16:16",
++                        "T": "i32", "R": "i32", "q_pos0": "i32", "bound_max": "i32",
++                        "block_table": "*i32:16", "num_pages_per_row": "i32",
++                    } | {n: "constexpr" for n in (
++                        "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
++                        "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")}
++                    consts = dict(
++                        H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
++                        S_stride = self.scores_max, compress_rate = self.m_rate,
++                        scale = Di ** -0.5 * Hi ** -0.5, BLOCK_N = 128,
++                        SEQ = 1, MULTIROW = 0, EPP = self.epp, DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
++                    )
++                    k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2)
+ 
+         hb = -(-H // BLOCK_H)
+         # Split-decode partials: one backing per device sized for the largest slot, viewed to
+-        # this slot's rows.
+-        ws_ml = st((MAX_QLEN * hb * N_SPLITS * BLOCK_H * 2,), torch.float, "bcd_wsml")[:seq * hb * N_SPLITS * BLOCK_H * 2]
+-        ws_acc = st((MAX_QLEN * hb * N_SPLITS * BLOCK_H * D,), torch.float, "bcd_wsacc")[:seq * hb * N_SPLITS * BLOCK_H * D]
++        # this slot's rows (for native HIP decode, give seq=1 room for up to 16 splits within
++        # the exact same backing buffer — zero extra VRAM).
++        ws_cap_ml = MAX_QLEN * hb * N_SPLITS * BLOCK_H * 2
++        ws_cap_acc = MAX_QLEN * hb * N_SPLITS * BLOCK_H * D
++        if self.use_rocm_hip_attn:
++            need_rows = min(max(seq * N_SPLITS, 16), MAX_QLEN * N_SPLITS)
++            ws_ml_n = min(need_rows * H * 2, ws_cap_ml)
++            ws_acc_n = min(need_rows * H * D, ws_cap_acc)
++        else:
++            ws_ml_n = seq * hb * N_SPLITS * BLOCK_H * 2
++            ws_acc_n = seq * hb * N_SPLITS * BLOCK_H * D
++        ws_ml = st((ws_cap_ml,), torch.float, "bcd_wsml")[:ws_ml_n]
++        ws_acc = st((ws_cap_acc,), torch.float, "bcd_wsacc")[:ws_acc_n]
+         attn_out = st((G, seq, hpg * hd), torch.half, "bcd_aout")
+         woa_c = st((G, seq, self.o_lora), torch.half, "bcd_woac")
+         woa_t = st((seq, G * self.o_lora), torch.half, "bcd_woat")
+         woa_xh = st((G * seq, hpg * hd), torch.half, "bcd_woaxh")
+         y_st = st((seq, self.hidden), torch.float, "bcd_y")
+ 
+-        D_c = hd - self.rd
+-        kp = -(-self.module.index_topk // 32) * 32 if (self.has_idx or self.has_shared_idx) else 32
+-        sig_s = {
+-            "q": "*fp16:16", "ring": "*fp16:16", "kv_chunk": "*fp16:16",
+-            "pool_c": "*i32:16" if self.pool_bits else "*fp16:16",
+-            "pool_r": "*fp16:16", "block_table": "*i32:16", "indices": "*i32:16",
+-            "ws_ml": "*fp32:16", "ws_acc": "*fp32:16",
+-            "k_len": "i32", "win_len": "i32", "pool_len": "i32",
+-            "num_pages_per_row": "i32", "q_pos0": "i32", "win_floor": "i32", "ring_beg": "i32",
+-            "slot_ids": "i32", "ring_stride": "i32",
+-            "pool_s": "*fp16:16", "h32": "*fp16:16",
+-        } | {n: "constexpr" for n in (
+-            "H", "page_size", "D_c", "D_c_pad", "D_r", "K_pad", "compress_rate", "scale",
+-            "HAS_WINDOW", "DENSE_POOL", "BLOCK_H", "BLOCK_N", "BLOCK_W", "SEQ", "MULTIROW", "DEBUG_BOUNDS", "DEBUG_PAGES", "Q_SPLIT", "OUT_LATENT", "QC")}
+-        consts_s = dict(
+-            H = H, page_size = self.epp, D_c = D_c,
+-            D_c_pad = 1 << (D_c - 1).bit_length(), D_r = self.rd, K_pad = kp,
+-            compress_rate = self.m_rate, scale = self.module.sm_scale,
+-            HAS_WINDOW = True, DENSE_POOL = regime == 0,
+-            BLOCK_H = BLOCK_H, BLOCK_N = 32, BLOCK_W = 16,
+-            SEQ = 1, MULTIROW = 0, DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
+-            Q_SPLIT = 0, OUT_LATENT = 0, QC = self.pool_bits,
+-        )
+-        k_split = _compile_split(dev, sig_s, consts_s)
++        k_split = k_combine = None
++        if not self.use_rocm_hip_attn:
++            D_c = hd - self.rd
++            kp = -(-self.module.index_topk // 32) * 32 if (self.has_idx or self.has_shared_idx) else 32
++            sig_s = {
++                "q": "*fp16:16", "ring": "*fp16:16", "kv_chunk": "*fp16:16",
++                "pool_c": "*i32:16" if self.pool_bits else "*fp16:16",
++                "pool_r": "*fp16:16", "block_table": "*i32:16", "indices": "*i32:16",
++                "ws_ml": "*fp32:16", "ws_acc": "*fp32:16",
++                "k_len": "i32", "win_len": "i32", "pool_len": "i32",
++                "num_pages_per_row": "i32", "q_pos0": "i32", "win_floor": "i32", "ring_beg": "i32",
++                "slot_ids": "i32", "ring_stride": "i32",
++                "pool_s": "*fp16:16", "h32": "*fp16:16",
++            } | {n: "constexpr" for n in (
++                "H", "page_size", "D_c", "D_c_pad", "D_r", "K_pad", "compress_rate", "scale",
++                "HAS_WINDOW", "DENSE_POOL", "BLOCK_H", "BLOCK_N", "BLOCK_W", "SEQ", "MULTIROW", "DEBUG_BOUNDS", "DEBUG_PAGES", "Q_SPLIT", "OUT_LATENT", "QC")}
++            consts_s = dict(
++                H = H, page_size = self.epp, D_c = D_c,
++                D_c_pad = 1 << (D_c - 1).bit_length(), D_r = self.rd, K_pad = kp,
++                compress_rate = self.m_rate, scale = self.module.sm_scale,
++                HAS_WINDOW = True, DENSE_POOL = regime == 0,
++                BLOCK_H = BLOCK_H, BLOCK_N = 32, BLOCK_W = 16,
++                SEQ = 1, MULTIROW = 0, DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
++                Q_SPLIT = 0, OUT_LATENT = 0, QC = self.pool_bits,
++            )
++            k_split = _compile_split(dev, sig_s, consts_s)
+ 
+-        sig_c = {
+-            "ws_ml": "*fp32:16", "ws_acc": "*fp32:16", "sinks": "*fp32:16",
+-            "derot_inv_freq": "*fp32:16",
+-            "out": "*fp16:16", "q_pos0": "i32", "R": "i32", "n_splits": "i32",
+-            "h32": "*fp16:16",
+-        } | {n: "constexpr" for n in (
+-            "H", "D_c", "D_r", "HAS_SINKS", "DEROTATE", "HPG", "BLOCK_H", "BLOCK_D",
+-            "SEQ", "MULTIROW", "OUT_LATENT", "QC")}
+-        consts_c = dict(
+-            H = H, D_c = D_c, D_r = self.rd, HAS_SINKS = True, DEROTATE = True,
+-            HPG = hpg, BLOCK_H = BLOCK_H, BLOCK_D = 128,
+-            SEQ = 1, MULTIROW = 0, OUT_LATENT = 0, QC = self.pool_bits,
+-        )
+-        k_combine = _compile_kernel(dev, _dsa_attn_combine_kernel, sig_c, consts_c, 4, 2)
++            sig_c = {
++                "ws_ml": "*fp32:16", "ws_acc": "*fp32:16", "sinks": "*fp32:16",
++                "derot_inv_freq": "*fp32:16",
++                "out": "*fp16:16", "q_pos0": "i32", "R": "i32", "n_splits": "i32",
++                "h32": "*fp16:16",
++            } | {n: "constexpr" for n in (
++                "H", "D_c", "D_r", "HAS_SINKS", "DEROTATE", "HPG", "BLOCK_H", "BLOCK_D",
++                "SEQ", "MULTIROW", "OUT_LATENT", "QC")}
++            consts_c = dict(
++                H = H, D_c = D_c, D_r = self.rd, HAS_SINKS = True, DEROTATE = True,
++                HPG = hpg, BLOCK_H = BLOCK_H, BLOCK_D = 128,
++                SEQ = 1, MULTIROW = 0, OUT_LATENT = 0, QC = self.pool_bits,
++            )
++            k_combine = _compile_kernel(dev, _dsa_attn_combine_kernel, sig_c, consts_c, 4, 2)
+ 
+         fan_c = fan_ah = None
+         if self.fan is not None:
+diff --git a/exllamav3/modules/attention_fn/dsa_mqa.py b/exllamav3/modules/attention_fn/dsa_mqa.py
+index 6aad76ba..b2ed65bf 100644
+--- a/exllamav3/modules/attention_fn/dsa_mqa.py
++++ b/exllamav3/modules/attention_fn/dsa_mqa.py
+@@ -510,7 +510,7 @@ def prefill_eligible(consts: dict):
+             bd, bn, bw, kc, warps = 256, 64, 64, 64, 4
+         elif hp == 32:
+             bd, bn, bw, kc, warps = 512, 32, 32, 32, 8
+-    if H % hp or hp < 16 or D % bd or bd % 32 or D % kc:
++    if H % hp or hp < 16 or (hp & (hp - 1)) or D % bd or bd % 32 or D % kc:
+         return None
+     return hp, bd, kc, bn, bw, warps
+ 
+diff --git a/exllamav3/modules/attention_fn/dsa_triton.py b/exllamav3/modules/attention_fn/dsa_triton.py
+index 9fe85c1f..f8894183 100644
+--- a/exllamav3/modules/attention_fn/dsa_triton.py
++++ b/exllamav3/modules/attention_fn/dsa_triton.py
+@@ -1040,6 +1040,52 @@ def dsa_attn(
+             n_splits = 1
+ 
+     if n_splits > 1:
++        # Native RDNA 3.5 HIP WMMA split-K decode attention (H in {16, 24, 32})
++        if (
++            _rocm_dsa_wmma
++            and not dsa_debug_bounds
++            and not q_split
++            and not out_latent
++            and multirow is None
++            and qc is None
++            and npr == 0
++            and H in (16, 24, 32)
++            and D_c == 448
++            and D_r == 64
++            and q.dtype == torch.half
++            and out.dtype == torch.half
++            and (not dense_pool or pool_len <= 512)
++            and (dense_pool or k_len <= 512)
++        ):
++            from ...ext import exllamav3_ext as _ext
++            if hasattr(_ext, "rocm_dsa_attn_decode"):
++                max_sp = 16 if R <= 2 else 8
++                ws_ml = g_tensor_cache.get_scratch(q.device, R * max_sp * H * 2, torch.float, "dsa_ws_ml", R)
++                ws_acc = g_tensor_cache.get_scratch(q.device, R * max_sp * H * D, torch.float, "dsa_ws_acc", R)
++                _ext.rocm_dsa_attn_decode(
++                    q if q.is_contiguous() else q.contiguous(),
++                    ring if ring.is_contiguous() else ring.contiguous(),
++                    kv_chunk if kv_chunk.is_contiguous() else kv_chunk.contiguous(),
++                    pc_arg if pc_arg.is_contiguous() else pc_arg.contiguous(),
++                    pool_r.reshape(-1, D_r).contiguous(),
++                    block_table.reshape(-1).contiguous(),
++                    None if dense_pool else (indices if indices.is_contiguous() else indices.contiguous()),
++                    sinks if (sinks is not None and sinks.is_contiguous()) else (sinks.contiguous() if sinks is not None else None),
++                    derot_inv_freq if (derot_inv_freq is not None and derot_inv_freq.is_contiguous()) else (derot_inv_freq.contiguous() if derot_inv_freq is not None else None),
++                    ws_ml, ws_acc, out,
++                    int(k_len),
++                    int(win_len if has_window else 0),
++                    int(pool_len),
++                    int(q_pos0),
++                    int(win_floor),
++                    int(ring_beg),
++                    int(page_size),
++                    int(compress_rate),
++                    float(scale),
++                    int(hpg),
++                )
++                return out
++
+         block_h = min(block_h, 16)   # more head-blocks: the split path wants parallelism
+         # Head tile and kv tile, then pipeline depth, against the device's shared memory
+         # (smem.py); the workspace below follows the picked head tile
+@@ -1152,7 +1198,7 @@ def dsa_attn(
+         and qc is None
+         and npr == 0
+         and R > 8
+-        and H in (16, 32)
++        and H in (16, 24, 32)
+         and D_c == 448
+         and D_r == 64
+         and q.dtype == torch.half
+@@ -1311,7 +1357,6 @@ def dsa_indexer_scores(
+     if (
+         _rocm_dsa_wmma
+         and not dsa_debug_bounds
+-        and R > 4
+         and H_i == 32
+         and D_i == 128
+         and q_idx.dtype == torch.half
+@@ -1320,7 +1365,21 @@ def dsa_indexer_scores(
+         and scores.dtype == torch.half
+     ):
+         from ...ext import exllamav3_ext as _ext
+-        if hasattr(_ext, "rocm_dsa_indexer_prefill"):
++        if R <= 16 and hasattr(_ext, "rocm_dsa_indexer_decode"):
++            _ext.rocm_dsa_indexer_decode(
++                q_idx if q_idx.is_contiguous() else q_idx.contiguous(),
++                weights if weights.is_contiguous() else weights.contiguous(),
++                k_idx if k_idx.is_contiguous() else k_idx.contiguous(),
++                None if block_table is None else bt.contiguous(),
++                scores,
++                int(q_pos0),
++                int(compress_rate),
++                int(bound_max),
++                int(epp),
++                float(scale),
++            )
++            return scores[:, :T]
++        if R > 16 and hasattr(_ext, "rocm_dsa_indexer_prefill"):
+             _ext.rocm_dsa_indexer_prefill(
+                 q_idx if q_idx.is_contiguous() else q_idx.contiguous(),
+                 weights if weights.is_contiguous() else weights.contiguous(),
+diff --git a/exllamav3/modules/dsv4.py b/exllamav3/modules/dsv4.py
+index 34005974..98ff2c08 100644
+--- a/exllamav3/modules/dsv4.py
++++ b/exllamav3/modules/dsv4.py
+@@ -36,6 +36,8 @@ dsv4_batch_graph = os.environ.get("EXL3_DSV4_BATCH_GRAPH", "1") != "0"
+ # (no nonzero()/mask host syncs, no gathered key copy); EXL3_DSV4_CAND_ROWS=0 restores the
+ # union-of-rows path
+ _cand_rows = os.environ.get("EXL3_DSV4_CAND_ROWS", "1") != "0"
++_rocm_dsa_wmma = os.environ.get("EXL3_ROCM_DSA_WMMA", "1") != "0" and getattr(torch.version, "hip", None) is not None
++_dsv4_pow2_groups_env = os.environ.get("EXL3_DSV4_POW2_GROUPS", "").strip()
+ from ..constants import PAGE_SIZE
+ 
+ # Reference: transformers models/deepseek_v4 (paper §2)
+@@ -796,13 +798,22 @@ class DSV4Attention(Module):
+             recons_temp = recons,
+             channels_to_split = self.o_groups,
+             limit_key = "attn",
+-            # The sharded attention kernels index their per-rank head slice with
+-            # tl.arange(0, HP), which requires a power-of-two head count; a plain
+-            # ratio split of the 8 o-groups over 3 ranks gives 2/3/3 groups =
+-            # 16/24/24 heads and 24 is not a power of two. Ask the allocator for
+-            # a power-of-two group split (4/2/2 = heads 32/16/16 at world 3;
+-            # identical to the ratio split at world 2, so TP=2 is unaffected).
+-            pow2_units = True,
++            # Allow non-pow2 o_group splits (e.g. 3/3/2 = 24/24/16 heads at world 3,
++            # removing the 32-head rank straggler while keeping rank 2 at 16 heads) when
++            # native RDNA 3.5 HIP DSA kernels (H in {16, 24, 32}) are active. Override
++            # explicitly with EXL3_DSV4_POW2_GROUPS=1 to restore 4/2/2 pow2 splits.
++            pow2_units = (
++                (_dsv4_pow2_groups_env != "0")
++                if _dsv4_pow2_groups_env
++                else not (
++                    _rocm_dsa_wmma
++                    and self.head_dim == 512
++                    and self.rope_head_dim == 64
++                    and self.o_groups == 8
++                    and self.num_q_heads == 64
++                    and hasattr(ext, "rocm_dsa_attn_decode")
++                )
++            ),
+         )
+         return [tpa]
+ 
+-- 
+2.56.0
+
